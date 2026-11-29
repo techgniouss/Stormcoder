@@ -283,15 +283,18 @@ assert.match(await g.pullRequestUrl(repo), /^https:\/\/gitlab\.com\/acme\/widget
 sh(repo, 'remote', 'set-url', 'origin', 'https://git.example.org/acme/widgets.git');
 await rejects(g.pullRequestUrl(repo), 'no-remote');
 
-fs.rmSync(tmp, { recursive: true, force: true });
-console.log('test-git: all assertions passed');
-
 // An empty path list is a no-op, never "everything".
 {
-	write(repo, 'guard-a.txt', 'a\n');
-	await g.stage(repo, []);
-	assert.equal((await g.status(repo)).files.find(f => f.path === 'guard-a.txt').staged, false, 'stage([]) stages nothing');
-	await g.stage(repo, ['guard-a.txt']);
-	await g.unstage(repo, []);
-	assert.equal((await g.status(repo)).files.find(f => f.path === 'guard-a.txt').staged, true, 'unstage([]) unstages nothing');
+	const guard = path.join(tmp, 'guard');
+	fs.mkdirSync(guard);
+	sh(guard, 'init', '-q');
+	write(guard, 'guard-a.txt', 'a\n');
+	await g.stage(guard, []);
+	assert.equal((await g.status(guard)).files.find(f => f.path === 'guard-a.txt').staged, false, 'stage([]) stages nothing');
+	await g.stage(guard, ['guard-a.txt']);
+	await g.unstage(guard, []);
+	assert.equal((await g.status(guard)).files.find(f => f.path === 'guard-a.txt').staged, true, 'unstage([]) unstages nothing');
 }
+
+fs.rmSync(tmp, { recursive: true, force: true });
+console.log('test-git: all assertions passed');
