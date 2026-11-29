@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 1.4.4
+
+- **@ mentions.** A link inside the project that points at a protected file (a key, credentials, the ssh folder) is now refused by what it resolves to, not what it is called.
+- **CI.** The phone-app contract test knows `mentionResults` is desktop only, and the Android job caches Gradle downloads.
+
 ## 1.4.3
 
 - **@ mentions.** Type `@` in the chat box to search the project's files; Enter inserts `@path`, and the file's contents go to the model with the message. Protected files (keys and secrets) are never offered, a message takes at most 8 files (300 KB each), and a paired phone cannot use it. See `docs/AT-MENTIONS.md`.

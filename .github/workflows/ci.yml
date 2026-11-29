@@ -42,6 +42,8 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      # Caches the Gradle downloads, which also keeps a rate-limited Maven Central (HTTP 429) from failing the build.
+      - uses: gradle/actions/setup-gradle@v4
       - run: cd android && npm ci && npm run web && npx cap sync android
       - run: cd android/android && ./gradlew assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4

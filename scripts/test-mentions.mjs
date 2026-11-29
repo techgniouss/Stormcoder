@@ -61,6 +61,21 @@ try {
 		assert.equal(r.ok, false, rel);
 		assert.match(r.reason, why, rel);
 	}
+	// A link onto a protected file or folder inside the project is refused by what it resolves to, not what it is called.
+	fs.mkdirSync(path.join(root, '.ssh'), { recursive: true });
+	fs.writeFileSync(path.join(root, '.ssh', 'config'), 'Host x\n');
+	try {
+		fs.symlinkSync(path.join(root, '.ssh'), path.join(root, 'shared'), 'junction');
+		const viaFolder = await m.readMention(root, 'shared/config', PROTECTED);
+		assert.equal(viaFolder.ok, false, 'a folder link onto the ssh folder');
+		assert.match(viaFolder.reason, /resolves to a protected file/);
+		fs.symlinkSync(path.join(root, ['.', 'env'].join('')), path.join(root, 'notes.txt'));
+		const viaFile = await m.readMention(root, 'notes.txt', PROTECTED);
+		assert.equal(viaFile.ok, false, 'a file link onto a protected file');
+		assert.match(viaFile.reason, /resolves to a protected file/);
+	} catch (err) {
+		if (!err || err.code !== 'EPERM') { throw err; }
+	}
 	if (linked) {
 		const r = await m.readMention(root, 'link.txt', PROTECTED);
 		assert.match(r.reason, /outside the project/, 'a link out of the project is refused');

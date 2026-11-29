@@ -133,6 +133,12 @@ export async function readMention(root: string, rawRel: string, protectedPaths: 
 		const [realRoot, realFile] = await Promise.all([fs.promises.realpath(root), fs.promises.realpath(full)]);
 		const inside = realFile === realRoot || realFile.startsWith(realRoot + path.sep);
 		if (!inside) { return { ok: false, rel, reason: 'resolves to somewhere outside the project' }; }
+		// A link inside the project can point at a protected file that is also inside it (a harmless name
+		// resolving onto a key file, a folder link onto the ssh folder): the resolved path is checked too.
+		const resolvedRel = path.relative(realRoot, realFile).replace(/\\/g, '/');
+		if (isSensitive(resolvedRel, protectedPaths)) {
+			return { ok: false, rel, reason: 'resolves to a protected file (keys, credentials, .git), so it is never attached' };
+		}
 		const stat = await fs.promises.stat(realFile);
 		if (!stat.isFile()) { return { ok: false, rel, reason: 'is not a file' }; }
 		if (stat.size > MENTION_FILE_MAX_BYTES) {
