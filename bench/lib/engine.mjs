@@ -27,7 +27,7 @@ export async function startEngine({ project, settings, engineRoot = repoRoot, ap
 		command = createRequire(path.join(engineRoot, 'package.json'))('electron');
 		argv = [entry];
 		// Containers and root shells cannot use Chromium's sandbox; a window-less Electron needs no GPU.
-		if (process.platform === 'linux') { argv.unshift('--disable-gpu', ...(process.getuid?.() === 0 ? ['--no-sandbox'] : [])); }
+		if (process.platform === 'linux') { argv.unshift('--disable-gpu', '--no-sandbox'); }
 		if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
 			// Electron wants a display even with no window; a virtual one is used when available.
 			argv = [command, ...argv];
