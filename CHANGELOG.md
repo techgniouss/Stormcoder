@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## 1.4.3
+
+- **@ mentions.** Type `@` in the chat box to search the project's files; Enter inserts `@path`, and the file's contents go to the model with the message. Protected files (keys and secrets) are never offered, a message takes at most 8 files (300 KB each), and a paired phone cannot use it. See `docs/AT-MENTIONS.md`.
 - **Drag and drop.** Drop images or small text files onto the chat to attach them; the composer shows where they will land.
 - **Updates.** If the updater cannot load, Stormcoder still checks GitHub and links to the newer release instead of showing only an error.
 

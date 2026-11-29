@@ -207,6 +207,7 @@
 		imageButton: $('imageButton'),
 		input: /** @type {HTMLTextAreaElement} */ ($('input')),
 		slashMenu: $('slashMenu'),
+		mentionMenu: $('mentionMenu'),
 		enhanceButton: /** @type {HTMLButtonElement} */ ($('enhanceButton')),
 		micButton: /** @type {HTMLButtonElement} */ ($('micButton')),
 		sendButton: /** @type {HTMLButtonElement} */ ($('sendButton')),
@@ -3067,11 +3068,14 @@
 			fromQueue: !!(opts && opts.fromQueue),
 			text: text,
 			images: images,
+			mentions: isActiveSend ? collectMentions(text) : undefined,
 		});
+		if (isActiveSend) { mentionPaths.clear(); }
 	}
 
 	function send() {
 		hideSlashMenu();
+		hideMentionMenu();
 		const s = cur();
 		if (!s) { return; }
 		const text = els.input.value.trim();
@@ -3183,6 +3187,101 @@
 		if (detail.query) { detail.allowed = canEditPrompt(Number(detail.index)); return; }
 		beginPromptEdit(Number(detail.index));
 	});
+
+	// ---- @ mentions ---------------------------------------------------------------
+	// Typing `@` after whitespace opens a list of the project's files, narrowed as more is typed. Enter
+	// or Tab puts `@path ` in the box; when the message is sent the host reads each file named that way
+	// into the turn (see docs/AT-MENTIONS.md). The list comes from the host, which withholds keys and .env.
+
+	/** Files chosen from the list; one is attached only while its `@path` is still in the text. @type {Set<string>} */
+	const mentionPaths = new Set();
+	/** What the open list shows, which row is highlighted, where in the box the `@` sits, and which request is current. */
+	let mentionItems = /** @type {string[]} */ ([]);
+	let mentionIndex = 0;
+	let mentionStart = -1;
+	let mentionRequestId = 0;
+	let mentionTimer = 0;
+
+	function mentionMenuOpen() { return !!els.mentionMenu && !els.mentionMenu.classList.contains('hidden'); }
+
+	function hideMentionMenu() {
+		clearTimeout(mentionTimer);
+		mentionRequestId++; // an answer still on its way is no longer wanted
+		mentionStart = -1;
+		mentionItems = [];
+		if (els.mentionMenu && !els.mentionMenu.classList.contains('hidden')) {
+			els.mentionMenu.classList.add('hidden');
+			els.mentionMenu.innerHTML = '';
+		}
+	}
+
+	/** The `@` being typed at the caret: `@` at the start or after whitespace, then non-space characters. */
+	function mentionAtCaret() {
+		const caret = els.input.selectionStart ?? els.input.value.length;
+		const before = els.input.value.slice(0, caret);
+		const m = /(^|\s)@([^\s@]*)$/.exec(before);
+		return m ? { query: m[2], start: before.length - m[2].length - 1 } : null;
+	}
+
+	function renderMentionMenu(notice) {
+		els.mentionMenu.innerHTML = '';
+		if (notice) {
+			const row = document.createElement('div');
+			row.className = 'mention-empty';
+			row.textContent = notice;
+			els.mentionMenu.appendChild(row);
+		}
+		mentionItems.forEach((file, i) => {
+			const slash = file.lastIndexOf('/');
+			const row = document.createElement('div');
+			row.className = 'slash-item' + (i === mentionIndex ? ' active' : '');
+			row.setAttribute('role', 'option');
+			row.innerHTML = `<span class="slash-cmd">${escapeHtml(file.slice(slash + 1))}</span><span class="slash-desc">${escapeHtml(slash > 0 ? file.slice(0, slash) : '')}</span>`;
+			// mousedown, not click, so the box keeps focus and the caret (as the slash menu does).
+			row.addEventListener('mousedown', e => { e.preventDefault(); mentionIndex = i; applyMention(); });
+			els.mentionMenu.appendChild(row);
+		});
+		els.mentionMenu.querySelector('.slash-item.active')?.scrollIntoView({ block: 'nearest' });
+		els.mentionMenu.classList.toggle('hidden', !mentionItems.length && !notice);
+	}
+
+	/** Called after every edit of the box: opens, narrows or closes the list. */
+	function updateMentionMenu() {
+		if (!els.mentionMenu || SETTINGS_ONLY) { return; }
+		const at = mentionAtCaret();
+		if (!at || els.input.value.startsWith('/')) { hideMentionMenu(); return; }
+		mentionStart = at.start;
+		clearTimeout(mentionTimer);
+		const id = ++mentionRequestId;
+		mentionTimer = window.setTimeout(() => vscode.postMessage({ type: 'mentionSearch', mentionQuery: at.query, mentionRequest: id }), 60);
+	}
+
+	function moveMentionSelection(delta) {
+		if (!mentionItems.length) { return; }
+		mentionIndex = (mentionIndex + delta + mentionItems.length) % mentionItems.length;
+		renderMentionMenu();
+	}
+
+	/** Replaces the `@…` being typed with the chosen file, ready for the rest of the message. */
+	function applyMention() {
+		const file = mentionItems[mentionIndex];
+		const at = mentionAtCaret();
+		if (!file || !at) { hideMentionMenu(); return; }
+		const caret = els.input.selectionStart ?? els.input.value.length;
+		const value = els.input.value;
+		els.input.value = value.slice(0, at.start) + '@' + file + ' ' + value.slice(caret);
+		const pos = at.start + file.length + 2;
+		els.input.setSelectionRange(pos, pos);
+		mentionPaths.add(file);
+		hideMentionMenu();
+		autoSize();
+		els.input.focus();
+	}
+
+	/** The files to attach with `text`: the chosen ones whose `@path` is still in it. @param {string} text */
+	function collectMentions(text) {
+		return [...mentionPaths].filter(file => text.includes('@' + file));
+	}
 
 	/** Filtered matches currently shown in the slash menu, and which one is highlighted. */
 	let slashMatches = [];
@@ -3681,7 +3780,9 @@
 	document.addEventListener('keydown', e => { if (e.key === 'Escape' && dictation) { e.preventDefault(); stopDictation(true); } }, true);
 	els.sendButton.addEventListener('click', send);
 	els.stopButton.addEventListener('click', () => vscode.postMessage({ type: 'stop', sessionId: activeSessionId }));
-	els.input.addEventListener('input', () => { autoSize(); updateSlashMenu(); });
+	els.input.addEventListener('input', () => { autoSize(); updateSlashMenu(); updateMentionMenu(); });
+	els.input.addEventListener('click', updateMentionMenu);
+	els.input.addEventListener('blur', () => setTimeout(hideMentionMenu, 120));
 	els.input.addEventListener('blur', hideSlashMenu);
 	els.input.addEventListener('keydown', (e) => {
 		// An input method (Chinese, Japanese, Korean…) confirms its candidate with Enter; that
@@ -3692,6 +3793,12 @@
 			e.preventDefault();
 			toggleStash();
 			return;
+		}
+		if (mentionMenuOpen()) {
+			if (e.key === 'ArrowDown') { e.preventDefault(); moveMentionSelection(1); return; }
+			if (e.key === 'ArrowUp') { e.preventDefault(); moveMentionSelection(-1); return; }
+			if ((e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) && mentionItems.length) { e.preventDefault(); applyMention(); return; }
+			if (e.key === 'Escape') { e.preventDefault(); hideMentionMenu(); return; }
 		}
 		if (slashMenuOpen()) {
 			if (e.key === 'ArrowDown') { e.preventDefault(); moveSlashSelection(1); return; }
@@ -3856,7 +3963,7 @@
 	const CHAT_ONLY_MESSAGES = [
 		'token', 'agentStepStart', 'agentStepEnd', 'toolStart', 'toolEnd',
 		'done', 'newChat', 'inline', 'autoPhase', 'autoSummary', 'editProposal', 'compacted', 'steerable', 'steerRejected',
-		'approvalRequest', 'askRequest', 'promptCancel',
+		'approvalRequest', 'askRequest', 'promptCancel', 'mentionResults',
 		// Session-ownership traffic (see i-need-your-help-unified-scott.md's "remote control"
 		// plan): the detached Settings tab shares no live conversation, so a `sessions`/
 		// `transcript` push (or a run announcing itself via `runStart`) has nothing to attach
@@ -4370,6 +4477,13 @@
 				}
 				break;
 			}
+			case 'mentionResults':
+				// Only the newest request is wanted; a slower, older answer must not replace it.
+				if (SETTINGS_ONLY || msg.mentionRequest !== mentionRequestId || mentionStart < 0) { break; }
+				mentionItems = Array.isArray(msg.items) ? msg.items.filter(x => typeof x === 'string') : [];
+				mentionIndex = 0;
+				renderMentionMenu(msg.error || (mentionItems.length ? '' : 'No matching files'));
+				break;
 			case 'commands':
 				slashCommands = Array.isArray(msg.commands) ? msg.commands : [];
 				if (slashMenuOpen()) { updateSlashMenu(); }

@@ -960,6 +960,9 @@ body.settings-window #settingsPanel {
 	border-radius: 8px; background: var(--vscode-editorWidget-background, var(--vscode-dropdown-background));
 	box-shadow: var(--shadow-menu); /* taste-skill-ignore: floating menu */
 }
+.mention-menu .slash-cmd { font-weight: 600; }
+.mention-menu .slash-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.mention-empty { padding: 6px 10px; opacity: .7; }
 .slash-item {
 	display: flex; align-items: baseline; gap: 8px;
 	padding: 5px 10px; cursor: pointer;

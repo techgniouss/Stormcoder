@@ -126,6 +126,7 @@ try {
 	// 1b2. Voice input: with a provider chosen, the microphone button records, the recording is
 	// transcribed by that provider, and the text lands in the box. Nothing is sent as a message.
 	await chat.locator('#micButton:not(.hidden)').waitFor();
+	const userMessagesBefore = await chat.locator('#messages > .message.user').count();
 	await chat.locator('#input').fill('note:');
 	await chat.locator('#micButton').click();
 	await chat.locator('#micButton.recording').waitFor({ timeout: 10000 });
@@ -137,7 +138,7 @@ try {
 	assert.equal(heard.length, 1, 'one recording was sent');
 	assert.equal(heard[0].model, 'whisper-1');
 	assert.equal(heard[0].hasFile, true);
-	assert.equal(await chat.locator('#messages > .message.user').count(), 1, 'dictating sends no message');
+	assert.equal(await chat.locator('#messages > .message.user').count(), userMessagesBefore, 'dictating sends no message');
 	// Escape while recording throws the recording away.
 	await chat.locator('#micButton').click();
 	await chat.locator('#micButton.recording').waitFor({ timeout: 10000 });
@@ -577,6 +578,32 @@ try {
 	// Visual replies: the agent shows a page. Its markup, style and SVG render; its script does
 	// not run, and nothing in it reaches the network, the top window or the chat around it.
 	await page.click('[data-view=chat]');
+	// Typing @ lists project files; a pick puts @path in the box and the file's text goes to the model.
+	// A protected file (.env) is never offered, and a typed address is not a mention.
+	fs.writeFileSync(path.join(project, 'mention-target.txt'), 'MENTION-MARKER-42\n');
+	fs.writeFileSync(path.join(project, '.env'), 'MENTION-SECRET-99\n');
+	await chat.locator('#input').fill('');
+	await chat.locator('#input').pressSequentially('see me@mention');
+	await page.waitForTimeout(400);
+	assert.equal(await chat.locator('#mentionMenu:not(.hidden)').count(), 0, 'an address is not a mention');
+	await chat.locator('#input').fill('');
+	await chat.locator('#input').pressSequentially('read @.env');
+	await chat.locator('#mentionMenu:not(.hidden)').waitFor({ timeout: 5000 }).catch(() => undefined);
+	assert.equal(await chat.locator('#mentionMenu .slash-item', { hasText: /^\.env/ }).count(), 0, 'a protected file is never offered');
+	await chat.locator('#input').fill('');
+	await chat.locator('#input').pressSequentially('check @mention-t');
+	await chat.locator('#mentionMenu .slash-item.active', { hasText: 'mention-target.txt' }).waitFor({ timeout: 8000 });
+	await chat.locator('#input').press('Enter');
+	assert.equal(await chat.locator('#input').inputValue(), 'check @mention-target.txt ', 'the pick replaces the typed fragment');
+	assert.equal(await chat.locator('#mentionMenu:not(.hidden)').count(), 0, 'the list closes once a file is picked');
+	await chat.locator('#input').pressSequentially('please');
+	const seenBefore = seen.length;
+	await chat.locator('#input').press('Enter');
+	for (let i = 0; i < 100 && !JSON.stringify(seen.slice(seenBefore)).includes('MENTION-MARKER-42'); i++) { await page.waitForTimeout(100); }
+	assert.ok(JSON.stringify(seen.slice(seenBefore)).includes('MENTION-MARKER-42'), 'the mentioned file reached the model');
+	assert.ok(!JSON.stringify(seen.slice(seenBefore)).includes('MENTION-SECRET-99'), 'and the protected one did not');
+	await chat.getByText('Hello from the mock model.').last().waitFor({ timeout: 15000 });
+	fs.rmSync(path.join(project, '.env'), { force: true });
 	await chat.locator('.tab-add').click();
 	await chat.locator('.chat-tab.active', { hasText: 'New chat' }).waitFor();
 	await chat.locator('.seg-btn[data-value=agent]').click();

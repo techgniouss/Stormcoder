@@ -203,6 +203,7 @@ export const CHAT_APP_HTML = `
 
 		<footer id="composer">
 			<div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="Slash commands"></div>
+			<div id="mentionMenu" class="slash-menu mention-menu hidden" role="listbox" aria-label="Project files"></div>
 			<div class="composer-box">
 				<div id="skillChip" class="context-chip hidden"></div>
 				<div id="contextChip" class="context-chip hidden"></div>

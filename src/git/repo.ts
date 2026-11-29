@@ -616,6 +616,24 @@ export async function listFiles(cwd: string): Promise<{ files: string[]; truncat
 	return { files: files.slice(0, TREE_CAP), truncated: files.length > TREE_CAP };
 }
 
+/**
+ * The project's files for `@` mentions, relative to `cwd` (not to the repository root, which can be a
+ * folder above it), and which of them git sees changed.
+ */
+export async function mentionFiles(cwd: string): Promise<{ files: string[]; changed: string[] }> {
+	const { files } = await listFiles(cwd);
+	const root = (await repoRoot(cwd)) ?? path.resolve(cwd);
+	const prefix = path.relative(root, path.resolve(cwd)).replace(/\\/g, '/');
+	const within = (list: readonly string[]): string[] => (prefix ? list.filter(f => f.startsWith(prefix + '/')).map(f => f.slice(prefix.length + 1)) : [...list]);
+	let changed: string[] = [];
+	try {
+		changed = within((await status(cwd)).files.map(f => f.path));
+	} catch {
+		changed = [];
+	}
+	return { files: within(files), changed };
+}
+
 /** Stages the given paths (including deletions). */
 export async function stage(cwd: string, paths: string[]): Promise<void> {
 	const root = await requireRoot(cwd);

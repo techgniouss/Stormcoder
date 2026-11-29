@@ -331,7 +331,7 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 {
 	const runScoped = ['send', 'steer'];
 	for (const type of runScoped) {
-		const post = new RegExp(`vscode\\.postMessage\\(\\{[^}]*type: '${type}'[\\s\\S]{0,400}?\\}\\)`).exec(main);
+		const post = new RegExp(`vscode\\.postMessage\\(\\{[^}]*type: '${type}'[\\s\\S]{0,600}?\\}\\)`).exec(main);
 		assert.ok(post, `the webview still posts "${type}"`);
 		assert.match(post[0], /runId/, `"${type}" must carry the run it belongs to`);
 	}
@@ -345,7 +345,7 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 // (falling back to whatever the webview sends only while it isn't yet tracking a session, see
 // `chatViewProvider.ts`'s `handleSend`), so the webview has nothing left to assemble.
 {
-	const post = /vscode\.postMessage\(\{[^}]*type: 'send'[\s\S]{0,400}?\}\)/.exec(main);
+	const post = /vscode\.postMessage\(\{[^}]*type: 'send'[\s\S]{0,600}?\}\)/.exec(main);
 	assert.ok(post, 'the webview still posts "send"');
 	assert.ok(!/messages:/.test(post[0]), '"send" must not carry a client-assembled message history');
 }
@@ -362,7 +362,7 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 	assert.ok(!/setBodyMarkdown/.test(tokenCase[0]), 'a token must not repaint synchronously');
 	// …and every path that reads or replaces the bubble must settle the queued frame first,
 	// or the last tokens before a boundary are on `pending` but never on screen.
-	assert.match(main, /function commitPending\(s\) \{[\s\S]{0,400}?flushStreamRender\(\)/,
+	assert.match(main, /function commitPending\(s\) \{[\s\S]{0,600}?flushStreamRender\(\)/,
 		'committing a turn flushes the queued frame');
 	assert.match(main, /function openStream\(s\) \{[\s\S]{0,300}?flushStreamRender\(\)/,
 		'opening a new bubble flushes the queued frame');

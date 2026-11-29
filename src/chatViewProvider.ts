@@ -14,7 +14,7 @@ import { describeRestore, FileWrite, RunCheckpoint } from './agent/checkpoint';
 import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, shouldCompact } from './agent/compaction';
 import { contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
 import { contextWindowFor, requestBudgets } from './agent/contextWindow';
-import { APPROVAL_POLICIES, ApprovalPolicy, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, RunOrigin } from './agent/guardrails';
+import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, RunOrigin } from './agent/guardrails';
 import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, stopBackgroundCommands } from './agent/tools';
 import { AutoOrchestrator, describePinnedModelError, fallbackNote, isModelError, nextCandidate, reviewSystem } from './auto/orchestrator';
 import { EngineHost, buildTranscriptSeed, parseTarget, readEngineSetting } from './engine/engineHost';
@@ -42,7 +42,8 @@ import { ModelCatalog } from './providers/modelCatalog';
 import { ChatImage, ChatMessage, ChatProvider, entrySupportsTools, isAbortError, modelSupportsVision, streamChatWithContinuation } from './providers/types';
 import { defaultChromeProfilePath } from './providers/webCookie/chromeCookies';
 import { AttachImageChunk, UploadAssembler, readPickedImages, sanitizeInlineImages } from './remote/attachments';
-import { DiffSection, addWorktree, changedFileDiffs, changedSections, removeWorktree, renderSections, workingTreeSections, worktreeBranchName, worktreeDirty } from './git/repo';
+import { buildMentionContext, isSensitive, mentionable, rankFiles } from './mentions';
+import { DiffSection, addWorktree, mentionFiles, changedFileDiffs, changedSections, removeWorktree, renderSections, workingTreeSections, worktreeBranchName, worktreeDirty } from './git/repo';
 import { projectFolders } from './projectFolders';
 import { pageIdsIn, prunePages } from './pages/prune';
 import * as crypto from 'crypto';
@@ -234,6 +235,11 @@ interface AttachedContext {
 
 interface WebviewToHost {
 	type: string;
+	/** `mentionSearch`: what follows the `@`, and which request this answers. */
+	mentionQuery?: string;
+	mentionRequest?: number;
+	/** `send`: project files named with `@`, read into the turn's attached context by the host. */
+	mentions?: string[];
 	provider?: string;
 	model?: string;
 	mode?: ChatMode;
@@ -2188,6 +2194,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			case 'listModels':
 				await this.handleListModels(message.provider, message.refresh === true);
 				break;
+			case 'mentionSearch':
+				await this.handleMentionSearch(message, origin);
+				break;
 			case 'attachContext':
 				await this.handleAttachContext();
 				break;
@@ -2532,6 +2541,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	/** Largest file the paperclip attaches whole; bigger ones should be read by the agent in pages. */
+	/** The project's files for `@` mentions, kept briefly so each keystroke does not re-list the repository. */
+	private mentionCache: { folder: string; at: number; files: string[]; changed: Set<string> } | undefined;
+	private static readonly MENTION_CACHE_MS = 10_000;
+
+	/** The files that may be mentioned in `folder`: the project's, minus anything protected. */
+	private async mentionableFiles(folder: string): Promise<{ files: string[]; changed: Set<string> }> {
+		const cached = this.mentionCache;
+		if (cached && cached.folder === folder && Date.now() - cached.at < ChatViewProvider.MENTION_CACHE_MS) {
+			return cached;
+		}
+		const found = await mentionFiles(folder);
+		const protectedPaths = loadGuardrails().protectedPaths;
+		const files = mentionable(found.files, protectedPaths);
+		const changed = new Set(found.changed.filter(f => !isSensitive(f, protectedPaths)));
+		this.mentionCache = { folder, at: Date.now(), files, changed };
+		return { files, changed };
+	}
+
+	/** Answers the composer's `@` list: the best few files for what has been typed. Local window only. */
+	private async handleMentionSearch(message: WebviewToHost, origin: string): Promise<void> {
+		const reply = (items: string[], error?: string) => this.bus.postTo(origin, { type: 'mentionResults', mentionRequest: message.mentionRequest, items, error });
+		const folder = projectFolders()?.[0]?.uri.fsPath;
+		if (origin !== WEBVIEW_SINK_ID || !folder || !vscode.workspace.isTrusted) {
+			return reply([], folder ? 'Trust this folder to mention its files.' : 'Open a project folder to mention its files.');
+		}
+		try {
+			const { files, changed } = await this.mentionableFiles(folder);
+			const query = typeof message.mentionQuery === 'string' ? message.mentionQuery.slice(0, 200) : '';
+			reply(rankFiles(files, query, undefined, changed));
+		} catch (err) {
+			reply([], err instanceof Error ? err.message : String(err));
+		}
+	}
+
 	private static readonly ATTACH_MAX_BYTES = 300_000;
 
 	/**
@@ -2869,6 +2912,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			post({ type: 'done' });
 		};
 
+		// Files named with `@` are read here, once, into the turn's attached context. Only the local
+		// window's composer sends them; anything else keeps the words and the agent reads the file itself.
+		if (message.mentions?.length) {
+			const mentioned = message.mentions;
+			message.mentions = undefined;
+			const folder = projectFolders()?.[0]?.uri.fsPath;
+			if (origin === WEBVIEW_SINK_ID && folder && vscode.workspace.isTrusted) {
+				const built = await buildMentionContext(folder, mentioned, [...new Set([...DEFAULT_PROTECTED_PATHS, ...guardrails.protectedPaths])], message.context);
+				message.context = built.context;
+				for (const note of built.notes) { post({ type: 'info', message: note }); }
+			}
+		}
 		// Edit mode auto-applies the model's reply directly to whatever file
 		// `resolveContext`/`runStreaming` resolve as `editTarget` (the *desktop's* current
 		// active editor) — with no approval prompt at all (see `applyProposal`'s own doc;
