@@ -39,10 +39,13 @@ const mock = await new Promise(resolve => {
 
 // 1. Save a key exactly as the app does: through the engine, with the real secret codec.
 {
-	const flags = process.platform === 'linux' ? ['--disable-gpu', ...(process.getuid?.() === 0 ? ['--no-sandbox'] : [])] : [];
+	// CI runs as a normal user, where Electron's SUID sandbox helper is not set up, so it needs --no-sandbox (as electron-smoke does).
+	const flags = process.platform === 'linux' ? ['--disable-gpu', '--no-sandbox'] : [];
 	const host = spawn(electron, [...flags, path.join(root, 'dist/dev-host.js')], { env: { ...process.env, MJ_APP_KEYS: '1', MJ_USER_DATA: app, MJ_FOLDER: project, MJ_PORT: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
 	const url = await new Promise((resolve, reject) => {
-		const t = setTimeout(() => reject(new Error('electron dev host did not start')), 30000);
+		let errors = '';
+		host.stderr.on('data', d => { errors += String(d); });
+		const t = setTimeout(() => reject(new Error('electron dev host did not start' + (errors ? ': ' + errors.slice(-600) : ''))), 30000);
 		host.stdout.on('data', d => { const m = /STORMCODER_DEV (\S+)/.exec(String(d)); if (m) { clearTimeout(t); resolve(m[1]); } });
 	});
 	const ws = new WebSocket(`ws://127.0.0.1:${new URL(url).port}`);

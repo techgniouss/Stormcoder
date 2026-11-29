@@ -510,8 +510,14 @@ button:focus-visible, select:focus-visible, summary:focus-visible, a:focus-visib
 	background: var(--vscode-input-background);
 	padding: 6px 8px;
 }
-.composer-box:focus-within {
+.composer-box:focus-within,
+.composer-box.drop-target {
 	border-color: var(--vscode-focusBorder, #007fd4);
+}
+/* A file is being dragged over the window: the box says it will take it. */
+.composer-box.drop-target {
+	outline: 2px dashed var(--vscode-focusBorder, #007fd4);
+	outline-offset: 2px;
 }
 
 .composer-input-row {

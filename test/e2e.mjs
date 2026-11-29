@@ -84,6 +84,29 @@ try {
 	assert.equal(await chat.locator('#input').inputValue(), '', 'and none of it reaches the box');
 	assert.equal(await paste('line\n'.repeat(8000)), false, 'a second large paste does not replace the attachment');
 	await chat.locator('#removeCtx').click();
+	// Dragging a file over the window lights the composer, and dropping a text file puts it in the box
+	// as a fenced block; the browser is not allowed to navigate to it.
+	await chat.locator('#input').fill('');
+	const drop = (type, name, text) => chat.locator('body').evaluate((body, [kind, fileName, content]) => {
+		const data = new DataTransfer();
+		if (fileName) { data.items.add(new File([content], fileName, { type: 'text/plain' })); }
+		const ev = new DragEvent(kind, { dataTransfer: data, bubbles: true, cancelable: true });
+		return !body.dispatchEvent(ev);
+	}, [type, name, text]);
+	assert.equal(await drop('dragenter', 'notes.txt', 'hello drop'), true, 'a file drag is accepted');
+	assert.equal(await chat.locator('.composer-box.drop-target').count(), 1, 'the composer shows it will take the file');
+	assert.equal(await drop('drop', 'notes.txt', 'hello drop'), true, 'the drop is handled, not navigated to');
+	await chat.locator('.composer-box.drop-target').waitFor({ state: 'detached' });
+	await chat.locator('#input').evaluate(el => new Promise((resolve, reject) => {
+		const started = Date.now();
+		const tick = () => {
+			if (el.value.includes('notes.txt\n```\nhello drop\n```')) { resolve(undefined); }
+			else if (Date.now() - started > 5000) { reject(new Error('the dropped file did not land in the box')); }
+			else { setTimeout(tick, 50); }
+		};
+		tick();
+	}));
+	await chat.locator('#input').fill('');
 	// Ctrl+Shift+S parks the draft and brings it back; with both present they swap.
 	await chat.locator('#input').fill('first draft');
 	await chat.locator('#input').press('Control+Shift+S');

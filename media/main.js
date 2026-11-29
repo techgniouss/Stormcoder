@@ -3542,6 +3542,70 @@
 		e.preventDefault();
 		addImageFiles(/** @type {File[]} */ (imageItems.map(item => item.getAsFile()).filter(Boolean)));
 	});
+	// ---- Drag and drop ----------------------------------------------------------
+	// Files dragged over the window light up the composer. Dropping attaches images and reads small text
+	// files into the box as a fenced block. Everything else is named and skipped. Without these handlers
+	// the browser would navigate to the dropped file.
+
+	/** Largest text file read into the box, in bytes. */
+	const MAX_DROPPED_TEXT_BYTES = 100 * 1024;
+	const TEXT_FILE = /\.(txt|md|markdown|json|jsonc|js|mjs|cjs|jsx|ts|tsx|py|java|kt|c|h|cc|cpp|hpp|cs|go|rs|rb|php|swift|sh|bash|ps1|bat|yml|yaml|toml|ini|cfg|xml|html|htm|css|scss|csv|tsv|log|sql|vue|svelte|gradle|properties)$/i;
+	let dragDepth = 0;
+	const composerBox = document.querySelector('.composer-box');
+	/** @param {DragEvent} e */
+	const carriesFiles = e => !!e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+	const clearDropTarget = () => { dragDepth = 0; composerBox?.classList.remove('drop-target'); };
+
+	/** Wraps text in a code fence long enough not to be closed by anything inside it. @param {string} name @param {string} text */
+	function fenced(name, text) {
+		let fence = '```';
+		while (text.includes(fence)) { fence += '`'; }
+		return `${name}\n${fence}\n${text.replace(/\n$/, '')}\n${fence}\n`;
+	}
+
+	/** @param {File[]} files */
+	async function takeDroppedFiles(files) {
+		const images = files.filter(f => f.type.startsWith('image/'));
+		const skipped = [];
+		if (images.length) { addImageFiles(images); }
+		for (const file of files.filter(f => !f.type.startsWith('image/'))) {
+			const readable = file.type.startsWith('text/') || TEXT_FILE.test(file.name);
+			if (!readable || file.size > MAX_DROPPED_TEXT_BYTES) { skipped.push(file.name); continue; }
+			try {
+				insertText(els.input, fenced(file.name, await file.text()));
+			} catch {
+				skipped.push(file.name);
+			}
+		}
+		if (skipped.length) {
+			showNotice(`Not attached: ${skipped.slice(0, 3).join(', ')}${skipped.length > 3 ? ` and ${skipped.length - 3} more` : ''}. Images and text files up to ${MAX_DROPPED_TEXT_BYTES / 1024} KB can be dropped here.`, true);
+		}
+		els.input.focus();
+	}
+
+	document.addEventListener('dragenter', e => {
+		if (!carriesFiles(e)) { return; }
+		e.preventDefault();
+		if (!SETTINGS_ONLY) { dragDepth++; composerBox?.classList.add('drop-target'); }
+	});
+	document.addEventListener('dragover', e => {
+		if (!carriesFiles(e)) { return; }
+		e.preventDefault();
+		if (e.dataTransfer) { e.dataTransfer.dropEffect = SETTINGS_ONLY ? 'none' : 'copy'; }
+	});
+	document.addEventListener('dragleave', e => {
+		if (!carriesFiles(e)) { return; }
+		dragDepth = Math.max(0, dragDepth - 1);
+		if (!dragDepth) { composerBox?.classList.remove('drop-target'); }
+	});
+	document.addEventListener('drop', e => {
+		if (!carriesFiles(e)) { return; }
+		e.preventDefault();
+		clearDropTarget();
+		if (SETTINGS_ONLY || !e.dataTransfer) { return; }
+		void takeDroppedFiles(Array.from(e.dataTransfer.files));
+	});
+	window.addEventListener('blur', clearDropTarget);
 	els.enhanceButton.addEventListener('click', enhance);
 
 	// ---- Voice input ------------------------------------------------------------

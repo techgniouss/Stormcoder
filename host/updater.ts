@@ -161,7 +161,17 @@ export class UpdateService {
 				await this.checkWithoutUpdater();
 				return;
 			}
-			const backend = await this.getBackend();
+			let backend: UpdaterBackend;
+			try {
+				backend = await this.getBackend();
+			} catch (err) {
+				// The updater itself would not load (a broken install, a packaging mistake). Do not leave the
+				// person with only an error: still say whether a newer release exists, and link to it.
+				this.backend = undefined;
+				this.opts.log?.('error', `updater: could not load the updater, checking GitHub instead: ${err instanceof Error ? err.message : String(err)}`);
+				await this.checkWithoutUpdater();
+				return;
+			}
 			await backend.checkForUpdates();
 			// The outcome arrives through the backend's events; a check that raised none still ends.
 			if (this.current.status === 'checking') { this.set({ status: 'uptodate', checkedAt: Date.now() }); }

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Drag and drop.** Drop images or small text files onto the chat to attach them; the composer shows where they will land.
+- **Updates.** If the updater cannot load, Stormcoder still checks GitHub and links to the newer release instead of showing only an error.
+
 ## 1.4.2
 
 - **Pasting images.** Ctrl+V now uses the native paste, so a copied screenshot attaches. The app had been reading the clipboard through a permission it refuses.

@@ -41,6 +41,17 @@ try {
 	assert.equal(compareVersions('1.3.6-beta.1', '1.3.6'), -1);
 	assert.equal(compareVersions('1.3', '1.3.1'), -1);
 
+	// An updater that will not load (autoUpdater missing) does not end in a bare error: the release is still reported.
+	{
+		const service = new UpdateService({ backend: async () => { throw new Error('autoUpdater missing'); }, version: '1.4.1', canSelfUpdate: true, repo: 'o/r', initialDelayMs: 0, latestRelease: async () => ({ version: '1.4.2', url: 'https://example.test/r' }) });
+		await service.check(true);
+		const s = service.state();
+		assert.equal(s.status, 'available');
+		assert.equal(s.version, '1.4.2');
+		assert.equal(s.releaseUrl, 'https://example.test/r');
+		assert.equal(s.error, undefined);
+	}
+
 	// A newer release downloads by itself, reports progress, and waits to be installed.
 	{
 		const { service, fake, seen } = make(async b => {
