@@ -157,8 +157,7 @@
 		engineStatus: $('engineStatus'),
 		engineInstall: $('engineInstall'),
 		engineRestart: $('engineRestart'),
-		engineFastInput: /** @type {HTMLInputElement} */ ($('engineFastInput')),
-		saveEngineFast: $('saveEngineFast'),
+		engineFastSelect: /** @type {HTMLSelectElement} */ ($('engineFastSelect')),
 		engineNotice: $('engineNotice'),
 		providerSelect: /** @type {HTMLSelectElement} */ ($('providerSelect')),
 		modelSelect: /** @type {HTMLSelectElement} */ ($('modelSelect')),
@@ -183,8 +182,7 @@
 		notificationsSelect: /** @type {HTMLSelectElement} */ ($('notificationsSelect')),
 		toolCallsSelect: /** @type {HTMLSelectElement} */ ($('toolCallsSelect')),
 		voiceProviderSelect: /** @type {HTMLSelectElement} */ ($('voiceProviderSelect')),
-		voiceModelInput: /** @type {HTMLInputElement} */ ($('voiceModelInput')),
-		saveVoiceModel: $('saveVoiceModel'),
+		voiceModelSelect: /** @type {HTMLSelectElement} */ ($('voiceModelSelect')),
 		memoryRecentRunsInput: /** @type {HTMLInputElement} */ ($('memoryRecentRunsInput')),
 		saveMemoryRecentRuns: $('saveMemoryRecentRuns'),
 		memoryAutoPropose: /** @type {HTMLInputElement} */ ($('memoryAutoPropose')),
@@ -1466,8 +1464,7 @@
 		if (els.enableMemory) { els.enableMemory.checked = !!generalConfig.memoryEnabled; }
 		if (els.notificationsSelect) { els.notificationsSelect.value = generalConfig.notifications; }
 		if (els.toolCallsSelect) { els.toolCallsSelect.value = generalConfig.toolCalls; }
-		if (els.voiceProviderSelect) { els.voiceProviderSelect.value = generalConfig.voiceProvider; }
-		if (els.voiceModelInput && document.activeElement !== els.voiceModelInput) { els.voiceModelInput.value = generalConfig.voiceModel; }
+		fillVoiceSelects();
 		if (els.memoryRecentRunsInput && document.activeElement !== els.memoryRecentRunsInput) {
 			els.memoryRecentRunsInput.value = String(generalConfig.memoryRecentRuns);
 			els.memoryRecentRunsInput.disabled = !generalConfig.memoryEnabled;
@@ -1713,6 +1710,7 @@
 		renderAutoRouting();
 		renderApprovalList();
 		renderEngine();
+		fillVoiceSelects();
 		renderSkillList();
 		vscode.postMessage({ type: 'listMcp' });
 		memoryPost({ type: 'memoryList' });
@@ -2017,6 +2015,124 @@
 	let hostNoticeShown = false;
 
 	/** Renders the Agent-engine cards, SDK status and buttons (radio-style, one selected). */
+	/** Price tier from a model's name, mirroring `src/providers/modelCost.ts` (the page cannot import it): 0 is cheapest. */
+	function costTier(id) {
+		if (/nano|lite|tiny|\b1b\b|-1b\b/i.test(id)) { return 0; }
+		if (/(?<![a-z])mini(?![a-z])|ministral|small|instant|haiku|flash|\b[2-9]b\b|-[2-9]b\b/i.test(id)) { return 1; }
+		if (/(?<![a-z])pro(?![a-z])|opus|\bmax\b|ultra|-high\b|thinking/i.test(id)) { return 3; }
+		return 2;
+	}
+
+	/** The first dotted number of a model id, as numbers, for ordering versions. @param {string} id */
+	function versionOf(id) {
+		const m = /(\d+(?:\.\d+)*)/.exec(id);
+		return m ? m[1].split('.').map(Number) : [0];
+	}
+
+	/** Cheapest first; within a price tier the older version leads. @param {string[]} ids */
+	function byCheapest(ids) {
+		return [...ids].sort((a, b) => {
+			if (costTier(a) !== costTier(b)) { return costTier(a) - costTier(b); }
+			const va = versionOf(a);
+			const vb = versionOf(b);
+			for (let i = 0; i < Math.max(va.length, vb.length); i++) {
+				if ((va[i] || 0) !== (vb[i] || 0)) { return (va[i] || 0) - (vb[i] || 0); }
+			}
+			return 0;
+		});
+	}
+
+	/** Providers the user has a key for (a subscription sign-in is not a key). */
+	function keyedProviders() { return providers.filter(p => p.hasApiKey || p.hasEnvKey); }
+
+	const requestedCatalogs = new Set();
+	/** Asks the host for a provider's live model list once, for the pickers that offer it. @param {string} id */
+	function ensureCatalog(id) {
+		if (fetchedModels[id] || requestedCatalogs.has(id)) { return; }
+		requestedCatalogs.add(id);
+		vscode.postMessage({ type: 'listModels', provider: id });
+	}
+
+	/** Adds an <option> to a select or group and returns it. @param {Node} parent @param {string} value @param {string} text */
+	function addOption(parent, value, text) {
+		const opt = document.createElement('option');
+		opt.value = value;
+		opt.textContent = text;
+		parent.appendChild(opt);
+		return opt;
+	}
+
+	/**
+	 * Fills the engine's fast-model picker: "Automatic" (the cheapest linked model) and every model the
+	 * user's linked providers list right now, cheapest first. A saved value no longer offered stays
+	 * visible, so the page never shows something other than what is stored.
+	 */
+	function fillEngineFastSelect() {
+		const sel = els.engineFastSelect;
+		if (!sel) { return; }
+		const current = engineConfig.fastModel || '';
+		clearOptions(sel);
+		addOption(sel, '', 'Automatic · cheapest linked');
+		let found = current === '';
+		for (const p of keyedProviders()) {
+			ensureCatalog(p.id);
+			const ids = byCheapest((fetchedModels[p.id] || []).map(e => e.id));
+			if (!ids.length) { continue; }
+			const group = document.createElement('optgroup');
+			group.label = p.label;
+			for (const id of ids) {
+				addOption(group, p.id + ':' + id, id);
+				if (p.id + ':' + id === current) { found = true; }
+			}
+			sel.appendChild(group);
+		}
+		if (!found) { addOption(sel, current, current + ' · not in your linked list'); }
+		sel.value = current;
+	}
+
+	/** A model that can transcribe speech, by name. */
+	const SPEECH_MODEL = /whisper|transcribe|stt|speech|parakeet|canary/i;
+	/** What the host uses when no speech model is chosen. @param {string} provider */
+	function defaultVoiceModel(provider) { return provider === 'groq' ? 'whisper-large-v3-turbo' : 'whisper-1'; }
+
+	/**
+	 * Voice settings: only providers with an API key can be chosen (the others stay listed, greyed, with
+	 * the reason), and the model list is the chosen provider's own speech models, not a blank box.
+	 */
+	function fillVoiceSelects() {
+		const provSel = els.voiceProviderSelect;
+		const modelSel = els.voiceModelSelect;
+		const chosen = generalConfig.voiceProvider || 'off';
+		if (provSel) {
+			for (const opt of [...provSel.options]) {
+				if (opt.value === 'off') { continue; }
+				const p = providers.find(x => x.id === opt.value);
+				const base = opt.dataset.label || (opt.dataset.label = opt.textContent.replace(/ · .*$/, ''));
+				const usable = opt.value === 'custom' ? !!(p && (p.baseUrlOverride || p.hasApiKey)) : !!(p && (p.hasApiKey || p.hasEnvKey) && p.authKind !== 'oauth');
+				opt.disabled = !usable && opt.value !== chosen;
+				opt.textContent = usable || opt.value === chosen ? base : base + (opt.value === 'custom' ? ' · set an address first' : ' · no API key');
+			}
+			provSel.value = chosen;
+		}
+		if (!modelSel) { return; }
+		const current = generalConfig.voiceModel || '';
+		clearOptions(modelSel);
+		addOption(modelSel, '', chosen === 'off' ? 'Provider default' : 'Provider default · ' + defaultVoiceModel(chosen));
+		modelSel.disabled = chosen === 'off';
+		let found = current === '';
+		if (chosen !== 'off') {
+			ensureCatalog(chosen);
+			const all = (fetchedModels[chosen] || []).map(e => e.id);
+			// A self-hosted server may name its speech models anything, so it is offered everything it lists.
+			for (const id of chosen === 'custom' ? all : all.filter(m => SPEECH_MODEL.test(m))) {
+				addOption(modelSel, id, id);
+				if (id === current) { found = true; }
+			}
+		}
+		if (!found) { addOption(modelSel, current, current + ' · saved'); }
+		modelSel.value = current;
+	}
+
 	function renderEngine() {
 		if (!els.engineList) { return; }
 		els.engineList.innerHTML = '';
@@ -2065,13 +2181,13 @@
 				hostNoticeShown = false;
 			} else if (pendingFastModel !== null) {
 				els.engineNotice.textContent = engineConfig.fastModel === pendingFastModel
-					? (pendingFastModel ? 'Saved. The engine uses it from its next request.' : 'Saved. The engine uses the chat\'s own model for background requests.')
-					: 'That value was not accepted. Use the form provider:model, for example openai:gpt-4o-mini.';
+					? (pendingFastModel ? 'Saved. The engine uses it from its next request.' : 'Saved. The engine picks the cheapest linked model for background requests.')
+					: 'That choice was not accepted.';
 				pendingFastModel = null;
 			}
 		}
 		els.engineRestart?.classList.toggle('hidden', !pending);
-		if (els.engineFastInput && document.activeElement !== els.engineFastInput) { els.engineFastInput.value = engineConfig.fastModel; }
+		fillEngineFastSelect();
 	}
 
 	/** Renders the Agent-permissions cards in the settings panel (radio-style, one active). */
@@ -3234,16 +3350,11 @@
 	els.approvalSelect?.addEventListener('change', () => setApproval(els.approvalSelect.value));
 	els.engineInstall?.addEventListener('click', () => vscode.postMessage({ type: 'installEngine' }));
 	els.engineRestart?.addEventListener('click', () => vscode.postMessage({ type: 'restartApp' }));
-	els.saveEngineFast?.addEventListener('click', () => {
-		const text = els.engineFastInput.value.trim();
-		if (text && !/^[^:\s]+:\S.*$/.test(text)) {
-			els.engineNotice.textContent = 'Use the form provider:model, for example openai:gpt-4o-mini.';
-			return;
-		}
+	els.engineFastSelect?.addEventListener('change', () => {
 		// Not "saved" until the host says so: the next config message carries what it kept.
 		els.engineNotice.textContent = 'Saving…';
-		pendingFastModel = text;
-		vscode.postMessage({ type: 'setEngineFast', text });
+		pendingFastModel = els.engineFastSelect.value;
+		vscode.postMessage({ type: 'setEngineFast', text: pendingFastModel });
 	});
 	els.providerSelect.addEventListener('change', () => {
 		selectedProvider = els.providerSelect.value;
@@ -3334,9 +3445,10 @@
 	for (const [select, key] of /** @type {[HTMLSelectElement, string][]} */ ([[els.notificationsSelect, 'notifications'], [els.toolCallsSelect, 'chat.toolCalls'], [els.voiceProviderSelect, 'voice.provider']])) {
 		select?.addEventListener('change', () => vscode.postMessage({ type: 'setPreference', key, choice: select.value }));
 	}
-	els.saveVoiceModel?.addEventListener('click', () => {
-		vscode.postMessage({ type: 'setPreference', key: 'voice.model', choice: els.voiceModelInput.value.trim() });
+	els.voiceModelSelect?.addEventListener('change', () => {
+		vscode.postMessage({ type: 'setPreference', key: 'voice.model', choice: els.voiceModelSelect.value });
 	});
+	els.voiceProviderSelect?.addEventListener('change', () => { generalConfig.voiceProvider = els.voiceProviderSelect.value; fillVoiceSelects(); });
 	els.enableMemory?.addEventListener('change', () => {
 		generalConfig.memoryEnabled = els.enableMemory.checked;
 		els.memoryRecentRunsInput.disabled = !generalConfig.memoryEnabled;
@@ -3605,6 +3717,10 @@
 		}
 	}
 
+	/** Set by any `paste` event; the Ctrl+V handler below checks it to know the native paste worked. */
+	let nativePasteSeen = false;
+	document.addEventListener('paste', () => { nativePasteSeen = true; }, true);
+
 	document.addEventListener('keydown', (e) => {
 		// Escape closes the settings / history panels from anywhere in the view.
 		if (e.key === 'Escape' && !els.settingsPanel.classList.contains('hidden')) {
@@ -3643,8 +3759,12 @@
 				el.dispatchEvent(new Event('input', { bubbles: true }));
 			}
 		} else if (key === 'v' && !e.shiftKey && el) {
-			e.preventDefault();
-			void pasteFromClipboard(el);
+			// Let the native paste run: it fires `paste` with the clipboard's images and text, and needs no
+			// permission. navigator.clipboard.read() is refused in the desktop app ("Read permission
+			// denied"), which is why pasted screenshots never arrived. Only if no paste event shows up
+			// (a host that swallows the shortcut) fall back to the async clipboard.
+			nativePasteSeen = false;
+			setTimeout(() => { if (!nativePasteSeen) { void pasteFromClipboard(el); } }, 200);
 		} else if (key === 'z' && el) {
 			e.preventDefault();
 			document.execCommand(e.shiftKey ? 'redo' : 'undo');
@@ -3788,6 +3908,8 @@
 				for (const filler of roleModelFillers.values()) {
 					if (filler.providerOf() === msg.provider) { filler.fill(); }
 				}
+				fillEngineFastSelect();
+				fillVoiceSelects();
 				break;
 			case 'token': {
 				const s = sessionFor(msg);

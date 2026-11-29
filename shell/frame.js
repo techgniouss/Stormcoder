@@ -192,7 +192,7 @@
 		sel.addEventListener('change', sync);
 		sync();
 	}
-	for (const id of settingsWindow ? ['notificationsSelect', 'toolCallsSelect', 'voiceProviderSelect'] : ['providerSelect', 'modelSelect', 'approvalSelect']) {
+	for (const id of settingsWindow ? ['notificationsSelect', 'toolCallsSelect', 'voiceProviderSelect', 'voiceModelSelect', 'engineFastSelect'] : ['providerSelect', 'modelSelect', 'approvalSelect']) {
 		const el = /** @type {HTMLSelectElement | null} */ (document.getElementById(id));
 		if (el) { buildPicker(el); }
 	}

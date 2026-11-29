@@ -135,14 +135,34 @@ declare const __ANTIGRAVITY_CLIENT_SECRET__: string | undefined;
  * user data folder), then the value baked into this build. Exported for tests.
  */
 export function antigravityClientSecret(): string {
-	const baked = typeof __ANTIGRAVITY_CLIENT_SECRET__ === 'string' ? __ANTIGRAVITY_CLIENT_SECRET__ : '';
-	const secret = process.env['ANTIGRAVITY_CLIENT_SECRET'] || baked;
-	if (!secret) {
+	const found = antigravitySecretSource();
+	if (!found) {
 		throw new Error('Google Antigravity sign-in needs ANTIGRAVITY_CLIENT_SECRET, and this build does not include it. Set it as an environment variable, or put '
 			+ 'ANTIGRAVITY_CLIENT_SECRET=<value> in a file named .env inside Stormcoder\'s user data folder '
 			+ '(Menu > Open logs folder, one level up), then restart Stormcoder.');
 	}
-	return secret;
+	return found.value;
+}
+
+/** Strips what a pasted secret often carries: surrounding whitespace, a trailing newline and wrapping quotes. */
+function cleanSecret(raw: string): string {
+	let value = raw.trim();
+	if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith('\'') && value.endsWith('\'')))) {
+		value = value.slice(1, -1).trim();
+	}
+	return value;
+}
+
+/**
+ * Where the secret in use comes from and how long it is: never the value itself. An environment
+ * variable beats the value baked into the build, so a stale one on the machine silently wins; this is
+ * what lets an error say so.
+ */
+export function antigravitySecretSource(): { value: string; source: 'environment' | 'build'; length: number } | undefined {
+	const baked = typeof __ANTIGRAVITY_CLIENT_SECRET__ === 'string' ? cleanSecret(__ANTIGRAVITY_CLIENT_SECRET__) : '';
+	const env = cleanSecret(process.env['ANTIGRAVITY_CLIENT_SECRET'] ?? '');
+	const value = env || baked;
+	return value ? { value, source: env ? 'environment' : 'build', length: value.length } : undefined;
 }
 
 /** Which providers have a built-in web sign-in (no `authUrl` setting needed). */
@@ -687,7 +707,16 @@ export async function signInAntigravity(store: OAuthTokenStore): Promise<boolean
 		code_verifier: pkce.verifier,
 	});
 	if (typeof json?.access_token !== 'string') {
-		throw new Error(`Antigravity sign-in failed (HTTP ${status}): ${JSON.stringify(json?.error ?? json).slice(0, 200)}`);
+		const reason = JSON.stringify(json?.error ?? json).slice(0, 200);
+		// Google answers invalid_client when the client secret does not match the client id: the browser
+		// step succeeded, only this code-for-token exchange failed.
+		const used = antigravitySecretSource();
+		const where = !used ? 'none found'
+			: `${used.length} characters, taken from ${used.source === 'environment' ? 'the environment variable or .env file, which overrides the value built into the app' : 'the value built into this app'}`;
+		const hint = json?.error === 'invalid_client'
+			? ` The browser sign-in worked, but Google rejected the app's client secret (${where}). It must be the exact, complete secret for this client; a Google client secret is normally 35 characters starting with GOCSPX-. Fix or remove the environment variable, then restart Stormcoder.`
+			: '';
+		throw new Error(`Antigravity sign-in failed (HTTP ${status}): ${reason}.${hint}`);
 	}
 	const who = await fetchGoogleIdentity(json.access_token);
 	const base = toRecord('antigravity', json, who?.id);

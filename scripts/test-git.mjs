@@ -77,9 +77,14 @@ await rejects(g.diff(repo, '../outside', 'unstaged'), 'path');
 // File text, and the refusals.
 assert.equal((await g.fileText(repo, 'new.txt')).text, 'brand new\n');
 await rejects(g.fileText(repo, '.git/config'), 'path');
-fs.symlinkSync('/etc/hostname', path.join(repo, 'link.txt'));
-await rejects(g.fileText(repo, 'link.txt'), 'path');
-fs.rmSync(path.join(repo, 'link.txt'));
+try {
+	fs.symlinkSync('/etc/hostname', path.join(repo, 'link.txt'));
+	await rejects(g.fileText(repo, 'link.txt'), 'path');
+	fs.rmSync(path.join(repo, 'link.txt'));
+} catch (err) {
+	// Windows does not allow creating a symlink without a privilege; the refusal is covered on other systems.
+	if (!err || err.code !== 'EPERM') { throw err; }
+}
 write(repo, 'bin.dat', Buffer.from([0, 1, 2, 3]).toString('latin1'));
 fs.writeFileSync(path.join(repo, 'bin.dat'), Buffer.from([0, 1, 2, 3]));
 assert.equal((await g.fileText(repo, 'bin.dat')).binary, true);
@@ -280,3 +285,13 @@ await rejects(g.pullRequestUrl(repo), 'no-remote');
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('test-git: all assertions passed');
+
+// An empty path list is a no-op, never "everything".
+{
+	write(repo, 'guard-a.txt', 'a\n');
+	await g.stage(repo, []);
+	assert.equal((await g.status(repo)).files.find(f => f.path === 'guard-a.txt').staged, false, 'stage([]) stages nothing');
+	await g.stage(repo, ['guard-a.txt']);
+	await g.unstage(repo, []);
+	assert.equal((await g.status(repo)).files.find(f => f.path === 'guard-a.txt').staged, true, 'unstage([]) unstages nothing');
+}

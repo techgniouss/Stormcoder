@@ -5,6 +5,8 @@
 
 import * as vscode from 'vscode';
 import { ProviderRegistry } from '../providers/registry';
+import { compareVersionsDesc } from '../providers/modelCost';
+export { compareVersionsDesc };
 import { ModelEntry, ProviderInfo, entrySupportsTools, modelSupportsVision } from '../providers/types';
 
 /**
@@ -74,7 +76,7 @@ export interface RoleAssignment {
 // installed, so Auto must not gamble on it being reachable on the user's behalf. codex-cli is
 // the same: a local binary, and one that spends the user's ChatGPT/Codex quota, so it is only
 // ever used when pinned (for example as the review model).
-const NOT_AUTO_INFERRED = new Set(['custom', 'antigravity', 'copilot', 'grok', 'kiro', 'web_gemini', 'claude-code-cli', 'codex-cli']);
+export const NOT_AUTO_INFERRED = new Set(['custom', 'antigravity', 'copilot', 'grok', 'kiro', 'web_gemini', 'claude-code-cli', 'codex-cli']);
 
 /**
  * Models never selected *on the user's behalf*, however well they would serve the role.
@@ -83,7 +85,7 @@ const NOT_AUTO_INFERRED = new Set(['custom', 'antigravity', 'copilot', 'grok', '
  * a choice the user did not make — spending their credits on it is not ours to decide.
  * A user who wants one pins it per role, which bypasses inference entirely.
  */
-const NOT_AUTO_SELECTED_MODELS: RegExp[] = [/fable/i, /opus/i, /\bo[13]-pro\b/i, /gpt-[0-9.]+-pro\b/i];
+export const NOT_AUTO_SELECTED_MODELS: RegExp[] = [/fable/i, /opus/i, /\bo[13]-pro\b/i, /gpt-[0-9.]+-pro\b/i];
 
 /**
  * Models never used for inline completion, however capable.
@@ -333,7 +335,10 @@ export class RoleRouter {
 			}
 			const entries = this.catalog?.(providerId);
 			const chosen = this.registry.getModel(providerId);
-			const models = [...new Set([chosen, ...provider.info.suggestedModels].filter(m => !!m))];
+			// With a fetched catalog, the account's own live models (newest version first) replace the
+			// static suggestions, which go stale as vendors release; without one, the suggestions apply.
+			const live = entries?.length ? entries.map(entry => entry.id).sort(compareVersionsDesc).slice(0, 40) : provider.info.suggestedModels;
+			const models = [...new Set([chosen, ...live].filter(m => !!m))];
 			models.forEach((model, index) => {
 				if (!this.selectable(role, providerId, provider.info, entries, model, needs)) {
 					return;

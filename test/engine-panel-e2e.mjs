@@ -121,15 +121,11 @@ try {
 	await page.click('[data-view=settings]');
 	await settings.getByRole('button', { name: 'Agent engine' }).click();
 
-	// 6. The fast-model field rejects what is not provider:model and keeps what is.
-	const input = settings.locator('#engineFastInput');
-	await input.fill('not a model');
-	await settings.locator('#saveEngineFast').click();
-	assert.match(await settings.locator('#engineNotice').textContent(), /provider:model/);
-	await page.waitForTimeout(300);
-	assert.equal(saved('stormcoder.engine.fastModel'), undefined, 'a bad value is not saved');
-	await input.fill('openai:gpt-4o-mini');
-	await settings.locator('#saveEngineFast').click();
+	// 6. The fast-model picker starts on Automatic and keeps a pick once the host confirms it.
+	const input = settings.locator('#engineFastSelect');
+	assert.equal(await input.inputValue(), '', 'Automatic (cheapest linked) is the default');
+	const pickFast = value => input.evaluate((el, v) => { if (![...el.options].some(o => o.value === v)) { const o = document.createElement('option'); o.value = v; o.textContent = v; el.appendChild(o); } el.value = v; el.dispatchEvent(new Event('change', { bubbles: true })); }, value);
+	await pickFast('openai:gpt-4o-mini');
 	await until(() => saved('stormcoder.engine.fastModel') === 'openai:gpt-4o-mini', 'the fast model to be saved');
 	// "Saved" is said only once the host has confirmed it (the notice passes through "Saving…").
 	await settings.locator('#engineNotice', { hasText: /^Saved/ }).waitFor({ timeout: 5000 });
@@ -156,7 +152,7 @@ try {
 	const again = page.frameLocator('#view-settings');
 	await again.getByRole('button', { name: 'Agent engine' }).click();
 	await again.locator('.approval-card[aria-checked=true]', { hasText: 'Claude Code engine' }).waitFor();
-	assert.equal(await again.locator('#engineFastInput').inputValue(), 'openai:gpt-4o-mini');
+	assert.equal(await again.locator('#engineFastSelect').inputValue(), 'openai:gpt-4o-mini');
 	assert.match(await again.locator('#engineStatus').textContent(), /0\.3\.17 is installed/);
 
 	assert.deepEqual(errors, [], `page errors: ${errors.join('; ')}`);

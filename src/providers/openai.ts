@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { CHATGPT_MODELS, chatgptAgentStep, chatgptStreamChat, isChatGptToken } from './chatgptBackend';
+import { fetchChatGptModels, chatgptAgentStep, chatgptStreamChat, isChatGptToken } from './chatgptBackend';
 import { OpenAICompatibleProvider } from './openaiCompatible';
 import { AgentRequest, AgentStep, ChatRequest, ModelEntry, ProviderInfo, StreamChatResult } from './types';
 
@@ -71,8 +71,8 @@ export class OpenAIProvider extends OpenAICompatibleProvider {
 
 	override async listModels(apiKey: string, baseUrl: string, signal: AbortSignal): Promise<ModelEntry[]> {
 		if (usesChatGptBackend(apiKey, baseUrl)) {
-			// The ChatGPT backend has no models endpoint; it serves a fixed set.
-			return CHATGPT_MODELS.map(id => ({ id }));
+			// Asked of the backend (so new models show up); the curated set is the fallback.
+			return (await fetchChatGptModels(apiKey, signal)).map(id => ({ id }));
 		}
 		return super.listModels(apiKey, baseUrl, signal);
 	}

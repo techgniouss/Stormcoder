@@ -9,6 +9,7 @@ import {
 	StreamChatResult, ToolCall, apiFetch, describeHttpError, readSSE, retryNotice,
 } from './types';
 import { parseToolArgs } from './toolCalls';
+import { cheapestModel } from './modelCost';
 import { CLOSE_MARK, OPEN_MARK } from '../persona/thinking';
 
 /**
@@ -21,6 +22,8 @@ import { CLOSE_MARK, OPEN_MARK } from '../persona/thinking';
 const CHATGPT_RESPONSES_URL = 'https://chatgpt.com/backend-api/codex/responses';
 
 /**
+ * Last-resort fallback for the models the ChatGPT-account Codex backend accepts; the live list from
+ * {@link fetchChatGptModels} replaces it, and a refusal is retried on the cheapest remaining model.
  * Models the ChatGPT-account Codex backend actually accepts. This is NOT the OpenAI
  * Platform API's model set — `gpt-5`, `gpt-4o`, every o-series id, and most `-codex`
  * suffixed names return HTTP 400 "not supported when using Codex with a ChatGPT
@@ -31,6 +34,79 @@ const CHATGPT_RESPONSES_URL = 'https://chatgpt.com/backend-api/codex/responses';
  * dropdown default). Re-sweep and update when OpenAI rotates model names.
  */
 export const CHATGPT_MODELS = ['gpt-5.4-mini', 'gpt-5.4', 'gpt-5.5'];
+
+const CHATGPT_MODELS_URL = 'https://chatgpt.com/backend-api/codex/models';
+const DISCOVERY_TTL_MS = 10 * 60 * 1000;
+const DISCOVERY_TIMEOUT_MS = 8000;
+
+/** What this process has learned about one ChatGPT account's models. Accounts differ, so nothing here is shared between them. */
+interface AccountModels {
+	/** Every slug the backend reported, hidden ones included: an explicit pick of one of those may still work. */
+	allowed: Set<string>;
+	/** The slugs it lists for picking. Empty until discovery succeeds. */
+	listed: string[];
+	/** Models the backend refused for this account during this session. */
+	rejected: Set<string>;
+	/** Picks already announced, so the same swap is said once per session rather than on every request. */
+	announced: Set<string>;
+	/** When discovery last ran (success or not), so a failing endpoint is not retried on every request. */
+	at: number;
+}
+const accounts = new Map<string, AccountModels>();
+
+/** A stable key for the signed-in account: its id when the token carries one, else the token's tail. */
+function accountKey(token: string): string {
+	try { return accountId(token); } catch { return token.slice(-24); }
+}
+
+function accountModels(token: string): AccountModels {
+	const key = accountKey(token);
+	let entry = accounts.get(key);
+	if (!entry) {
+		entry = { allowed: new Set(), listed: [], rejected: new Set(), announced: new Set(), at: 0 };
+		accounts.set(key, entry);
+	}
+	return entry;
+}
+
+/** The caller's signal plus a deadline, so a stalled models endpoint can never hold a request or a model list open. */
+function withDeadline(signal: AbortSignal | undefined): AbortSignal {
+	const deadline = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS);
+	if (!signal) { return deadline; }
+	const joined = new AbortController();
+	const abort = () => joined.abort();
+	for (const s of [signal, deadline]) {
+		if (s.aborted) { abort(); } else { s.addEventListener('abort', abort, { once: true }); }
+	}
+	return joined.signal;
+}
+
+/**
+ * Asks the ChatGPT backend which models this account can use, so new releases appear without an
+ * app update. Falls back to the curated {@link CHATGPT_MODELS} when the endpoint is unreachable or
+ * answers in a shape this code does not know.
+ */
+export async function fetchChatGptModels(accessToken: string, signal?: AbortSignal): Promise<string[]> {
+	const state = accountModels(accessToken);
+	state.at = Date.now();
+	try {
+		const res = await fetch(`${CHATGPT_MODELS_URL}?client_version=1.0.0`, {
+			headers: { ...headers(accessToken), 'Accept': 'application/json' },
+			signal: withDeadline(signal),
+		});
+		if (!res.ok) { return CHATGPT_MODELS; }
+		const json: any = await res.json();
+		const list: any[] = Array.isArray(json?.models) ? json.models : [];
+		const all = list.filter(m => m && typeof m.slug === 'string' && m.slug);
+		const listed = all.filter(m => m.visibility !== 'hide' && m.visibility !== 'none').map(m => String(m.slug));
+		if (!listed.length) { return CHATGPT_MODELS; }
+		state.allowed = new Set(all.map(m => String(m.slug)));
+		state.listed = [...new Set(listed)];
+		return state.listed;
+	} catch {
+		return CHATGPT_MODELS;
+	}
+}
 
 /** True when the stored OpenAI credential is a ChatGPT OAuth access token. */
 export function isChatGptToken(apiKey: string): boolean {
@@ -70,18 +146,58 @@ function headers(accessToken: string): Record<string, string> {
 	};
 }
 
-/** The backend only serves Codex models; map anything else onto the default. */
+/** True for the backend's "this model is not served to a ChatGPT account" refusal. */
+function isModelRefusal(err: unknown): boolean {
+	return /not supported when using Codex|model_not_found|unsupported model/i.test(err instanceof Error ? err.message : String(err));
+}
+
 /**
- * The model to request: `model` when a ChatGPT sign-in can serve it, otherwise the first
- * that can — said out loud, since the reply would otherwise be credited to a model that
- * never ran (a model setting left over from an API key, say).
+ * The model to request. The caller's pick is kept whenever the account is known to serve it, or when
+ * nothing is known yet. Otherwise the cheapest model the account really offers is chosen, said out
+ * loud, since the reply would otherwise be credited to a model that never ran. The offer comes from
+ * the backend's own list; the curated fallback applies only when that list cannot be read.
  */
-function normalizeModel(model: string, onNotice?: (text: string) => void): string {
-	if (CHATGPT_MODELS.includes(model)) {
+async function resolveModel(token: string, model: string, signal: AbortSignal | undefined, onNotice?: (text: string) => void): Promise<string> {
+	const state = accountModels(token);
+	if (!state.listed.length && Date.now() - state.at > DISCOVERY_TTL_MS) {
+		await fetchChatGptModels(token, signal);
+	}
+	const offered = state.listed.length ? state.listed : CHATGPT_MODELS;
+	const usable = state.listed.length ? state.allowed.has(model) : CHATGPT_MODELS.includes(model);
+	if (usable && !state.rejected.has(model)) {
 		return model;
 	}
-	onNotice?.(`${model} isn't available with a ChatGPT sign-in, so ${CHATGPT_MODELS[0]} answered instead. Pick one of ${CHATGPT_MODELS.join(', ')}.`);
-	return CHATGPT_MODELS[0];
+	const pick = cheapestModel(offered, state.rejected) ?? cheapestModel(CHATGPT_MODELS, state.rejected) ?? CHATGPT_MODELS[0];
+	const said = `${model}>${pick}`;
+	if (!state.announced.has(said)) {
+		state.announced.add(said);
+		onNotice?.(`${model} isn't available with a ChatGPT sign-in, so ${pick} (the cheapest it offers) answered instead.`);
+	}
+	return pick;
+}
+
+/**
+ * Runs `attempt` with a usable model. If the backend still refuses the model (its list can lag its
+ * entitlements), that model is set aside for this account and the next-cheapest is tried, a few
+ * times at most.
+ */
+async function withModel<T>(token: string, wanted: string, signal: AbortSignal | undefined, onNotice: ((text: string) => void) | undefined, attempt: (model: string) => Promise<T>): Promise<T> {
+	const state = accountModels(token);
+	let model = await resolveModel(token, wanted, signal, onNotice);
+	for (let tries = 0; ; tries++) {
+		try {
+			return await attempt(model);
+		} catch (err) {
+			if (!isModelRefusal(err) || tries >= 3) { throw err; }
+			state.rejected.add(model);
+			// Learn what is really on offer now, then take the cheapest left.
+			await fetchChatGptModels(token, signal);
+			const next = cheapestModel(state.listed.length ? state.listed : CHATGPT_MODELS, state.rejected);
+			if (!next) { throw err; }
+			onNotice?.(`${model} was refused for this ChatGPT account; trying ${next}.`);
+			model = next;
+		}
+	}
 }
 
 /** Asks for the reasoning summary Codex streams, so a long think is visible rather than a silent pause. */
@@ -251,20 +367,20 @@ async function streamResponses(
 }
 
 export async function chatgptStreamChat(label: string, request: ChatRequest): Promise<StreamChatResult> {
-	const { truncated, finishReason } = await streamResponses(label, request.apiKey, {
-		model: normalizeModel(request.model, request.onNotice),
+	const { truncated, finishReason } = await withModel(request.apiKey, request.model, request.signal, request.onNotice, model => streamResponses(label, request.apiKey, {
+		model,
 		instructions: systemText(request.messages),
 		input: toInputItems(request.messages),
 		reasoning: REASONING,
 		store: false,
 		stream: true,
-	}, request.signal, request.onToken, request.onNotice);
+	}, request.signal, request.onToken, request.onNotice));
 	return { truncated, finishReason };
 }
 
 export async function chatgptAgentStep(label: string, request: AgentRequest): Promise<AgentStep> {
-	return streamResponses(label, request.apiKey, {
-		model: normalizeModel(request.model, request.onNotice),
+	return withModel(request.apiKey, request.model, request.signal, request.onNotice, model => streamResponses(label, request.apiKey, {
+		model,
 		instructions: systemText(request.messages),
 		input: toInputItems(request.messages),
 		reasoning: REASONING,
@@ -284,5 +400,5 @@ export async function chatgptAgentStep(label: string, request: AgentRequest): Pr
 		parallel_tool_calls: true,
 		store: false,
 		stream: true,
-	}, request.signal, request.onToken, request.onNotice);
+	}, request.signal, request.onToken, request.onNotice));
 }

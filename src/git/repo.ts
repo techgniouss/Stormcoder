@@ -619,12 +619,16 @@ export async function listFiles(cwd: string): Promise<{ files: string[]; truncat
 /** Stages the given paths (including deletions). */
 export async function stage(cwd: string, paths: string[]): Promise<void> {
 	const root = await requireRoot(cwd);
+	// An empty list must mean "nothing", never "everything": `git add -A --` alone stages the whole tree.
+	if (!paths.length) { return; }
 	await ok(['add', '-A', '--', ...paths.map(safeRelPath)], root);
 }
 
 /** Takes the given paths out of the index; the working tree is untouched. */
 export async function unstage(cwd: string, paths: string[]): Promise<void> {
 	const root = await requireRoot(cwd);
+	// Likewise: a bare `git reset` unstages everything.
+	if (!paths.length) { return; }
 	await ok(['reset', '-q', '--', ...paths.map(safeRelPath)], root);
 }
 

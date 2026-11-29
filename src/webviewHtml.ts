@@ -74,7 +74,7 @@ export const CHAT_APP_HTML = `
 					</select>
 				</div>
 				<label class="field-label" for="voiceProviderSelect">Voice input</label>
-				<p class="hint">Adds a microphone button to the message box. Your recording is sent to the provider chosen here to be turned into text, and is not kept. The text lands in the box for you to review; nothing reaches a model until you press Send. It needs an API key for that provider: a subscription sign-in does not cover speech-to-text.</p>
+				<p class="hint">Adds a microphone button to the message box. Your recording is sent to the provider chosen here to be turned into text, and is not kept. The text lands in the box for you to review; nothing reaches a model until you press Send. Only providers you have an API key for can be chosen: a subscription sign-in does not cover speech-to-text.</p>
 				<div class="settings-row">
 					<select id="voiceProviderSelect" class="settings-select" title="Who turns your recording into text">
 						<option value="off">Off</option>
@@ -83,10 +83,9 @@ export const CHAT_APP_HTML = `
 						<option value="custom">Custom (Local / Self-hosted) server</option>
 					</select>
 				</div>
-				<label class="field-label" for="voiceModelInput">Speech-to-text model</label>
+				<label class="field-label" for="voiceModelSelect">Speech-to-text model</label>
 				<div class="settings-row">
-					<input id="voiceModelInput" type="text" class="settings-number settings-text" maxlength="100" placeholder="Provider default" spellcheck="false" />
-					<button id="saveVoiceModel" class="mini-button">Save</button>
+					<select id="voiceModelSelect" class="settings-select" title="Which model turns your recording into text"></select>
 				</div>
 			</div>
 			</div>
@@ -161,11 +160,10 @@ export const CHAT_APP_HTML = `
 				<button id="engineRestart" class="mini-button hidden">Restart now</button>
 			</div>
 			<div class="general-settings">
-				<label class="field-label" for="engineFastInput">Fast model for the engine's background requests</label>
-				<p class="hint">As <code>provider:model</code>, for example <code>openai:gpt-4o-mini</code>. Empty uses the chat's own model. A cheap one keeps the engine's housekeeping inexpensive.</p>
+				<label class="field-label" for="engineFastSelect">Fast model for the engine's background requests</label>
+				<p class="hint"><strong>Automatic</strong> uses the cheapest model among the providers you have linked, so the engine's housekeeping stays inexpensive. Or choose a model yourself; the list is what your linked providers offer right now.</p>
 				<div class="settings-row">
-					<input id="engineFastInput" type="text" class="settings-textarea" placeholder="provider:model" maxlength="200" />
-					<button id="saveEngineFast" class="mini-button">Save</button>
+					<select id="engineFastSelect" class="settings-select" title="Model for the engine's background requests"></select>
 				</div>
 			</div>
 			<p class="hint">Second opinion: in <strong>Auto routing</strong>, pick a model for the <strong>Review</strong> role, for example <strong>Codex CLI</strong> (install it and run <code>codex login</code> first). With either engine it then reviews each Agent run that changed files, and <code>/review</code> goes straight to it. It reads your project but cannot change it.</p>

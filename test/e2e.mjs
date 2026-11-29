@@ -232,15 +232,14 @@ try {
 	await settings.locator('#notificationsSelectButton').click();
 	await settings.locator('.sc-menu .sc-item', { hasText: 'Also when a run finishes' }).click();
 	assert.equal(await waitSaved('stormcoder.notifications', 'all'), 'all');
-	await settings.locator('#voiceModelInput').fill('whisper-test');
-	await settings.locator('#saveVoiceModel').click();
+	const pickVoiceModel = value => settings.locator('#voiceModelSelect').evaluate((el, v) => { if (![...el.options].some(o => o.value === v)) { const o = document.createElement('option'); o.value = v; o.textContent = v; el.appendChild(o); } el.value = v; el.dispatchEvent(new Event('change', { bubbles: true })); }, value);
+	await pickVoiceModel('whisper-test');
 	assert.equal(await waitSaved('stormcoder.voice.model', 'whisper-test'), 'whisper-test');
 	// Back to the defaults the rest of this test expects.
 	await settings.locator('#toolCallsSelectButton').click();
 	await settings.locator('.sc-menu .sc-item', { hasText: 'Fold three or more' }).click();
 	assert.equal(await waitSaved('stormcoder.chat.toolCalls', 'grouped'), 'grouped');
-	await settings.locator('#voiceModelInput').fill('');
-	await settings.locator('#saveVoiceModel').click();
+	await pickVoiceModel('');
 	assert.equal(await waitSaved('stormcoder.voice.model', ''), '');
 	await settings.getByRole('button', { name: 'Agent permissions' }).click();
 	await settings.locator('.area.active[data-area=permissions]').waitFor();

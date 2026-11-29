@@ -29,6 +29,12 @@ try {
 	process.env.ANTIGRAVITY_CLIENT_SECRET = 'from-env';
 	assert.equal(withSecret.antigravityClientSecret(), 'from-env');
 	delete process.env.ANTIGRAVITY_CLIENT_SECRET;
+	// A pasted secret with a trailing newline or wrapping quotes is cleaned, and the source is reported without the value.
+	process.env.ANTIGRAVITY_CLIENT_SECRET = '  "padded-value"\n';
+	assert.equal(withSecret.antigravityClientSecret(), 'padded-value');
+	assert.deepEqual({ ...withSecret.antigravitySecretSource(), value: undefined }, { value: undefined, source: 'environment', length: 12 });
+	delete process.env.ANTIGRAVITY_CLIENT_SECRET;
+	assert.equal(withSecret.antigravitySecretSource().source, 'build');
 	// A build made without it (the variable was empty) fails with advice, and so does an unbundled one.
 	const without = await load('without', baked(''));
 	assert.throws(() => without.antigravityClientSecret(), /does not include it[\s\S]*\.env/);

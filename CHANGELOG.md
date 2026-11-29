@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Pasting images.** Ctrl+V now uses the native paste, so a copied screenshot attaches. The app had been reading the clipboard through a permission it refuses.
+- **ChatGPT sign-in models.** The model list comes from the backend instead of a fixed list, and a model the backend refuses is replaced by the cheapest one the account offers, with a notice. Auto routing reads each provider's live model list rather than fixed suggestions.
+- **Fast model.** Settings shows a picker of linked providers' models; the default, Automatic, is the cheapest linked model.
+- **Voice input.** Only providers with an API key can be chosen, and the speech model is a picker.
+- **Git staging.** Ticking one file no longer stages or unstages every file, and staged files slide between the groups.
+- **Updates.** Fixed "Cannot set properties of undefined (setting 'autoDownload')".
+- **Antigravity.** A rejected client secret is now explained instead of showing a bare `invalid_client`.
+
 ## 1.4.1
 
 - Interface polish.

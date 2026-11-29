@@ -84,7 +84,48 @@ const request = extra => ({
 	const notices = [];
 	await chatgptStreamChat('ChatGPT', request({ model: 'gpt-4o', onNotice: t => notices.push(t) }));
 	assert.strictEqual(bodies[0].model, 'gpt-5.4-mini');
-	assert.match(notices.join('\n'), /gpt-4o isn't available with a ChatGPT sign-in, so gpt-5\.4-mini answered/);
+	assert.match(notices.join('\n'), /gpt-4o isn't available with a ChatGPT sign-in, so gpt-5\.4-mini \(the cheapest it offers\) answered/);
+}
+
+// 4. A refusal of the chosen model blacklists it and retries on the next-cheapest, not a hard failure.
+{
+	const refusal = () => new Response(JSON.stringify({ detail: "The 'gpt-5.4-mini' model is not supported when using Codex with a ChatGPT account." }), { status: 400 });
+	const bodies = stubFetch([refusal, () => sse([{ type: 'response.output_text.delta', delta: 'ok' }, { type: 'response.completed' }])]);
+	const notices = [];
+	await chatgptStreamChat('ChatGPT', request({ model: 'gpt-5.4-mini', onNotice: t => notices.push(t) }));
+	assert.deepStrictEqual(bodies.map(b => b.model), ['gpt-5.4-mini', 'gpt-5.4']);
+	assert.match(notices.join(' '), /refused for this ChatGPT account; trying gpt-5\.4/);
+}
+
+// 5. The account's own list decides, per account: a new model is picked cheapest-first, a hidden one an
+//    explicit choice may still use, and what one account learns is not applied to another.
+{
+	const TOKEN_B = `${b64({ alg: 'none' })}.${b64({ 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-b' } })}.sig`;
+	const seen = [];
+	globalThis.fetch = async (url, init) => {
+		if (String(url).includes('/codex/models')) {
+			return new Response(JSON.stringify({ models: [
+				{ slug: 'gpt-6', visibility: 'list' }, { slug: 'gpt-6-mini', visibility: 'list' }, { slug: 'quiet-1', visibility: 'hide' },
+			] }), { status: 200 });
+		}
+		seen.push(JSON.parse(init.body).model);
+		return sse([{ type: 'response.output_text.delta', delta: 'ok' }, { type: 'response.completed' }]);
+	};
+	const notices = [];
+	await chatgptStreamChat('ChatGPT', request({ apiKey: TOKEN_B, model: 'gpt-4o', onNotice: t => notices.push(t) }));
+	await chatgptStreamChat('ChatGPT', request({ apiKey: TOKEN_B, model: 'quiet-1' }));
+	await chatgptStreamChat('ChatGPT', request({ apiKey: TOKEN_B, model: 'gpt-6' }));
+	assert.deepStrictEqual(seen, ['gpt-6-mini', 'quiet-1', 'gpt-6']);
+	assert.match(notices.join(' '), /so gpt-6-mini \(the cheapest it offers\) answered/);
+	// The first account never saw that list, so it still falls back to its own (curated) one.
+	const other = [];
+	globalThis.fetch = async (url, init) => {
+		if (String(url).includes('/codex/models')) { return new Response('nope', { status: 500 }); }
+		other.push(JSON.parse(init.body).model);
+		return sse([{ type: 'response.output_text.delta', delta: 'ok' }, { type: 'response.completed' }]);
+	};
+	await chatgptStreamChat('ChatGPT', request({ model: 'gpt-6-mini' }));
+	assert.deepStrictEqual(other, ['gpt-5.4']); // gpt-5.4-mini was refused for this account in case 4
 }
 
 console.log('test-chatgpt-backend: all assertions passed');

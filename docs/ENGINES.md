@@ -198,7 +198,7 @@ Each is loaded **by the harness alone**: the engine path never starts Stormcoder
 | Setting | Default | Meaning |
 |---|---|---|
 | `stormcoder.engine` | `builtin` | `builtin` or `claude-code`. Read once at start; changing it prompts for a restart. |
-| `stormcoder.engine.fastModel` | `""` | `provider:model` for the harness's small/background calls. Empty = same as the main model. |
+| `stormcoder.engine.fastModel` | `""` | `provider:model` for the harness's small/background calls. Empty = **Automatic**: the cheapest model among the providers you have linked (never a premium model, never a provider Auto does not pick), else the main model. Set from a picker in Settings. |
 | `stormcoder.engine.claudeCode.cliPath` | `""` | Path to the `claude` binary (empty = the SDK's own). |
 | `stormcoder.engine.claudeCode.sdkPath` | `""` | Folder containing `@anthropic-ai/claude-agent-sdk`. |
 | `stormcoder.engine.registry` | `""` | npm registry for the in-app installer (a company mirror). Empty = the public registry. https only. |

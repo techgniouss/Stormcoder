@@ -24,7 +24,13 @@ let closing = false;
 
 /** Keeps the app current from its GitHub releases; see `host/updater.ts`. */
 const updates = new UpdateService({
-	backend: async () => (await import('electron-updater')).autoUpdater as unknown as UpdaterBackend,
+	// electron-updater is CommonJS: depending on the bundler, `autoUpdater` sits on the namespace or on `default`.
+	backend: async () => {
+		const mod: any = await import('electron-updater');
+		const updater = mod.autoUpdater ?? mod.default?.autoUpdater;
+		if (!updater) { throw new Error('electron-updater did not expose autoUpdater.'); }
+		return updater as UpdaterBackend;
+	},
 	version: app.getVersion(),
 	// Only an installed build can replace itself, and on Linux only an AppImage (a .deb is the package manager's).
 	canSelfUpdate: app.isPackaged && (process.platform !== 'linux' || !!process.env.APPIMAGE),

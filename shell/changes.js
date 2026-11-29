@@ -240,6 +240,7 @@
 	function row(f, area) {
 		const on = !stashSel && sel && sel.path === f.path && sel.area === area;
 		const r = el('div', 'ch-row' + (on ? ' on' : ''));
+		r.dataset.path = f.path;
 		r.tabIndex = 0;
 		r.setAttribute('role', 'button');
 		if (area !== 'conflict') {
@@ -249,7 +250,7 @@
 			box.checked = area === 'staged';
 			box.disabled = !canWrite || !!busy;
 			box.setAttribute('aria-label', (area === 'staged' ? 'Unstage ' : 'Stage ') + f.path);
-			box.addEventListener('click', e => { e.stopPropagation(); void act(area === 'staged' ? 'unstage' : 'stage', [f.path]); });
+			box.addEventListener('click', e => { e.stopPropagation(); void act(area === 'staged' ? 'unstage' : 'stage', [[f.path]]); });
 			r.append(box);
 		}
 		r.append(el('span', 'ch-st ch-st-' + f.status, f.status));
@@ -269,7 +270,36 @@
 		return r;
 	}
 
+	/**
+	 * Rebuilds the list, sliding each row that survived from where it was to where it now is, so
+	 * staging a file visibly travels between "Not staged" and "Staged" instead of snapping.
+	 */
 	function renderList() {
+		/** @type {Map<string, number>} */
+		const before = new Map();
+		for (const r of slot.list.querySelectorAll('.ch-row[data-path]')) {
+			before.set(/** @type {HTMLElement} */ (r).dataset.path || '', r.getBoundingClientRect().top);
+		}
+		// The list is the scroll container; rebuilding it would otherwise snap it back to the top, so
+		// staging a file far down the list threw the view away.
+		const scrolled = slot.list.scrollTop;
+		buildList();
+		slot.list.scrollTop = scrolled;
+		if (!before.size) { return; }
+		const ms = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--t-ui')) || 240;
+		for (const r of slot.list.querySelectorAll('.ch-row[data-path]')) {
+			const row = /** @type {HTMLElement} */ (r);
+			const from = before.get(row.dataset.path || '');
+			if (from === undefined || typeof row.animate !== 'function') { continue; }
+			const dy = from - row.getBoundingClientRect().top;
+			if (Math.abs(dy) < 2) { continue; }
+			row.classList.add('ch-moved');
+			row.animate([{ transform: `translateY(${dy}px)` }, { transform: 'none' }], { duration: Math.max(ms, 1) * 1.6, easing: 'cubic-bezier(.16, 1, .3, 1)' });
+			setTimeout(() => row.classList.remove('ch-moved'), ms * 4);
+		}
+	}
+
+	function buildList() {
 		slot.list.textContent = '';
 		const files = st.files;
 		const conflicts = files.filter(f => f.conflict);
@@ -281,8 +311,8 @@
 			slot.list.append(box);
 		}
 		if (conflicts.length) { group('Conflicts', conflicts, 'conflict', '', () => { /* none */ }); }
-		if (staged.length) { group('Staged', staged, 'staged', 'Unstage all', () => void act('unstage', staged.map(f => f.path))); }
-		if (unstaged.length) { group('Not staged', unstaged, 'unstaged', 'Stage all', () => void act('stage', unstaged.map(f => f.path)), 'Discard all', () => askDiscard(unstaged)); }
+		if (staged.length) { group('Staged', staged, 'staged', 'Unstage all', () => void act('unstage', [staged.map(f => f.path)])); }
+		if (unstaged.length) { group('Not staged', unstaged, 'unstaged', 'Stage all', () => void act('stage', [unstaged.map(f => f.path)]), 'Discard all', () => askDiscard(unstaged)); }
 		if (st.unpushed.length) {
 			const head = el('div', 'ch-group');
 			head.append(el('span', '', `Not pushed (${st.unpushed.length})`));

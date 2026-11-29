@@ -8,6 +8,8 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import type { ProviderRegistry } from '../providers/registry';
 import { ChatMessage, ModelEntry } from '../providers/types';
+import { NOT_AUTO_INFERRED, NOT_AUTO_SELECTED_MODELS } from '../auto/router';
+import { compareVersionsDesc, costTier } from '../providers/modelCost';
 import { checkTarget } from './capabilities';
 import { ClaudeEngine, EngineCallbacks, EngineResult, EngineTurn, SdkLocation, TESTED_SDK_SERIES, findSdk, loadClaudeSdk } from './claudeEngine';
 import { AnthropicGateway } from './gateway';
@@ -228,14 +230,40 @@ export class EngineHost {
 	}
 
 	/**
+	 * The fast model when none is configured: the cheapest model, by name, among the providers whose
+	 * catalog has been fetched (so they are linked and reachable) and the chat's own model. A
+	 * provider Auto never picks on its own, and a premium model, are left out. `main` itself wins when
+	 * nothing cheaper passes the harness's checks.
+	 */
+	private cheapestFast(main: EngineTarget): EngineTarget {
+		const pool: EngineTarget[] = [main];
+		for (const id of this.options.registry.ids ?? []) {
+			if (id === main.providerId || NOT_AUTO_INFERRED.has(id)) { continue; }
+			for (const entry of this.options.catalog(id) ?? []) {
+				if (!NOT_AUTO_SELECTED_MODELS.some(pattern => pattern.test(entry.id))) { pool.push({ providerId: id, model: entry.id }); }
+			}
+		}
+		for (const entry of this.options.catalog(main.providerId) ?? []) {
+			if (entry.id !== main.model && !NOT_AUTO_SELECTED_MODELS.some(pattern => pattern.test(entry.id))) { pool.push({ providerId: main.providerId, model: entry.id }); }
+		}
+		const own = (t: EngineTarget) => (t.providerId === main.providerId ? 0 : 1);
+		pool.sort((a, b) => costTier(a.model) - costTier(b.model) || compareVersionsDesc(b.model, a.model) || own(a) - own(b));
+		for (const target of pool.slice(0, 30)) {
+			if (target === main) { return main; }
+			if (!checkTarget(target, this.options.registry.getProvider(target.providerId), this.options.catalog(target.providerId)).problems.length) { return target; }
+		}
+		return main;
+	}
+
+	/**
 	 * The route for a chat whose picker says `main`: the fast model comes from
-	 * `stormcoder.engine.fastModel`, or is the main model when that is empty. Both are checked
+	 * `stormcoder.engine.fastModel`, or is the cheapest linked model when that is empty. Both are checked
 	 * against what the harness needs, so a model that cannot serve it is refused here with a reason
 	 * and never fails halfway through a task.
 	 */
 	resolveRoute(main: EngineTarget): RouteResolution {
 		const configuredFast = parseTarget(vscode.workspace.getConfiguration('stormcoder').get<string>('engine.fastModel'));
-		const fast = configuredFast ?? main;
+		const fast = configuredFast ?? this.cheapestFast(main);
 		const mainCheck = checkTarget(main, this.options.registry.getProvider(main.providerId), this.options.catalog(main.providerId));
 		const problems = [...mainCheck.problems];
 		const warnings = [...mainCheck.warnings];
