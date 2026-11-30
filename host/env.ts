@@ -63,8 +63,8 @@ export interface HostEnvironment {
 	/** Moves a file or folder to the OS trash. Optional: without it, `useTrash` deletes are permanent. */
 	trash?(file: string): Promise<void>;
 	/** Encrypts/decrypts secrets at rest. */
-	encrypt(plain: string): Buffer;
-	decrypt(data: Buffer): string;
+	encrypt(plain: string): Buffer | Promise<Buffer>;
+	decrypt(data: Buffer): string | Promise<string>;
 }
 
 let current: HostEnvironment | undefined;

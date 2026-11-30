@@ -45,14 +45,33 @@ export async function withProviderResilience<T>(
 	model: string,
 	fn: (apiKey: string) => Promise<T>,
 	canRetry: () => boolean = () => true,
+	signal?: AbortSignal,
 ): Promise<T> {
 	const attempted = new Set<string>();
 	// Snapshot the pool: additions during a run must not make retries unbounded.
 	const limit = typeof registry.getAccounts === 'function' ? Math.max(1, (await registry.getAccounts(providerId)).length) * 2 : 100;
 	let failure: unknown;
+	// One wait, for a pool whose every key is merely rate limited: the shortest Retry-After any of
+	// them named is the soonest one can work again, so sitting it out beats failing the request.
+	let waited = false;
+	let shortestWaitMs = Infinity;
 	for (let attempt = 0; attempt < limit; attempt++) {
 		const apiKey = (await registry.getApiKey(providerId)) ?? '';
-		if (attempted.has(apiKey)) { throw failure; }
+		if (attempted.has(apiKey)) {
+			if (!waited && canRetry() && Number.isFinite(shortestWaitMs) && !signal?.aborted) {
+				waited = true;
+				attempted.clear();
+				await new Promise<void>(resolve => {
+					const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+					const timer = setTimeout(done, shortestWaitMs);
+					signal?.addEventListener('abort', done, { once: true });
+				});
+				if (signal?.aborted) { throw failure; }
+				attempt--;
+				continue;
+			}
+			throw failure;
+		}
 		attempted.add(apiKey);
 		try {
 			const result = await fn(apiKey);
@@ -63,9 +82,27 @@ export async function withProviderResilience<T>(
 			const message = err instanceof Error ? err.message : String(err);
 			if (!isKeyFailure(message)) { throw err; }
 			failure = err;
+			shortestWaitMs = Math.min(shortestWaitMs, shortRetryWaitMs(message));
 			registry.cooldowns.markCooldown(providerId, model, message);
 			if (!await registry.rotateApiKey(providerId, apiKey, message) || !canRetry() || attempt + 1 >= limit) { throw err; }
 		}
 	}
 	throw failure;
+}
+
+/** The longest wait worth sitting out for a pool whose keys are all rate limited. */
+const MAX_POOL_WAIT_MS = 30_000;
+
+/**
+ * How long `message` says to wait, when that is short enough to be worth waiting: a plain
+ * 429 naming "try again in ~Ns". A daily/monthly exhaustion or an unstated wait is Infinity,
+ * so those still fail at once instead of stalling the run.
+ */
+export function shortRetryWaitMs(message: string): number {
+	const seconds = /try again in ~?(\d+)s/i.exec(message)?.[1];
+	if (seconds === undefined || /per day|daily|monthly|weekly|insufficient_quota|credit balance|usage_limit_reached/i.test(message)) {
+		return Infinity;
+	}
+	const ms = Math.max(500, Number(seconds) * 1000);
+	return ms <= MAX_POOL_WAIT_MS ? ms : Infinity;
 }

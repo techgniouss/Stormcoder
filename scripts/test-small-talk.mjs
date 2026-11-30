@@ -89,7 +89,7 @@ assert.match(webview, /case 'steerable':[\s\S]{0,600}?s\.steerable = !!msg\.stee
 	'and the webview records it');
 assert.match(webview, /case 'steerRejected':[\s\S]{0,300}?undoSteer\(s, msg\.text\)/,
 	'a bounced steer is taken back by the webview');
-assert.match(webview, /function undoSteer[\s\S]{0,800}?s\.queue\.push\(text\)/,
+assert.match(webview, /function undoSteer[\s\S]{0,1200}?pushQueue\(s, text/,
 	'…and lands in the queue, which the done handler already sends');
 // Both readers have to honour it — the one that routes typed input, and the composer hint
 // that tells the user which of the two will happen. Counted rather than matched against

@@ -238,8 +238,111 @@ export function checkCommand(command: string, g: Guardrails): GuardrailCheck {
 			return { ok: false, reason: `Command blocked by a guardrail (matches /${re.source}/). Adjust stormcoder.guardrails.deniedCommands to allow it.` };
 		}
 	}
+	const extra = checkCommandBuiltins(cmd, bare, g);
+	if (!extra.ok) {
+		return extra;
+	}
 	if (g.allowedCommands.length && !g.allowedCommands.some(re => re.test(cmd))) {
 		return { ok: false, reason: 'Command blocked: an allow-list is configured (stormcoder.guardrails.allowedCommands) and this command does not match it.' };
+	}
+	return { ok: true };
+}
+
+/** Rules that hold whatever `deniedCommands` is configured to; they only ever add to it. */
+const BUILTIN_DENIED: readonly { readonly re: RegExp; readonly what: string }[] = [
+	{ re: /(^|[\s;&|(])rm\s+(\S+\s+)*(-[a-z]*r[a-z]*|--recursive)(\s|$)/i, what: 'recursive rm' },
+	{ re: /\bgit\b[^;&|\n]*\bbranch\b[^;&|\n]*(\s-[a-z]*D[a-z]*\b|\s--delete\b[^;&|\n]*(--force|-f)\b|\s(--force|-f)\b[^;&|\n]*--delete\b)/, what: 'git branch -D' },
+	{ re: /\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*(--force(-with-lease)?|\s-[a-z]*f[a-z]*)\b/i, what: 'forced git push' },
+	{ re: /\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*(\s|:|\/)(main|master)(\s|$|[;&|])/i, what: 'git push to main/master' },
+];
+
+/** Verbs whose every path argument is written, moved or removed. */
+const WRITE_VERBS = new Set(['cp', 'mv', 'tee', 'rm', 'rmdir', 'truncate', 'install', 'ln', 'touch', 'shred', 'unlink', 'rsync', 'chmod', 'chown']);
+
+/** Interpreters that run inline code and so can write anywhere without a visible path argument. */
+const INLINE_INTERPRETERS = /\b(node|nodejs|python[0-9.]*|perl|ruby|php|deno|bun)\b[^;&|\n]*\s(-e|-c|-r|-E|--eval|--print|-p)\b/i;
+
+/** Whether a path-like token matches a protected pattern or a memory file, as {@link checkPath} would on a write. */
+function protectedTokenMatch(token: string, g: Guardrails): string | undefined {
+	const clean = normalizeWorkspacePath(token).replace(/\/+$/, '');
+	if (!clean) {
+		return undefined;
+	}
+	if (MEMORY_FILES.test(clean)) {
+		return 'project memory';
+	}
+	if (g.protectedRegex?.some(re => re.test(clean))) {
+		return 'a paired-device protected path';
+	}
+	const segments = clean.split('/').filter(Boolean);
+	const basename = segments[segments.length - 1] ?? '';
+	for (const pattern of g.protectedPaths) {
+		const re = globToRegExp(pattern);
+		if (segments.some(seg => re.test(seg)) || re.test(basename) || re.test(clean)) {
+			return pattern;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Built-in command rules: dangerous forms the configurable deny-list can miss, plus a scan of
+ * the arguments of write verbs (cp, mv, sed -i, tee, redirections, rm, truncate, install, ln)
+ * and of inline interpreter code against the protected-path list, so a shell command cannot
+ * write to a path the file tools refuse to touch.
+ */
+function checkCommandBuiltins(cmd: string, bare: string, g: Guardrails): GuardrailCheck {
+	for (const rule of BUILTIN_DENIED) {
+		if (rule.re.test(cmd) || rule.re.test(bare)) {
+			return { ok: false, reason: `Command blocked by a built-in guardrail (${rule.what}). Do it yourself in a terminal if it is really intended.` };
+		}
+	}
+	const blocked = (path: string, pattern: string): GuardrailCheck => ({
+		ok: false,
+		reason: `Command blocked: it writes to "${path}", which matches a protected path (${pattern}). Protected paths are off limits to shell commands too.`,
+	});
+	for (const segment of bare.split(/&&|\|\||[;&|\n]/)) {
+		const tokens = segment.trim().split(/\s+/).filter(Boolean);
+		if (!tokens.length) {
+			continue;
+		}
+		// Redirections: `> f`, `>> f`, `2> f`, `>f`, `&>f`.
+		for (let i = 0; i < tokens.length; i++) {
+			const m = /^\d*&?>>?(.*)$/.exec(tokens[i]);
+			if (m) {
+				const target = m[1] || tokens[i + 1] || '';
+				const hit = target && !target.startsWith('&') ? protectedTokenMatch(target, g) : undefined;
+				if (hit) {
+					return blocked(target, hit);
+				}
+			}
+		}
+		const verbIndex = tokens.findIndex(t => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) && t !== 'sudo' && t !== 'env' && t !== 'command');
+		const verb = (tokens[verbIndex] ?? '').replace(/^.*\//, '').toLowerCase();
+		const args = tokens.slice(verbIndex + 1);
+		const isSedInPlace = verb === 'sed' && args.some(a => /^-[a-z]*i/i.test(a) || a.startsWith('--in-place'));
+		if (WRITE_VERBS.has(verb) || isSedInPlace || verb === 'dd') {
+			for (const arg of args) {
+				const value = verb === 'dd' ? (arg.startsWith('of=') ? arg.slice(3) : '') : arg;
+				if (!value || value.startsWith('-')) {
+					continue;
+				}
+				const hit = protectedTokenMatch(value, g);
+				if (hit) {
+					return blocked(value, hit);
+				}
+			}
+		}
+	}
+	// Inline interpreter code (`node -e`, `python -c`) can write through an API call: any quoted or
+	// bare word in it that names a protected path blocks it when the code also mentions a write.
+	if (INLINE_INTERPRETERS.test(bare) && /(write|append|open|copy|rename|move|unlink|remove|truncate|symlink|>)/i.test(bare)) {
+		for (const word of bare.split(/[\s,()[\]{};=]+/)) {
+			const hit = word.length > 1 ? protectedTokenMatch(word, g) : undefined;
+			if (hit) {
+				return blocked(word, hit);
+			}
+		}
 	}
 	return { ok: true };
 }

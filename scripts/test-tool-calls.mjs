@@ -124,4 +124,12 @@ const KNOWN = new Set(['read_file', 'list_dir', 'search_files', 'glob_files', 'w
 	assert.strictEqual(normalizeToolCall({ id: '1', name: 'invent_something', args: {} }).name, 'invent_something');
 }
 
+{
+	// A wrapper that matched but would not parse is reported, not swallowed into the answer.
+	const bad = extractTextToolCalls('<tool_call>{not json at all</tool_call>', KNOWN);
+	assert.deepStrictEqual(bad.calls, []);
+	assert.equal(bad.unparsed, 1);
+	assert.equal(extractTextToolCalls('plain prose with { braces }', KNOWN).unparsed, undefined);
+}
+
 console.log('test-tool-calls.mjs: all assertions passed');

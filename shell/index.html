@@ -64,7 +64,8 @@
 				<span id="trustPill" class="pill pill-warning hidden" title="The agent cannot write files or run commands in a folder you have not trusted">Read-only</span>
 				<span class="spacer"></span>
 				<span id="statusItems"></span>
-				<span id="progressLabel" class="scope-note hidden"></span>
+				<span id="progressLabel" class="scope-note hidden" role="status" aria-live="polite"></span>
+				<button id="progressCancel" class="progress-cancel hidden" type="button" aria-label="Cancel the running task">Cancel</button>
 				<span id="storageNote" class="scope-note hidden"></span>
 				<button id="updatePill" class="update-pill hidden" type="button"></button>
 				<button id="kbdHint" class="kbd-hint" aria-label="Open command palette"><kbd id="kbdMod">Ctrl</kbd><kbd>K</kbd></button>

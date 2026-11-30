@@ -56,6 +56,9 @@
 			if (e.source !== frames[d.view].contentWindow) { return; }
 			api.sendToView(d.view, d.message);
 		} else if (d.mj === 'key') {
+			// Only the chat and settings frames, from this origin, and not while a dialog or the palette is up.
+			const fromFrame = e.origin === ORIGIN && (e.source === frames.chat.contentWindow || e.source === frames.settings.contentWindow);
+			if (!fromFrame || document.querySelector('.overlay:not(.hidden)') || !/^([1-5,k?])$/.test(String(d.key))) { return; }
 			shortcut(d.key);
 		} else if (d.mj === 'openChanges' && e.source === frames.chat.contentWindow) {
 			navigate('changes', Array.isArray(d.files) ? d.files.map(String) : undefined);
@@ -222,6 +225,8 @@
 		else if (key === '?') { openShortcuts(); }
 	}
 	window.addEventListener('keydown', e => {
+		// While a dialog or the palette is up the page behind it does not take shortcuts (the palette handles its own Esc).
+		if (document.querySelector('.overlay:not(.hidden)')) { return; }
 		const t = e.target;
 		const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
 		if (e.key === '?' && !typing && !e.ctrlKey && !e.metaKey) { e.preventDefault(); shortcut('?'); return; }
@@ -264,6 +269,13 @@
 			let shown = [];
 			let selected = 0;
 
+			const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+			input.setAttribute('role', 'combobox');
+			input.setAttribute('aria-autocomplete', 'list');
+			input.setAttribute('aria-expanded', String(opts.mode !== 'input'));
+			input.setAttribute('aria-controls', 'paletteList');
+			input.setAttribute('aria-label', opts.title || opts.prompt || opts.placeholder || 'Search commands');
+			list.setAttribute('role', 'listbox');
 			title.textContent = opts.title || '';
 			title.classList.toggle('hidden', !opts.title);
 			prompt.textContent = opts.prompt || '';
@@ -296,6 +308,7 @@
 				shown.forEach((x, n) => {
 					const li = document.createElement('li');
 					li.setAttribute('role', 'option');
+					li.id = 'paletteOpt' + n;
 					li.setAttribute('aria-selected', String(n === selected));
 					if (opts.many) {
 						const c = document.createElement('span');
@@ -343,6 +356,7 @@
 			function markSelected() {
 				[...list.children].forEach((li, n) => li.setAttribute('aria-selected', String(n === selected)));
 				const el = list.children[selected];
+				if (el && el.id) { input.setAttribute('aria-activedescendant', el.id); } else { input.removeAttribute('aria-activedescendant'); }
 				if (el && el.scrollIntoView) { el.scrollIntoView({ block: 'nearest' }); }
 			}
 
@@ -351,6 +365,9 @@
 				input.removeEventListener('keydown', onKey);
 				input.removeEventListener('input', onInput);
 				overlay.removeEventListener('mousedown', onBackdrop);
+				overlay.removeEventListener('keydown', onOverlayKey);
+				input.removeAttribute('aria-activedescendant');
+				if (previousFocus && previousFocus.isConnected) { try { previousFocus.focus({ preventScroll: true }); } catch { /* element gone */ } }
 				resolve(value);
 			}
 
@@ -377,13 +394,17 @@
 				else if (e.key === ' ' && opts.many && !input.value) { e.preventDefault(); choose(selected); }
 			}
 			function onInput() { selected = 0; render(); }
+			/** Esc closes even when focus is on the card's padding rather than the input. */
+			function onOverlayKey(e) { if (e.key === 'Escape' && e.target !== input) { e.preventDefault(); finish(undefined); } }
 			function onBackdrop(e) { if (e.target === overlay) { finish(undefined); } }
 
 			input.addEventListener('keydown', onKey);
 			input.addEventListener('input', onInput);
 			overlay.addEventListener('mousedown', onBackdrop);
+			overlay.addEventListener('keydown', onOverlayKey);
 			overlay.classList.remove('hidden');
 			render();
+			markSelected();
 			input.focus();
 			input.select();
 		});
@@ -414,7 +435,14 @@
 		return [...nav, ...project, ...host];
 	}
 
+	let commandsOpen = false;
 	async function openCommands() {
+		if (commandsOpen) { return; }
+		commandsOpen = true;
+		try { await openCommandsOnce(); } finally { commandsOpen = false; }
+	}
+
+	async function openCommandsOnce() {
 		const items = commandItems();
 		const choice = await palette({ mode: 'pick', placeholder: 'Type a command', items });
 		if (typeof choice === 'number') { items[choice].run(); }
@@ -700,7 +728,6 @@
 		return new Promise(resolve => {
 			const el = document.createElement('div');
 			el.className = 'toast ' + req.level;
-			el.setAttribute('role', req.level === 'error' ? 'alert' : 'status');
 			const head = document.createElement('div');
 			head.className = 'toast-head';
 			const dot = document.createElement('span');
@@ -709,6 +736,7 @@
 			kind.textContent = req.level === 'error' ? 'Error' : req.level === 'warn' ? 'Warning' : 'Notice';
 			const x = document.createElement('button');
 			x.className = 'toast-x';
+			x.type = 'button';
 			x.setAttribute('aria-label', 'Dismiss');
 			x.textContent = '×';
 			head.append(dot, kind, x);
@@ -723,6 +751,7 @@
 				req.actions.forEach((label, n) => {
 					const b = document.createElement('button');
 					b.className = 'btn' + (n === 0 ? ' btn-primary' : '');
+					b.type = 'button';
 					b.textContent = label;
 					b.addEventListener('click', () => done(label));
 					row.appendChild(b);
@@ -732,8 +761,13 @@
 			x.addEventListener('click', () => done(undefined));
 			$('toasts').appendChild(el);
 			const ms = req.actions.length ? 45000 : req.level === 'info' ? 6000 : 12000;
-			timer = setTimeout(() => done(undefined), ms);
+			const arm = () => { clearTimeout(timer); timer = setTimeout(() => done(undefined), ms); };
+			arm();
+			// Hovering or keyboard focus pauses the countdown; leaving restarts it.
 			el.addEventListener('mouseenter', () => clearTimeout(timer));
+			el.addEventListener('mouseleave', () => { if (!el.contains(document.activeElement)) { arm(); } });
+			el.addEventListener('focusin', () => clearTimeout(timer));
+			el.addEventListener('focusout', e => { if (!el.contains(e.relatedTarget) && !el.matches(':hover')) { arm(); } });
 		});
 	}
 
@@ -749,12 +783,17 @@
 			$('editorPath').textContent = file;
 			note.textContent = '';
 			note.className = 'editor-note';
+			text.setAttribute('aria-label', 'Contents of ' + file);
 			let original = '';
-			try { original = await api.readFile(file); } catch (err) { original = ''; note.textContent = String(err.message || err); note.classList.add('bad'); }
+			/** The file could not be read: saving would replace it with whatever is in the box. */
+			let loadFailed = false;
+			try { original = await api.readFile(file); } catch (err) { original = ''; loadFailed = true; note.textContent = 'Could not read this file: ' + String(err.message || err); note.classList.add('bad'); }
 			text.value = original;
-			text.readOnly = readOnly;
+			text.readOnly = readOnly || loadFailed;
 			save.classList.toggle('hidden', readOnly);
+			save.disabled = loadFailed;
 			function validate() {
+				if (loadFailed) { save.disabled = true; return false; }
 				if (!/\.json$/i.test(file)) { save.disabled = false; return true; }
 				try { if (text.value.trim()) { JSON.parse(text.value); } note.textContent = ''; note.className = 'editor-note'; save.disabled = false; return true; }
 				catch (err) { note.textContent = 'Invalid JSON: ' + err.message; note.className = 'editor-note bad'; save.disabled = true; return false; }
@@ -765,21 +804,31 @@
 				catch (err) { note.textContent = String(err.message || err); note.classList.add('bad'); }
 			}
 			let releaseTrap = null;
+			/** Closes, asking first when there are edits that were not saved. */
+			async function requestClose() {
+				if (!readOnly && !loadFailed && text.value !== original) {
+					const choice = await dialog({ text: 'Discard unsaved changes to ' + baseName(file) + '?', detail: 'Your edits have not been saved.', actions: ['Discard'] });
+					if (choice !== 'Discard') { text.focus(); return; }
+				}
+				close();
+			}
 			function close() {
 				overlay.classList.add('hidden');
 				if (releaseTrap) { releaseTrap(); }
 				save.removeEventListener('click', doSave);
-				$('editorClose').removeEventListener('click', close);
+				$('editorClose').removeEventListener('click', requestClose);
 				text.removeEventListener('input', validate);
 				document.removeEventListener('keydown', onKey, true);
 				resolve(undefined);
 			}
 			function onKey(e) {
-				if (e.key === 'Escape') { e.stopPropagation(); close(); }
+				// A dialog on top (the discard question) owns the keyboard.
+				if (!$('dialog').classList.contains('hidden')) { return; }
+				if (e.key === 'Escape') { e.stopPropagation(); requestClose(); }
 				else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); doSave(); }
 			}
 			save.addEventListener('click', doSave);
-			$('editorClose').addEventListener('click', close);
+			$('editorClose').addEventListener('click', requestClose);
 			text.addEventListener('input', validate);
 			document.addEventListener('keydown', onKey, true);
 			overlay.classList.remove('hidden');
@@ -810,12 +859,19 @@
 
 	const progress = new Map();
 	const status = new Map();
+	/** Progress id the Cancel button currently targets, and ids already asked to cancel. */
+	let cancelTarget;
+	const cancelling = new Set();
 	function renderScope() {
 		const label = $('progressLabel');
+		const cancel = $('progressCancel');
 		const active = [...progress.values()];
+		const latest = active[active.length - 1];
 		$('progressBar').classList.toggle('hidden', !active.length);
 		label.classList.toggle('hidden', !active.length);
-		label.textContent = active.length ? (active[active.length - 1].message || active[active.length - 1].title || 'Working…') : '';
+		label.textContent = latest ? (cancelling.has(latest.id) ? 'Cancelling…' : (latest.message || latest.title || 'Working…')) : '';
+		cancelTarget = latest && latest.cancellable && !cancelling.has(latest.id) ? latest.id : undefined;
+		cancel.classList.toggle('hidden', cancelTarget === undefined);
 		const box = $('statusItems');
 		box.textContent = '';
 		for (const s of status.values()) {
@@ -827,9 +883,23 @@
 		}
 	}
 
+	$('progressCancel').addEventListener('click', () => {
+		if (cancelTarget === undefined) { return; }
+		const id = cancelTarget;
+		cancelling.add(id);
+		// If the host never reports the task done, give the button back instead of leaving it stuck on "Cancelling".
+		setTimeout(() => { if (cancelling.delete(id)) { renderScope(); } }, 15000);
+		Promise.resolve(api.command('app.cancelProgress', id)).catch(err => {
+			console.error('cancel failed', err);
+			cancelling.delete(id);
+			renderScope();
+		});
+		renderScope();
+	});
+
 	api.onEvent(ev => {
 		if (ev.kind === 'progress') {
-			if (ev.done) { progress.delete(ev.id); } else { progress.set(ev.id, ev); }
+			if (ev.done) { progress.delete(ev.id); cancelling.delete(ev.id); } else { progress.set(ev.id, ev); }
 			renderScope();
 		} else if (ev.kind === 'status') {
 			status.set(ev.id, ev);
@@ -903,8 +973,10 @@
 		if (update.status === 'ready') { items.push({ label: 'Restart and install ' + v, icon: IC.refresh, onSelect: () => api.command('app.installUpdate') }); }
 		if (update.status === 'available') { items.push({ label: 'Download ' + v + ' from GitHub', icon: IC.link, onSelect: () => api.command('app.openRelease') }); }
 		if (update.status === 'downloading') { items.push({ label: 'Downloading in the background\u2026', disabled: true, onSelect: () => undefined }); }
+		if (update.status === 'checking') { items.push({ label: 'Checking for updates…', disabled: true, onSelect: () => undefined }); }
 		if (update.releaseUrl) { items.push({ label: 'What\u2019s new', icon: IC.link, onSelect: () => api.command('app.openRelease') }); }
 		if (update.status === 'ready') { items.push({ type: 'sep' }, { label: 'Later \u2014 installs when you quit', onSelect: () => undefined }); }
+		if (!items.some(it => it.label)) { return; }
 		StormMenu.open({ anchor: $('updatePill'), placement: 'bottom-end', items, minWidth: 260, ariaLabel: 'Update' });
 	}
 

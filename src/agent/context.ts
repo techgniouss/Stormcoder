@@ -16,6 +16,21 @@ import { ChatMessage, ToolCall, ToolSpec } from '../providers/types';
 /** Marker left in place of content that was dropped, so the model knows it is missing. */
 export const TRIM_MARKER = '[earlier tool output trimmed to fit the context window]';
 
+/**
+ * Left where whole middle turns were dropped. Deliberately constant (no count): the cut moves
+ * a little every step, and a note whose text changed each time rewrote the request prefix and
+ * defeated prompt caching for nothing.
+ */
+const REMOVED_NOTE = '[earlier messages removed to fit the context window — ask again if you need details from them]';
+
+/**
+ * Shortens one old tool result to its head plus {@link TRIM_MARKER}. Idempotent: a result that
+ * already carries the marker is returned as is, never trimmed again with a second marker.
+ */
+function shortenToolContent(content: string): string {
+	return content.endsWith(TRIM_MARKER) ? content : `${content.slice(0, 200)}\n\n${TRIM_MARKER}`;
+}
+
 /** Leads the turn that carries attached files/selection ahead of the conversation. */
 const CONTEXT_PREFIX = 'Context for the request:';
 
@@ -260,7 +275,7 @@ export function trimMessages(messages: ChatMessage[], budget: number): ChatMessa
 	// usually still working with those.
 	const candidates = [];
 	for (let i = start; i < trimmed.length - KEEP_RECENT_TOOL_OUTPUT; i++) {
-		if (trimmed[i].role === 'tool' && trimmed[i].content.length >= MIN_TRIMMABLE) {
+		if (trimmed[i].role === 'tool' && trimmed[i].content.length >= MIN_TRIMMABLE && !trimmed[i].content.endsWith(TRIM_MARKER)) {
 			candidates.push(i);
 		}
 	}
@@ -271,7 +286,7 @@ export function trimMessages(messages: ChatMessage[], budget: number): ChatMessa
 		}
 		const before = estimateMessageTokens(trimmed[i]);
 		// Keep the head: the start of a file or command output usually identifies it.
-		trimmed[i] = { ...trimmed[i], content: `${trimmed[i].content.slice(0, 200)}\n\n${TRIM_MARKER}` };
+		trimmed[i] = { ...trimmed[i], content: shortenToolContent(trimmed[i].content) };
 		total += estimateMessageTokens(trimmed[i]) - before;
 	}
 
@@ -292,10 +307,16 @@ export function trimMessages(messages: ChatMessage[], budget: number): ChatMessa
 			cut++;
 		}
 		if (cut > 0) {
-			trimmed.splice(start, cut, {
-				role: 'user',
-				content: `[${cut} earlier message(s) removed to fit the context window — ask again if you need details from them]`,
-			});
+			const next = trimmed[start + cut];
+			// The note is a user-role turn, and two user turns in a row are rejected or silently
+			// merged by some backends, so it joins its neighbour instead of standing beside it.
+			if (next?.role === 'user') {
+				trimmed.splice(start, cut + 1, { ...next, content: next.content.startsWith(REMOVED_NOTE) ? next.content : `${REMOVED_NOTE}\n\n${next.content}` });
+			} else {
+				trimmed.splice(start, cut, { role: 'user', content: REMOVED_NOTE });
+			}
+			// Re-measured: the merge changed more than the dropped turns' own weight.
+			total = estimateMessagesTokens(trimmed);
 		}
 	}
 	// Pass 3: the recent tool output this function normally protects is, at this point, the
@@ -309,11 +330,11 @@ export function trimMessages(messages: ChatMessage[], budget: number): ChatMessa
 			if (total <= budget) {
 				break;
 			}
-			if (trimmed[i].role !== 'tool' || trimmed[i].content.length < MIN_TRIMMABLE) {
+			if (trimmed[i].role !== 'tool' || trimmed[i].content.length < MIN_TRIMMABLE || trimmed[i].content.endsWith(TRIM_MARKER)) {
 				continue;
 			}
 			const before = estimateMessageTokens(trimmed[i]);
-			trimmed[i] = { ...trimmed[i], content: `${trimmed[i].content.slice(0, 200)}\n\n${TRIM_MARKER}` };
+			trimmed[i] = { ...trimmed[i], content: shortenToolContent(trimmed[i].content) };
 			total += estimateMessageTokens(trimmed[i]) - before;
 		}
 	}

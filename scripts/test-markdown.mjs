@@ -71,11 +71,11 @@ assert.equal(render('call some_long_name(x) with a*b'), 'call some_long_name(x) 
 // 6. Links: explicit, bare, and hostile. `javascript:` must never reach an href, and an
 // image is rendered as a link rather than a fetch the transcript performs on its own —
 // a model can write a URL, and an <img> would make that an exfiltration channel.
-assert.equal(render('[docs](https://example.com/a)'), '<a href="https://example.com/a">docs</a><br />');
+assert.equal(render('[docs](https://example.com/a)'), '<a href="https://example.com/a" title="https://example.com/a" data-tip="https://example.com/a">docs</a><br />');
 assert.equal(render('see https://example.com/x, ok'),
 	'see <a href="https://example.com/x">https://example.com/x</a>, ok<br />');
 assert.equal(render('[x](javascript:alert(1))'), '[x](javascript:alert(1))<br />');
-assert.match(render('![shot](https://example.com/a.png)'), /^<a href="https:\/\/example\.com\/a\.png">Image: shot<\/a>/);
+assert.match(render('![shot](https://example.com/a.png)'), /^<a href="https:\/\/example\.com\/a\.png"[^>]*>Image: shot<\/a>/);
 
 // 7. Model text is escaped exactly once, wherever it lands — prose, a table cell, a code
 // block, a link label.
@@ -96,7 +96,7 @@ assert.equal(escapeHtml(`<&"'>`), '&lt;&amp;&quot;&#39;&gt;');
 
 // A target holding balanced parentheses (Wikipedia-style) is one link, not a link and a stray `)`.
 assert.equal(render('[w](https://en.wikipedia.org/wiki/Foo_(bar))'),
-	'<a href="https://en.wikipedia.org/wiki/Foo_(bar)">w</a><br />');
+	'<a href="https://en.wikipedia.org/wiki/Foo_(bar)" title="https://en.wikipedia.org/wiki/Foo_(bar)" data-tip="https://en.wikipedia.org/wiki/Foo_(bar)">w</a><br />');
 assert.equal(render('see https://en.wikipedia.org/wiki/Foo_(bar) now'),
 	'see <a href="https://en.wikipedia.org/wiki/Foo_(bar)">https://en.wikipedia.org/wiki/Foo_(bar)</a> now<br />');
 assert.equal(render('(see https://a.com/x).'), '(see <a href="https://a.com/x">https://a.com/x</a>).<br />',
@@ -110,5 +110,34 @@ assert.match(render('1. a\n   ```js\n   if (x) {\n     y();\n   }\n   ```\n2. b'
 // U+0000 0 U+0001 beside a code span used to splice the span's HTML in the wrong place.
 assert.equal(render('\u00000\u0001 `x`'), '0 <code>x</code><br />');
 assert.ok(!/[\u0000\u0001]/.test(render('a\u0000b\u0001c **d**')), 'control characters are stripped');
+
+// Fence info string: only the first word is the language, never printed as code.
+assert.equal(render('```ts title="a"\nx\n```'),
+	'<pre><code class="language-ts" data-language="ts">x</code></pre>');
+// Tilde fences, and a longer fence that holds a shorter one.
+assert.equal(render('~~~py\nx\n~~~'), '<pre><code class="language-py" data-language="py">x</code></pre>');
+assert.equal(render('````md\n```js\nx\n```\n````\nafter'),
+	'<pre><code class="language-md" data-language="md">```js\nx\n```</code></pre>after<br />');
+assert.equal(render('~~~\n```\nx\n~~~'), '<pre><code>```\nx</code></pre>');
+
+// Loose lists stay one list, with their fences and paragraphs inside the item.
+assert.equal(render('1. a\n\n2. b\n\n3. c'), '<ol><li>a</li><li>b</li><li>c</li></ol>');
+assert.equal((render('1. a\n\n   more text\n\n2. b').match(/<ol/g) || []).length, 1);
+{
+	const html = render('1. a\n\n   ```js\n   x\n   ```\n\n2. b');
+	assert.equal((html.match(/<ol/g) || []).length, 1);
+	assert.ok(!html.includes('start='));
+	assert.match(html, /<li>a<pre><code class="language-js" data-language="js">x<\/code><\/pre><\/li><li>b<\/li>/);
+}
+assert.equal((render('- a\n\ntext\n\n- b').match(/<ul/g) || []).length, 2, 'prose between lists still splits them');
+
+// A link label cannot disguise its destination.
+{
+	const html = render('[https://github.com](https://evil.example.com/x)');
+	assert.match(html, /title="https:\/\/evil\.example\.com\/x" data-tip="https:\/\/evil\.example\.com\/x"/);
+	assert.match(html, /https:\/\/github\.com \(evil\.example\.com\)<\/a>/);
+	assert.ok(!/\(github\.com\)/.test(render('[github.com](https://www.github.com/a)')), 'same host adds nothing');
+	assert.ok(!render('[docs](https://evil.example.com)').includes('(evil'), 'plain words add nothing');
+}
 
 console.log('PASS test-markdown.mjs');

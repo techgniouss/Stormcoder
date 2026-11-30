@@ -2041,24 +2041,33 @@ const MAX_CMD_OUTPUT = 16_000;
 const CMD_HEAD_CHARS = 4_000;
 const CMD_TAIL_CHARS = MAX_CMD_OUTPUT - CMD_HEAD_CHARS;
 
+/** Commands whose first words alone identify a read-only action, so "always allow" may cover their arguments. */
+const READ_ONLY_SIGNATURES = new Set(['git status', 'git diff', 'git log', 'ls']);
+
 /**
- * Identity of a command for "allow for this run", taken as its first two words.
+ * Identity of a command for "allow for this run".
  *
- * The executable alone is too coarse — approving `npm run build` once would then
- * auto-approve `npm publish` — and the whole command line is too fine to ever match
- * twice. Two words keeps the verb (`npm run`, `git status`, `npx tsc`), which is the
- * level at which a user actually means "yes, that kind of thing is fine".
+ * The executable plus a verb is not a safe key for most commands: `npm run build` would
+ * cover every `npm run X`, and `python -c`, `node -e`, `bash -c`, `npx x`, `git push` and
+ * `docker run` run arbitrary code or leave the machine. So only a short read-only set
+ * (`git status`, `git diff`, `git log`, `ls`) is keyed on its first words; every other command
+ * is remembered as the exact command line, whitespace-normalized.
  */
 export function commandSignature(command: string): string {
 	const trimmed = command.trim();
+	const exact = `run_command:exact:${trimmed.replace(/\s+/g, ' ')}`;
 	// Shell control characters chain or substitute further commands, so `git status; curl x | sh`
-	// must not share an identity with plain `git status`: such a command is remembered only
-	// as itself, whole.
+	// must not share an identity with plain `git status`.
 	if (/[;&|\n\r$`<>(){}]/.test(trimmed)) {
-		return `run_command:exact:${trimmed.replace(/\s+/g, ' ')}`;
+		return exact;
 	}
-	const words = trimmed.split(/\s+/).slice(0, 2).join(' ');
-	return `run_command:${words.toLowerCase()}`;
+	const words = trimmed.split(/\s+/);
+	const key = (words[0].toLowerCase() === 'git' ? words.slice(0, 2) : words.slice(0, 1)).join(' ').toLowerCase();
+	// `--output`, `--ext-diff` and `--textconv` make a read-only git command write or execute.
+	if (READ_ONLY_SIGNATURES.has(key) && !words.some(w => /^--(output|ext-diff|textconv|open-files-in-pager)/.test(w))) {
+		return `run_command:${key}`;
+	}
+	return exact;
 }
 
 /**

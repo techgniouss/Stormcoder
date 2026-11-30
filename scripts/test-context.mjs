@@ -60,8 +60,28 @@ assert.strictEqual(m.estimateTokens(big(4000)), 1000);
 	msgs.push({ role: 'user', content: 'LAST' });
 	const out = m.trimMessages(msgs, 3_000);
 	assert.ok(m.estimateMessagesTokens(out) <= 3_000, 'fits after dropping middle turns');
-	assert.ok(out.some(x => /earlier message\(s\) removed/.test(x.content)), 'removal is announced');
+	assert.ok(out.some(x => /earlier messages removed/.test(x.content)), 'removal is announced');
+	assert.strictEqual(out.filter(x => x.content.includes('earlier messages removed')).length, 1, 'one stable note');
 	assert.strictEqual(out.at(-1).content, 'LAST', 'tail preserved');
+}
+
+// The removal note merges into a following user turn instead of standing beside it.
+{
+	const msgs = [{ role: 'system', content: 'sys' }, { role: 'user', content: 'first' }];
+	for (let i = 0; i < 60; i++) { msgs.push({ role: 'assistant', content: 'n' + i + big(2_000) }); }
+	msgs.push({ role: 'user', content: 'LAST' });
+	for (let i = 0; i < 6; i++) { msgs.push({ role: 'assistant', content: 'tail' + i }); }
+	msgs.push({ role: 'user', content: 'ULTIMATE' });
+	const out = m.trimMessages(msgs, 3_000);
+	assert.ok(out.every((x, i) => i < 3 || !(x.role === 'user' && out[i - 1].role === 'user')), 'no stacked user turns past the task');
+}
+
+// Re-trimming old tool output is idempotent: a result already carrying the marker is left alone.
+{
+	const once = m.trimMessages([{ role: 'system', content: 's' }, { role: 'user', content: 'u' }, { role: 'assistant', content: '', toolCalls: [{ id: 'a', name: 'read_file', args: {} }] }, { role: 'tool', content: big(40_000), toolCallId: 'a' }, ...Array.from({ length: 12 }, (_, i) => ({ role: 'assistant', content: 'n' + i }))], 2_000);
+	const twice = m.trimMessages(once, 2_000);
+	const tool = twice.find(x => x.role === 'tool');
+	assert.ok(!tool || tool.content.split(m.TRIM_MARKER).length === 2, 'never two markers');
 }
 
 // Trimming never leaves an orphaned tool result (a `tool` message whose assistant

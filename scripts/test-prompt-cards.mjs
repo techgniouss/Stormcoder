@@ -180,7 +180,8 @@ const askRequest = {
 	assert.strictEqual(h.posted.length, 1, 'answered once');
 	assert.ok(!card.classList.contains('prompt-open'));
 	assert.ok(card.classList.contains('prompt-answered'));
-	assert.strictEqual(card.textContent, 'Allowed');
+	assert.strictEqual(card.find('prompt-resolved').textContent, 'Allowed: Overwrite src/foo.ts?', 'the record keeps what was allowed');
+	assert.strictEqual(card.find('prompt-resolved-detail').textContent, '40 line(s) → 12 line(s).');
 	assert.strictEqual(h.api.size(), 0, 'no longer pending');
 }
 
@@ -212,7 +213,7 @@ const askRequest = {
 	assert.strictEqual(card.find('prompt-answer').value, 'Rewrite it', 'clicking again deselects');
 	assert.ok(!first.classList.contains('prompt-option-on'));
 	card.findAll('prompt-btn').find(b => b.getAttribute('data-act') === 'send').fire('click');
-	assert.deepStrictEqual(h.posted[0].response, { answer: 'Rewrite it' });
+	assert.deepStrictEqual(h.posted[0].response, { answer: 'Rewrite it', answers: ['Rewrite it'] });
 }
 
 // 7. A free-text answer wins over the options; an empty one is not submitted, so Send on
@@ -245,7 +246,7 @@ const askRequest = {
 	assert.strictEqual(redrawn.find('prompt-answer').value, 'Patch it', 'the selection survived');
 	assert.ok(redrawn.findAll('prompt-option')[0].classList.contains('prompt-option-on'));
 	redrawn.findAll('prompt-btn').find(b => b.getAttribute('data-act') === 'send').fire('click');
-	assert.deepStrictEqual(h.posted, [{ type: 'promptResponse', promptId: 'q1', response: { answer: 'Patch it' } }]);
+	assert.deepStrictEqual(h.posted, [{ type: 'promptResponse', promptId: 'q1', response: { answer: 'Patch it', answers: ['Patch it'] } }]);
 	assert.strictEqual(h.api.size(), 0);
 }
 
@@ -309,6 +310,36 @@ const askRequest = {
 	const h = harness();
 	h.api.render({ ...askRequest, options: [{ label: 'Keep' }, { label: '' }, {}] });
 	assert.strictEqual(h.card().findAll('prompt-option').length, 1);
+}
+
+// 12. Accessibility: the card is an alertdialog that takes focus, hands it back after the
+// answer, a background-tab prompt can be cancelled without a card, and a multi-select
+// reports pressed state and an array.
+{
+	let focused = 0;
+	const container = new El('main');
+	const posted = [];
+	const api = StormPrompts.create({ container, post: m => posted.push(JSON.parse(JSON.stringify(m))), focusComposer: () => { focused++; } });
+	api.render({ ...approvalRequest });
+	const card = container.children[0];
+	assert.strictEqual(card.getAttribute('role'), 'alertdialog');
+	assert.strictEqual(card.getAttribute('tabindex'), '-1');
+	assert.ok(card.getAttribute('aria-label'));
+	card.findAll('prompt-btn')[0].fire('click');
+	assert.strictEqual(focused, 1, 'focus returns to the composer');
+
+	api.track({ ...askRequest, id: 'bg', sessionId: 's2' });
+	assert.doesNotThrow(() => api.cancel('bg'));
+	assert.strictEqual(api.has('bg'), false);
+
+	api.render({ ...askRequest, id: 'm1', multiSelect: true });
+	const ask = container.children[container.children.length - 1];
+	const [a, b] = ask.findAll('prompt-option');
+	assert.strictEqual(a.getAttribute('aria-pressed'), 'false');
+	a.fire('click'); b.fire('click');
+	assert.strictEqual(a.getAttribute('aria-pressed'), 'true');
+	ask.findAll('prompt-btn').find(x => x.getAttribute('data-act') === 'send').fire('click');
+	assert.deepStrictEqual(posted[posted.length - 1].response.answers, ['Patch it', 'Rewrite it']);
 }
 
 console.log('test-prompt-cards: all assertions passed');

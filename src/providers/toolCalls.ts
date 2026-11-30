@@ -443,11 +443,14 @@ const BARE_CALL_START = /\{\s*"(?:name|tool|tool_name|function)"\s*:/g;
  * in legitimate answers about JSON, so they are accepted only when the name is a tool that
  * really exists this run.
  */
-export function extractTextToolCalls(content: string, known: ReadonlySet<string>): { calls: ToolCall[]; text: string } {
+export function extractTextToolCalls(content: string, known: ReadonlySet<string>): { calls: ToolCall[]; text: string; unparsed?: number } {
 	if (!content.includes('{') && !content.includes('<function=')) {
 		return { calls: [], text: content };
 	}
 	const found: TextCall[] = [];
+	// Wrappers that matched but whose body would not parse. An unambiguous wrapper is an
+	// attempted call, so the caller must be able to tell the model it did not land.
+	let unparsed = 0;
 
 	for (const pattern of WRAPPERS) {
 		pattern.lastIndex = 0;
@@ -455,6 +458,8 @@ export function extractTextToolCalls(content: string, known: ReadonlySet<string>
 			const call = toCall(m[1]);
 			if (call) {
 				found.push({ call, start: m.index, end: m.index + m[0].length });
+			} else {
+				unparsed++;
 			}
 		}
 	}
@@ -485,7 +490,7 @@ export function extractTextToolCalls(content: string, known: ReadonlySet<string>
 		}
 	}
 	if (!found.length) {
-		return { calls: [], text: content };
+		return unparsed ? { calls: [], text: content, unparsed } : { calls: [], text: content };
 	}
 
 	// Overlaps happen when two patterns match the same block (a `<tool_call>` whose body is

@@ -51,7 +51,11 @@
 	const BULLET = /^(\s*)[-*+]\s+(.*)$/;
 	const NUMBERED = /^(\s*)(\d+)[.)]\s+(.*)$/;
 	/** Output that ends on a closed block construct, i.e. not on a line of prose. */
-	const BLOCK_END = /(?:<\/(?:table|blockquote|ul|ol|h[1-6])>|<hr \/>)$/;
+	const BLOCK_END = /(?:<\/(?:table|blockquote|ul|ol|pre|h[1-6])>|<hr \/>)$/;
+	/** A fence's opening line: indent, a run of 3+ backticks or tildes, then the info string. */
+	const FENCE_OPEN = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
+	/** The one-line stand-in renderProse leaves where a fenced block was lifted out (U+0002 n U+0003). */
+	const CODE_LINE = /^(\s*)\u0002(\d+)\u0003$/;
 
 	/** @param {string} text */
 	function escapeHtml(text) {
@@ -68,6 +72,19 @@
 	function safeHref(url) {
 		const trimmed = url.trim();
 		return /^(https?:\/\/|mailto:)/i.test(trimmed) ? trimmed : undefined;
+	}
+
+	/**
+	 * The lower-cased host a URL-looking string names, or '' when the string does not look
+	 * like a URL or domain (ordinary link text such as "docs").
+	 * @param {string} value
+	 */
+	function hostOf(value) {
+		const v = value.trim();
+		const mail = /^mailto:[^@\s]*@([^\s?]+)/i.exec(v);
+		if (mail) { return mail[1].toLowerCase(); }
+		const m = /^(?:https?:\/\/)?(?:[^\s\/@?#]*@)?((?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*)(?::\d+)?(?:[\/?#]\S*)?$/i.exec(v);
+		return m ? m[1].toLowerCase().replace(/^www\./, '') : '';
 	}
 
 	/**
@@ -104,7 +121,13 @@
 				return m;
 			}
 			const text_ = label.trim() || href;
-			return hold(`<a href="${href}">${bang ? 'Image: ' : ''}${text_}</a>`);
+			// The label is what the reader sees and the href is where the click goes; a label
+			// that reads as one site while pointing at another is the classic phishing shape.
+			// The real destination is always on the title/tooltip, and printed when the two differ.
+			const shown = hostOf(text_);
+			const real = hostOf(href);
+			const suffix = shown && real && shown !== real ? ` (${real})` : '';
+			return hold(`<a href="${href}" title="${href}" data-tip="${href}">${bang ? 'Image: ' : ''}${text_}${suffix}</a>`);
 		});
 		// Bare URLs. Trailing sentence punctuation is left outside the link — "see https://x.com."
 		// should not link the full stop.
@@ -188,7 +211,7 @@
 	function startsBlock(lines, i) {
 		const line = lines[i];
 		return (line.includes('|') && i + 1 < lines.length && TABLE_DELIM.test(lines[i + 1]))
-			|| QUOTE.test(line) || HR.test(line) || HEADING.test(line) || BULLET.test(line) || NUMBERED.test(line);
+			|| CODE_LINE.test(line) || QUOTE.test(line) || HR.test(line) || HEADING.test(line) || BULLET.test(line) || NUMBERED.test(line);
 	}
 
 	/**
@@ -203,7 +226,7 @@
 	 * blank line only becomes a break between two lines of prose (see `blockAdjacent`).
 	 * @param {string} text
 	 */
-	function renderBlocks(text) {
+	function renderBlocks(text, codes = []) {
 		const lines = String(text).split('\n');
 		let html = '';
 		/**
@@ -237,6 +260,16 @@
 
 		for (let i = 0; i < lines.length; i++) {
 			const line = lines[i];
+
+			const code = CODE_LINE.exec(line);
+			if (code) {
+				const indent = code[1].replace(/\t/g, '    ').length;
+				// A fence indented under a list item belongs to that item, inside its <li>.
+				if (indent >= 2 && stack.length) { closeLists(indent - 1); } else { closeLists(); }
+				closeQuote();
+				html += codes[Number(code[2])] ?? '';
+				continue;
+			}
 
 			const table = renderTable(lines, i);
 			if (table) {
@@ -313,6 +346,16 @@
 				html += renderInline(line.trim()) + '<br />';
 				continue;
 			}
+			if (stack.length && line.trim() === '') {
+				// A blank line between items, or before an indented paragraph or fence, is a
+				// loose list: it stays one list instead of restarting as a new <ol>.
+				let next = i + 1;
+				while (next < lines.length && lines[next].trim() === '') { next++; }
+				const after = lines[next];
+				if (after !== undefined && (BULLET.test(after) || NUMBERED.test(after) || /^\s{2,}\S/.test(after))) {
+					continue;
+				}
+			}
 			closeLists();
 			if (line.trim() === '') {
 				if (!blockAdjacent(i)) { html += '<br />'; }
@@ -332,41 +375,48 @@
 	 * @param {string} text
 	 */
 	function renderProse(text) {
-		const parts = String(text).split(/```/);
-		let html = '';
-		for (let i = 0; i < parts.length; i++) {
-			if (i % 2 === 1) {
-				const block = parts[i];
-				const nl = block.indexOf('\n');
-				let code = block;
-				let language = '';
-				if (nl !== -1 && /^[a-zA-Z0-9+#._-]*$/.test(block.slice(0, nl).trim())) {
-					language = block.slice(0, nl).trim();
-					code = block.slice(nl + 1);
-				}
-				// A fence nested in a list item is indented with the item, and so is every line of
-				// its body and the line holding the closing fence. Taking that indent back off keeps
-				// the code as written instead of shifted, with stray whitespace after its last line.
-				const indent = /(?:^|\n)([ \t]+)$/.exec(parts[i - 1])?.[1];
-				if (indent) {
-					code = code.split('\n').map(line => line.startsWith(indent) ? line.slice(indent.length) : line.replace(/^[ \t]+/, '')).join('\n');
-				}
-				code = code.replace(/\n[ \t]*$/, '\n');
-				// The language is kept on the element (rather than dropped as it was) so the
-				// Copy/Insert bar and any later highlighting have something to key off.
-				const attr = language ? ` class="language-${escapeHtml(language)}" data-language="${escapeHtml(language)}"` : '';
-				const body = code.replace(/\n$/, '');
-				// Highlighting is optional: without the module (or for an unknown language) the code is just escaped.
-				const hl = /** @type {any} */ (globalThis).StormHighlight;
-				html += `<pre><code${attr}>${hl && language ? hl.highlight(body, language) : escapeHtml(body)}</code></pre>`;
-			} else if (parts[i]) {
-				// An empty prose segment is not a blank line: it is the gap before a message
-				// that opens with a fence, or after one that ends with it, and renderBlocks
-				// turns '' into a `<br />` that showed up as a stray gap above every such block.
-				html += renderBlocks(parts[i]);
+		const lines = String(text).replace(/[\u0002\u0003]/g, '').split('\n');
+		/** @type {string[]} */
+		const codes = [];
+		/** @type {string[]} */
+		const kept = [];
+		for (let i = 0; i < lines.length; i++) {
+			const open = FENCE_OPEN.exec(lines[i]);
+			// A backtick fence's info string cannot hold a backtick: "```x```" is inline code.
+			if (!open || (open[2][0] === '`' && open[3].includes('`'))) {
+				kept.push(lines[i]);
+				continue;
 			}
+			const [, indent, marker, info] = open;
+			// The closer is the same character, at least as long as the opener, with nothing after
+			// it — so a 4-backtick fence can hold a ``` line, and ~~~ never closes a ``` fence.
+			let end = lines.length;
+			for (let j = i + 1; j < lines.length; j++) {
+				const close = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(lines[j]);
+				if (close && close[1][0] === marker[0] && close[1].length >= marker.length) { end = j; break; }
+			}
+			let body = lines.slice(i + 1, end);
+			// A fence nested in a list item is indented with the item, and so is its body.
+			// Taking that indent back off keeps the code as written instead of shifted.
+			if (indent) {
+				body = body.map(line => line.startsWith(indent) ? line.slice(indent.length) : line.replace(/^[ \t]+/, ''));
+			}
+			// Only the first word of the info string is the language (```ts title="a" is ts).
+			const word = info.trim().split(/\s+/)[0] || '';
+			const language = /^[a-zA-Z0-9+#._-]+$/.test(word) ? word : '';
+			// The language is kept on the element so the Copy/Insert bar and any later
+			// highlighting have something to key off.
+			const attr = language ? ` class="language-${escapeHtml(language)}" data-language="${escapeHtml(language)}"` : '';
+			const code = body.join('\n');
+			// Highlighting is optional: without the module (or for an unknown language) the code is just escaped.
+			const hl = /** @type {any} */ (globalThis).StormHighlight;
+			codes.push(`<pre><code${attr}>${hl && language ? hl.highlight(code, language) : escapeHtml(code)}</code></pre>`);
+			kept.push(`${indent}\u0002${codes.length - 1}\u0003`);
+			i = end;
 		}
-		return html;
+		// An unterminated fence — the normal state of a streaming answer — ran to the end
+		// above, so a block does not flip between prose and code as it arrives.
+		return kept.length ? renderBlocks(kept.join('\n'), codes) : '';
 	}
 
 	/**

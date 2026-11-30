@@ -3158,7 +3158,11 @@ ${context.content}` }
 			// Both cleanups are gated on still owning the session: a superseded run's
 			// `finally` fires *after* its replacement has started, and an ungated delete
 			// would throw away the new run's steering queue.
-			if (this.activeRequests.get(sessionId) === controller) {
+			// Superseded runs must not close the session out from under their replacement: only the
+			// run that still owns it (or one nobody replaced) ends it and announces the result.
+			const current = this.activeRequests.get(sessionId);
+			const owns = current === undefined || current === controller;
+			if (current === controller) {
 				this.activeRequests.delete(sessionId);
 				// Not after a Stop. The tab sends a returned message as a follow-up, so
 				// bouncing one here would start a fresh run out of the press that was meant
@@ -3169,9 +3173,13 @@ ${context.content}` }
 				this.steerQueues.delete(sessionId);
 			}
 			this.clearSteerable(sessionId, runId);
-			this.endSessionRun(sessionId);
-			this.announceCheckpoint(sessionId, runId, post);
-			post({ type: 'done' });
+			if (owns) {
+				this.endSessionRun(sessionId);
+				this.announceCheckpoint(sessionId, runId, post);
+			}
+			if (owns) {
+				post({ type: 'done' });
+			}
 		}
 	}
 
@@ -3357,7 +3365,11 @@ ${context.content}` }
 				post({ type: 'error', message: err instanceof Error ? err.message : String(err) });
 			}
 		} finally {
-			if (this.activeRequests.get(sessionId) === controller) {
+			// Superseded runs must not close the session out from under their replacement: only the
+			// run that still owns it (or one nobody replaced) ends it and announces the result.
+			const current = this.activeRequests.get(sessionId);
+			const owns = current === undefined || current === controller;
+			if (current === controller) {
 				this.activeRequests.delete(sessionId);
 				if (!controller.signal.aborted) {
 					this.bounceUndelivered(sessionId, runId, post);
@@ -3365,8 +3377,10 @@ ${context.content}` }
 				this.steerQueues.delete(sessionId);
 			}
 			this.clearSteerable(sessionId, runId);
-			this.endSessionRun(sessionId);
-			if (!fellBack) {
+			if (owns) {
+				this.endSessionRun(sessionId);
+			}
+			if (!fellBack && owns) {
 				// A turn handed to the built-in agent is not over: that path announces and finishes it.
 				this.announceCheckpoint(sessionId, runId, post);
 				post({ type: 'done' });
@@ -4470,7 +4484,11 @@ ${context.content}` }
 				post({ type: 'error', message: err instanceof Error ? err.message : String(err) });
 			}
 		} finally {
-			if (this.activeRequests.get(sessionId) === controller) {
+			// Superseded runs must not close the session out from under their replacement: only the
+			// run that still owns it (or one nobody replaced) ends it and announces the result.
+			const current = this.activeRequests.get(sessionId);
+			const owns = current === undefined || current === controller;
+			if (current === controller) {
 				this.activeRequests.delete(sessionId);
 				// Not after a Stop. The tab sends a returned message as a follow-up, so
 				// bouncing one here would start a fresh run out of the press that was meant
@@ -4481,8 +4499,10 @@ ${context.content}` }
 				this.steerQueues.delete(sessionId);
 			}
 			this.clearSteerable(sessionId, runId);
-			this.endSessionRun(sessionId);
-			this.announceCheckpoint(sessionId, runId, post);
+			if (owns) {
+				this.endSessionRun(sessionId);
+				this.announceCheckpoint(sessionId, runId, post);
+			}
 			// Auto picks the models, so the run has to say which ones it picked — the per-phase
 			// headers scroll away, and after a fallback they no longer agree with each other.
 			const phases = AUTO_ROLES.flatMap(role => {
@@ -4492,7 +4512,9 @@ ${context.content}` }
 			if (phases.length) {
 				post({ type: 'autoSummary', phases });
 			}
-			post({ type: 'done' });
+			if (owns) {
+				post({ type: 'done' });
+			}
 		}
 	}
 

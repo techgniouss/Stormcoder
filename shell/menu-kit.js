@@ -79,6 +79,9 @@
 	function open(opts) {
 		if (current) { current.close(true); }
 		const items = opts.items;
+		// Nothing to choose from: show nothing rather than an empty box.
+		if (!items || !items.some(it => (it.type || 'item') === 'item')) { return { close() { /* nothing opened */ }, el: document.createElement('div') }; }
+		const previousFocus = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
 		const root = document.createElement('div');
 		root.className = 'sc-menu' + (opts.className ? ' ' + opts.className : '');
 		root.setAttribute('role', 'menu');
@@ -243,7 +246,11 @@
 			const done = () => { root.remove(); };
 			if (instant) { done(); } else { root.classList.add('closing'); setTimeout(done, CLOSE_MS); }
 			if (opts.onClose) { opts.onClose(); }
-			if (!instant && anchorEl && document.activeElement === document.body) { try { /** @type {HTMLElement} */ (anchorEl).focus({ preventScroll: true }); } catch (e) { /* element gone */ } }
+			// Focus sat in the menu (or fell to the page): give it back to the anchor, or for a point menu to what had it at open.
+			if (!instant && (root.contains(document.activeElement) || document.activeElement === document.body)) {
+				const back = /** @type {HTMLElement | null} */ (anchorEl || previousFocus);
+				if (back && back.isConnected) { try { back.focus({ preventScroll: true }); } catch (e) { /* element gone */ } }
+			}
 		}
 
 		/** @param {MouseEvent} e */
@@ -259,7 +266,7 @@
 			if (e.key === 'Home') { e.preventDefault(); setActive(selectable.findIndex(i => !items[i].disabled)); return; }
 			if (e.key === 'End') { e.preventDefault(); setActive(selectable.length - 1); return; }
 			if (e.key === 'Enter' || (e.key === ' ' && !search)) { e.preventDefault(); if (active >= 0) { choose(selectable[active]); } return; }
-			if (e.key === 'Tab') { close(); return; }
+			if (e.key === 'Tab') { close(true); return; }
 			if (!search && e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
 				// Type-ahead: jump to the next item whose label starts with the typed letter.
 				const start = active + 1;
@@ -378,17 +385,37 @@
 			lastShown = Date.now();
 		}
 
-		document.addEventListener('mouseover', e => {
-			const target = e.target instanceof Element ? e.target : null;
-			const el = /** @type {HTMLElement | null} */ (target && target.closest('[title], [data-tip]'));
-			if (!el || el.closest('.sc-menu')) { return; }
+		/**
+		 * Moves a `title` to data-tip, keeping the accessible name or description it gave.
+		 * @param {HTMLElement} el
+		 */
+		function adopt(el) {
 			const title = el.getAttribute('title');
 			if (title) {
 				el.dataset.tip = title;
 				el.removeAttribute('title');
 				if (!el.getAttribute('aria-label') && !(el.textContent || '').trim()) { el.setAttribute('aria-label', title); }
+				else if (!el.getAttribute('aria-description') && (el.getAttribute('aria-label') || '') !== title) { el.setAttribute('aria-description', title); }
 			}
-			const text = el.dataset.tip;
+			return el.dataset.tip || '';
+		}
+		for (const el of document.querySelectorAll('[title]')) { if (el instanceof HTMLElement) { adopt(el); } }
+
+		// Keyboard focus shows the same tip (focus-visible only, so a mouse click does not).
+		document.addEventListener('focusin', e => {
+			const el = /** @type {HTMLElement | null} */ (e.target instanceof Element ? e.target.closest('[title], [data-tip]') : null);
+			if (!el || el.closest('.sc-menu') || !el.matches(':focus-visible')) { return; }
+			const text = adopt(el);
+			if (text) { clearTimeout(timer); timer = window.setTimeout(() => show(el, text), 250); }
+		});
+		document.addEventListener('focusout', hide);
+
+		document.addEventListener('mouseover', e => {
+			const target = e.target instanceof Element ? e.target : null;
+			const el = /** @type {HTMLElement | null} */ (target && target.closest('[title], [data-tip]'));
+			if (!el || el.closest('.sc-menu')) { return; }
+			const title = el.getAttribute('title');
+			const text = adopt(el);
 			if (!text) { return; }
 			clearTimeout(timer);
 			// Moving between neighbouring controls shows the next tip at once instead of re-waiting.

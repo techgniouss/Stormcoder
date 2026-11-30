@@ -5,11 +5,11 @@
 
 import { McpToolset } from '../mcp/manager';
 import { SUBAGENT_PREAMBLE, SUBAGENT_WRITE_RULES } from '../persona/prompts';
-import { stripThinking, stripThinkingTags } from '../persona/thinking';
+import { stripThinking, stripThinkingTags, visibleText } from '../persona/thinking';
 import { TodoItem, UPDATE_TODOS_TOOL, parseTodoUpdate } from '../persona/todos';
 import { isKeyFailure } from '../providers/resilience';
-import { extractTextToolCalls } from '../providers/toolCalls';
-import { AgentStep, CONTINUE_PROMPT, ChatImage, ChatProvider, ChatMessage, ToolCall, ToolSpec, endsInRepeatLoop, isAbortError, isTransientProviderError, modelSupportsVision } from '../providers/types';
+import { MALFORMED_ARGS, extractTextToolCalls } from '../providers/toolCalls';
+import { AgentStep, CONTINUE_PROMPT, ChatImage, ChatProvider, ChatMessage, ToolCall, ToolSpec, endsInRepeatLoop, isAbortError, isFirstByteTimeout, isTransientProviderError, modelSupportsVision } from '../providers/types';
 import { budgetsForCeiling } from './contextWindow';
 import { CACHED_COMPACT_TRIGGER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, compactionThreshold, shouldCompact } from './compaction';
 import { capToolOutput, compactToolSpecs, elidedToolCallIds, estimateMessagesTokens, estimateTokens, estimateToolsTokens, isContextLengthError, needsCompactPrompt, parseTokenLimit, pruneToolOutput, trimMessages, withSystemPrompt } from './context';
@@ -205,14 +205,36 @@ const TRUNCATION_BRAKE_PROMPT =
 	+ 'edit a single file, or run a single command — and keep any prose to a sentence or two.';
 
 /**
+ * Consecutive steps whose tool-call output was cut off by the output limit before the run
+ * adds the "work in small steps" brake, and before it gives up. Truncated TOOL calls never
+ * ran, so they cost no budget and, uncapped, looped for as long as the model kept writing
+ * one giant file.
+ */
+const TRUNCATED_CALL_BRAKE_ROUNDS = 2;
+const MAX_TRUNCATED_CALL_ROUNDS = 4;
+
+/**
+ * Consecutive steps in which EVERY tool call errored or was refused. At the first threshold
+ * the model is told to stop and ask or summarise the blocker; at the second the run ends.
+ */
+const FAILED_STEPS_WARN = 6;
+const FAILED_STEPS_STALL = 10;
+
+/** Context-length halvings tolerated in one run before the failure is surfaced. */
+const MAX_CONTEXT_HALVINGS = 2;
+
+/** Rounds spent telling the model a text tool call it wrote could not be parsed. */
+const MAX_UNPARSED_ROUNDS = 2;
+
+/**
  * Injected when a step produces prose but no tool call. Models routinely narrate a
  * next action ("now I'll update the config") without performing it; treating that as
  * "finished" was the main cause of runs stopping mid-task. One nudge per quiet
  * stretch — if the model stays quiet after being asked, it really is done.
  */
 const COMPLETION_CHECK_PROMPT =
-	'Before you finish: if the task is fully complete and verified, reply with a brief final ' +
-	'summary of what changed. If ANY part remains — files still to edit, commands still to run, ' +
+	'Before you finish: if the work is complete reply only "Done." (do not repeat your summary). ' +
+	'If ANY part remains — files still to edit, commands still to run, ' +
 	'unchecked items on your checklist, or a next step you just described — do it now with your ' +
 	'tools instead of summarizing. Do not stop to ask whether to continue; if you truly need a ' +
 	'decision from the user, call ask_user instead of describing the question.';
@@ -282,6 +304,16 @@ function verifyPrompt(commands: VerifyCommand[]): string {
  * Injected after an empty reply. Deliberately short and concrete: the previous request
  * is unchanged, so the most likely fix is simply asking again for the next action.
  */
+const FAILED_STEPS_PROMPT =
+	'Your last several steps ALL failed: every tool call errored or was refused. Stop repeating '
+	+ 'variations of the same approach. Either call ask_user with a concrete question, or reply with a '
+	+ 'short summary of what is blocking you and what you tried.';
+
+/** Told to the model when a `<tool_call>`-style block in its text could not be parsed. */
+const UNPARSED_CALL_PROMPT =
+	'Your tool call could not be parsed, so NOTHING was run. Resend it using the tool-calling '
+	+ 'interface (or a valid JSON object with "name" and "arguments") and nothing else.';
+
 const EMPTY_REPLY_PROMPT =
 	'Your last reply arrived empty. Continue the task from where you left off: state the ' +
 	'next action and take it with your tools now.';
@@ -439,6 +471,11 @@ export interface AgentOptions {
 	 */
 	onKeyFailure?: (message: string, failedKey?: string) => Promise<string | undefined>;
 	/**
+	 * End the run at once on a rate limit instead of waiting it out. Set by Auto when another
+	 * candidate model is ready to take over, since switching beats sitting through backoff.
+	 */
+	fastFailRateLimit?: boolean;
+	/**
 	 * Called after any step succeeds. The host uses this to clear a quota cooldown recorded
 	 * by an earlier failed step in the same run — the (provider, model) pair isn't actually
 	 * out of capacity once a step against it succeeds, whichever key made that happen.
@@ -477,8 +514,11 @@ export interface AgentOptions {
  * sub-agents can run in parallel; write-capable ones run sequentially.
  */
 export class AgentRunner {
+	private readonly approver: ToolApprover;
 	private readonly guardrails: Guardrails;
 	private readonly depth: number;
+	/** Context-length halvings applied so far this run; see {@link MAX_CONTEXT_HALVINGS}. */
+	private contextHalvings = 0;
 	private readonly budget: SubagentBudget;
 	private readonly readOnly: boolean;
 	/** Whether this run was handed work, so the completion gate never treats it as chat. */
@@ -574,6 +614,8 @@ export class AgentRunner {
 	private mcpSchemasDropped = false;
 	/** See {@link AgentOptions.onKeyFailure}. */
 	private readonly onKeyFailure?: (message: string, failedKey?: string) => Promise<string | undefined>;
+	/** See {@link AgentOptions.fastFailRateLimit}. */
+	private readonly fastFailRateLimit: boolean;
 	/** See {@link AgentOptions.onStepSuccess}. */
 	private readonly onStepSuccess?: () => void;
 	/** See {@link AgentOptions.a2a}. Only ever set when {@link depth} is 0 — see that doc. */
@@ -595,10 +637,26 @@ export class AgentRunner {
 
 	constructor(
 		private readonly provider: ChatProvider,
-		private readonly approver: ToolApprover,
+		approver: ToolApprover,
 		private readonly maxSteps: number,
 		opts?: AgentOptions,
 	) {
+		// Time spent waiting on the user (approval cards, ask_user) is not the model's, so it
+		// is added back to the start time and never counts against the wall-clock ceiling.
+		const waited = async <T>(start: () => Promise<T>): Promise<T> => {
+			const began = this.now();
+			try {
+				return await start();
+			} finally {
+				this.startedAt += this.now() - began;
+			}
+		};
+		this.approver = {
+			confirm: request => waited(() => approver.confirm(request)),
+			ask: question => waited(() => approver.ask(question)),
+			recordWrite: approver.recordWrite ? write => approver.recordWrite!(write) : undefined,
+			showPage: approver.showPage ? page => approver.showPage!(page) : undefined,
+		};
 		this.guardrails = opts?.guardrails ?? loadGuardrails();
 		this.depth = opts?.depth ?? 0;
 		this.budget = opts?.budget ?? { spawned: 0 };
@@ -624,6 +682,7 @@ export class AgentRunner {
 		this.traceTiming = opts?.traceTiming ?? false;
 		this.now = opts?.now ?? Date.now;
 		this.onKeyFailure = opts?.onKeyFailure;
+		this.fastFailRateLimit = !!opts?.fastFailRateLimit;
 		this.onStepSuccess = opts?.onStepSuccess;
 		this.a2a = opts?.a2a;
 		this.compactSystem = opts?.compactSystemPrompt;
@@ -749,6 +808,16 @@ export class AgentRunner {
 		// Budgets already announced, so the notice lands once per extension rather than
 		// once per step past the cap.
 		let extensions = 0;
+		let truncatedCallRounds = 0;
+		let consecutiveFailedSteps = 0;
+		let unparsedRounds = 0;
+		// Turns this loop injected only to get the model moving (empty-reply prompt, completion
+		// nudges). They are dropped from the history once the next productive step arrives, so
+		// they cannot pile up and the model is not left reading its own scolding forever.
+		const transientTurns: ChatMessage[] = [];
+		// The prose the model gave just before a nudge, so a reply that only restates it is
+		// neither shown nor stored as a second answer.
+		let proseBeforeNudge: string | undefined;
 
 		for (let step = 0; step < stepCeiling;) {
 			if (params.signal.aborted) {
@@ -878,18 +947,36 @@ export class AgentRunner {
 					}
 				}
 
-				if ((isKeyFailure(message) && this.onKeyFailure) || !isTransientProviderError(message) || stepRetries >= MAX_STEP_RETRIES) {
+				// A first-byte timeout has already been retried by the transport (two queued waits
+				// of the full window), so the model is queued or down. Retrying the step would burn
+				// minutes per round; fail fast with a clear message so Auto can fall back instead.
+				const firstByteTimeout = isFirstByteTimeout(message);
+				// A 429 with no alternate key is a wait, not a verdict: it falls through to the
+				// step-retry path below, backing off by the server's Retry-After. 401/402/403 never
+				// recover on their own, so those still end the run at once.
+				const waitableRateLimit = !this.fastFailRateLimit && isKeyFailure(message) && !/\bhttp (401|402|403)\b/i.test(message)
+					&& /\bhttp 429\b|rate limited|overloaded|rate_limit_exceeded/i.test(message)
+					&& !/per day|daily|monthly|weekly|insufficient_quota|credit balance|usage_limit_reached/i.test(message);
+				if (firstByteTimeout || (isKeyFailure(message) && this.onKeyFailure && !waitableRateLimit) || (!isTransientProviderError(message) && !waitableRateLimit) || stepRetries >= MAX_STEP_RETRIES) {
 					// Ending with a result rather than throwing keeps everything the run
 					// accomplished on screen and says plainly why it stopped.
 					return {
 						reason: 'error',
-						detail: stepRetries
-							? `The provider kept failing after ${stepRetries} retries, so the run stopped with the task unfinished: ${message}`
-							: `The run stopped because the provider failed: ${message}`,
+						detail: firstByteTimeout
+							? `${this.provider.info.label} never started answering for "${params.model}" (it was retried once already), so the run stopped instead of waiting on a queued model again. Try again later or switch models: ${message}`
+							: stepRetries
+								? `The provider kept failing after ${stepRetries} retries, so the run stopped with the task unfinished: ${message}`
+								: `The run stopped because the provider failed: ${message}`,
 						failure: err instanceof Error ? err : new Error(message),
 					};
 				}
-				const delayMs = this.retryDelaysMs[Math.min(stepRetries, this.retryDelaysMs.length - 1)];
+				const baseDelayMs = this.retryDelaysMs[Math.min(stepRetries, this.retryDelaysMs.length - 1)];
+				// The server's own "try again in ~Ns" beats the generic ladder for a rate limit,
+				// capped so a hostile or huge value cannot park the run.
+				const hintedS = /try again in ~?(\d+)s/i.exec(message)?.[1];
+				const delayMs = waitableRateLimit && hintedS !== undefined
+					? Math.max(baseDelayMs, Math.min(Number(hintedS) * 1_000, 60_000))
+					: baseDelayMs;
 				stepRetries++;
 				callbacks.onNote(`${message} — retrying step (${stepRetries}/${MAX_STEP_RETRIES}) in ${Math.round(delayMs / 1000)}s…`);
 				await delay(delayMs, params.signal);
@@ -903,7 +990,11 @@ export class AgentRunner {
 				const secs = ((this.now() - startedStep) / 1_000).toFixed(1);
 				callbacks.onNote(`step ${step + 1}: ${secs}s · ~${Math.round(this.lastPromptTokens / 1_000)}k prompt tokens · ${raw.toolCalls.length} tool call(s)`);
 			}
-			callbacks.onStepEnd(raw.content);
+			// A reply that only restates what the model said before the nudge is closed with an
+			// empty bubble rather than shown a second time.
+			const restated = proseBeforeNudge !== undefined && !raw.toolCalls.length && !raw.truncated
+				&& !!visibleText(raw.content) && restatesEarlierReply(visibleText(raw.content), visibleText(proseBeforeNudge));
+			callbacks.onStepEnd(restated ? '' : raw.content);
 
 			// Rejoin the halves of a response the token limit split before judging it. A tool
 			// call the model wrote as text (`<tool_call>…`, a fenced JSON object) parses in
@@ -971,19 +1062,50 @@ export class AgentRunner {
 			// Whitespace-only counts as empty here and below, so the two stay in agreement:
 			// treating "\n" as content while the retry path treats it as empty would reset
 			// the empty counter on every round and loop forever.
-			const productive = !!result.content.trim() || result.toolCalls.length > 0;
+			// Judged on what the model SAID: a turn that is all reasoning has no answer in it, and
+			// recording it as one would end the run on a blank bubble.
+			const hasVisibleText = !!visibleText(result.content);
+			const productive = hasVisibleText || result.toolCalls.length > 0;
+			const closesNudge = proseBeforeNudge !== undefined && !result.toolCalls.length && !result.unparsedToolCall;
+			if (closesNudge && restated && productive) {
+				// The model just said it again. Drop the nudge too, so history holds one answer.
+				this.retireTransientTurns(messages, transientTurns);
+				proseBeforeNudge = undefined;
+				return { reason: 'done' };
+			}
 			if (productive) {
-				messages.push({ role: 'assistant', content: result.content, toolCalls: result.toolCalls, thinkingBlocks: result.thinkingBlocks });
+				messages.push({
+					role: 'assistant',
+					content: result.content,
+					// Malformed arguments are neutralised before they are stored: replayed verbatim they
+					// teach a weak model to emit the same garbage as its own call on every later step.
+					toolCalls: result.toolCalls.map(neutraliseMalformedArgs),
+					thinkingBlocks: result.thinkingBlocks,
+				});
 				// The turn arrived, so any earlier empty replies were a transient blip.
 				emptyRounds = 0;
+				// The nudges did their job (or are moot): take them back out of the conversation.
+				this.retireTransientTurns(messages, transientTurns);
+				proseBeforeNudge = undefined;
 			}
 
 			if (!result.toolCalls.length) {
+				// A `<tool_call>` block the model wrote as text that could not be parsed: without
+				// this the raw tag text became the final answer and nothing was ever run.
+				if (result.unparsedToolCall && unparsedRounds < MAX_UNPARSED_ROUNDS) {
+					unparsedRounds++;
+					step++;
+					const reminder: ChatMessage = { role: 'user', content: UNPARSED_CALL_PROMPT };
+					messages.push(reminder);
+					transientTurns.push(reminder);
+					callbacks.onNote('The model wrote a tool call that could not be parsed — asking it to resend.');
+					continue;
+				}
 				// No text AND no tool call is a lost turn, not a finished answer. Ending the
 				// run here is what made the chat go blank mid-task — the webview drops the
 				// empty bubble and `done` says nothing, so the user sees the work simply
 				// vanish. Ask again a few times, then stop with an explanation.
-				if (!result.content.trim()) {
+				if (!hasVisibleText) {
 					if (emptyRounds >= MAX_EMPTY_ROUNDS) {
 						// The finish reason is named because the causes need different answers and
 						// look identical from the chat: `length` means the reply budget was spent
@@ -1005,7 +1127,9 @@ export class AgentRunner {
 					}
 					emptyRounds++;
 					callbacks.onNote('The model returned an empty reply — asking it to continue.');
-					messages.push({ role: 'user', content: EMPTY_REPLY_PROMPT });
+					const retry: ChatMessage = { role: 'user', content: EMPTY_REPLY_PROMPT };
+					messages.push(retry);
+					transientTurns.push(retry);
 					continue;
 				}
 				// In write-capable Agent mode, prose with no tool call usually means the model
@@ -1016,7 +1140,10 @@ export class AgentRunner {
 				const nudge = await this.completionNudge(result.content);
 				if (nudge) {
 					step++;
-					messages.push({ role: 'user', content: nudge });
+					const reminder: ChatMessage = { role: 'user', content: nudge };
+					messages.push(reminder);
+					transientTurns.push(reminder);
+					proseBeforeNudge = result.content;
 					continue;
 				}
 				return { reason: 'done' };
@@ -1032,13 +1159,32 @@ export class AgentRunner {
 			// JSON, so running them would write half a file or run half a command. Refuse every
 			// call instead and tell the model to retry smaller.
 			if (result.truncated) {
+				truncatedCallRounds++;
+				// The giant arguments are what the output limit cut off; keeping them in the history
+				// re-sends them every step and invites the model to write them again.
+				const recorded = messages[messages.length - 1];
+				if (recorded.role === 'assistant' && recorded.toolCalls) {
+					messages[messages.length - 1] = { ...recorded, toolCalls: recorded.toolCalls.map(c => ({ ...c, args: { __truncated: true } })) };
+				}
+				const brake = truncatedCallRounds >= TRUNCATED_CALL_BRAKE_ROUNDS ? TRUNCATION_BRAKE_PROMPT : '';
 				for (const call of result.toolCalls) {
 					callbacks.onToolStart(call);
-					callbacks.onToolEnd(call, TRUNCATED_CALL_RESULT, true);
-					messages.push({ role: 'tool', content: TRUNCATED_CALL_RESULT, toolCallId: call.id });
+					const refusal = TRUNCATED_CALL_RESULT + brake;
+					callbacks.onToolEnd(call, refusal, true);
+					// Fed to the same bookkeeping as any failed call, so the identical-failure
+					// breaker sees a model that keeps writing the same oversized call.
+					this.recordToolOutcome(call, `${call.name}(truncated)`, READ_ONLY_TOOL_NAMES.includes(call.name), true);
+					messages.push({ role: 'tool', content: refusal, toolCallId: call.id });
+				}
+				if (truncatedCallRounds >= MAX_TRUNCATED_CALL_ROUNDS) {
+					return {
+						reason: 'stalled',
+						detail: `The model's tool calls were cut off by its output limit ${truncatedCallRounds} times in a row, so none of them ran. Raise "stormcoder.maxTokens", ask for a smaller piece of work, or switch models.`,
+					};
 				}
 				continue;
 			}
+			truncatedCallRounds = 0;
 
 			const outcomes = await this.runTools(result.toolCalls, params, callbacks);
 			for (const { call, result: toolResult } of outcomes) {
@@ -1058,6 +1204,18 @@ export class AgentRunner {
 			if (pictures.length) {
 				messages.push({ role: 'user', content: 'The image(s) you just asked to view:', images: pictures });
 			}
+			// A step where EVERY call errored or was refused made no progress at all. A few are
+			// normal; a long streak is a model flailing, and each step re-sends the whole conversation.
+			consecutiveFailedSteps = outcomes.length > 0 && outcomes.every(o => o.isError) ? consecutiveFailedSteps + 1 : 0;
+			if (consecutiveFailedSteps >= FAILED_STEPS_STALL) {
+				return {
+					reason: 'stalled',
+					detail: `Every tool call failed for ${consecutiveFailedSteps} steps in a row, so the run stopped with the task unfinished. Check the errors above, then send "continue" with more guidance.`,
+				};
+			}
+			if (consecutiveFailedSteps === FAILED_STEPS_WARN) {
+				messages.push({ role: 'user', content: FAILED_STEPS_PROMPT });
+			}
 		}
 
 		return {
@@ -1069,7 +1227,26 @@ export class AgentRunner {
 	}
 
 	/**
-	 * The message to push back at a model that produced prose and no tool call, or
+	* Removes the loop's own injected turns (empty-reply prompts, nudges) from `messages`.
+	* Where one sits between two assistant turns, deleting it would leave two in a row, which
+	* strict backends reject, so it is shrunk to a one-word turn instead of removed.
+	*/
+	private retireTransientTurns(messages: ChatMessage[], turns: ChatMessage[]): void {
+		for (const turn of turns.splice(0, turns.length)) {
+			const at = messages.indexOf(turn);
+			if (at < 0) {
+				continue;
+			}
+			if (messages[at - 1]?.role === 'assistant' && messages[at + 1]?.role === 'assistant') {
+				messages[at] = { role: 'user', content: 'Continue.' };
+			} else {
+				messages.splice(at, 1);
+			}
+		}
+	}
+
+	/**
+	* The message to push back at a model that produced prose and no tool call, or
 	 * undefined when the run should genuinely be allowed to finish.
 	 *
 	 * Checked in order of how badly the run would be misreported as complete: open
@@ -1124,17 +1301,20 @@ export class AgentRunner {
 	 * work it invented. The exception is prose that states an action it did not take, the
 	 * case the nudge was written for; that is worth the round trip on step one.
 	 *
-	 * Once any tool has run the gate is unconditional, exactly as before: mid-task prose is
-	 * where the model abandons its own plan, and there the round trip pays for itself. So
-	 * is a run started with {@link AgentOptions.expectsWork}, which was handed a task and
-	 * cannot have been a conversation whatever it chose to reply.
+	 * It is the same gate after tool work: finished runs that merely summarise are not
+	 * asked to summarise again. Abandoned checklists and unverified writes are caught by
+	 * {@link completionNudge}'s specific reasons, not here.
 	 */
 	private genericNudge(lastText: string): string | undefined {
 		// Only what the model actually said. Its reasoning is full of "let me check…"
 		// whether or not the answer promises anything, so testing the raw turn would fire
 		// the gate on every step of every model using the <thinking> scaffold — which is
 		// the default, and would have left this fixing nothing.
-		if (!this.expectsWork && !this.didToolWork && !STATED_INTENT.test(stripThinkingTags(lastText))) {
+		// Only prose that announces an action it did not take. The old gate fired after ANY
+		// tool use (and from step one for delegates), so every finished run summarised twice and
+		// the duplicate was stored in history. Open todos and unverified writes have their own,
+		// more specific nudges above, so this one needs a real signal of its own.
+		if (!STATED_INTENT.test(stripThinkingTags(lastText))) {
 			return undefined;
 		}
 		return this.takeNudge('generic') ? COMPLETION_CHECK_PROMPT : undefined;
@@ -1382,8 +1562,15 @@ export class AgentRunner {
 			if (stated && this.adoptRequestCeiling(stated, params.maxTokens)) {
 				callbacks.onNote(`The provider caps a request at ${stated} tokens — reducing the reply limit to ${this.outputCap} and trimming older tool output, then retrying.`);
 			} else {
+				// Capped: halving on every failure shrank the budget toward the floor while the
+				// retry itself was uncounted, so a window the estimate got badly wrong looped.
+				if (this.contextHalvings >= MAX_CONTEXT_HALVINGS) {
+					throw err;
+				}
+				this.contextHalvings++;
+				const before = this.contextBudget;
 				this.contextBudget = Math.max(this.contextFloor, Math.floor(this.contextBudget / 2));
-				callbacks.onNote(`The conversation outgrew the model's context window — trimming older tool output and retrying.`);
+				callbacks.onNote(`The conversation outgrew the model's context window — request budget cut from ~${round1k(before)}k to ~${round1k(this.contextBudget)}k tokens, trimming older tool output and retrying (${this.contextHalvings}/${MAX_CONTEXT_HALVINGS}).`);
 			}
 			// The smaller budget may no longer carry the full prompt, and trimming cannot
 			// shrink it — without this the retry resends the same fixed part and fails alike.
@@ -1707,9 +1894,9 @@ export class AgentRunner {
 		const known = new Set(this.toolSet().map(t => t.name));
 		// The raw content, not the thinking-stripped version: whatever is left becomes the
 		// visible bubble, and stripping here would silently delete the model's reasoning.
-		const { calls, text } = extractTextToolCalls(step.content, known);
+		const { calls, text, unparsed } = extractTextToolCalls(step.content, known);
 		if (!calls.length) {
-			return step;
+			return unparsed ? { ...step, unparsedToolCall: true } : step;
 		}
 		return { ...step, content: text, toolCalls: calls };
 	}
@@ -2142,6 +2329,9 @@ export class AgentRunner {
 		}
 		this.budget.spawned++;
 
+		// Each child gets its own copy: key rotation mutates `apiKey` in place, and a shared
+		// object let one delegate's rotation (or a parallel sibling's) change another's mid-step.
+		const childParams: AgentParams = { ...params };
 		const child = new AgentRunner(this.provider, this.approver, Math.max(3, Math.floor(this.maxSteps / 2)), {
 			guardrails: this.guardrails,
 			depth: this.depth + 1,
@@ -2159,10 +2349,10 @@ export class AgentRunner {
 			maxOutputTokens: this.outputCap,
 			contextWindow: this.contextWindow,
 			keepHead: 2,
-			// A delegate is spawned with a goal, never to make conversation, so prose with
-			// no tool call is always worth one push-back. (Read-only delegates end on their
-			// prose answer regardless — the gate returns early for them.)
-			expectsWork: true,
+			// Not an unconditional push-back any more: every delegate paid an extra round
+			// trip just to be asked whether it was finished. Open todos, unverified writes
+			// and announced-but-not-taken actions still nudge it, like any other run.
+			expectsWork: false,
 			// The delegate gets what is *left* of the parent's wall clock, not a fresh
 			// allowance: a fresh one would let a chain of sub-agents multiply the ceiling
 			// out, which is the same mistake the step budget used to make. Floored at one
@@ -2195,7 +2385,7 @@ export class AgentRunner {
 					{ role: 'system', content: subagentSystem(readOnly) },
 					{ role: 'user', content: goal },
 				],
-				params,
+				childParams,
 				{
 					onStepStart: () => { /* nested steps aren't surfaced individually */ },
 					onToken: () => { /* nested narration is captured in the summary */ },
@@ -2318,6 +2508,41 @@ function shortArgs(args: Record<string, unknown>, max = 60): string {
 	} catch {
 		return '';
 	}
+}
+
+/**
+ * Whether `reply` only restates `earlier` (or is a bare "Done"), so showing and storing it
+ * would be a duplicate of what the model just said. Used on the reply that follows a
+ * completion nudge.
+ */
+export function restatesEarlierReply(reply: string, earlier: string): boolean {
+	const norm = (t: string) => t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+	const a = norm(reply);
+	const b = norm(earlier);
+	if (!a) {
+		return true;
+	}
+	if (a.length <= 24 && /^(?:done|all done|complete|completed|finished|yes|confirmed|nothing left)\b/.test(a)) {
+		return true;
+	}
+	if (!b) {
+		return false;
+	}
+	if (a === b) {
+		return true;
+	}
+	const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+	return short.length >= 40 && long.includes(short) && short.length / long.length >= 0.6;
+}
+
+/**
+ * Replaces malformed tool arguments (the `__malformedArgs` wrapper holding the raw garbage)
+ * with `{}`, so the conversation never replays the broken call as the model's own work —
+ * weak models imitate whatever they see in their history. A short snippet of the raw text
+ * is kept in the tool result instead, where it is useful and not a template to copy.
+ */
+export function neutraliseMalformedArgs(call: ToolCall): ToolCall {
+	return call.args[MALFORMED_ARGS] === undefined ? call : { ...call, args: {} };
 }
 
 /**

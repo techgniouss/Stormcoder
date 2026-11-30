@@ -3,11 +3,14 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { execFile } from 'child_process';
 import * as vscode from 'vscode';
 import { ProviderRegistry } from '../providers/registry';
 import { withProviderResilience } from '../providers/resilience';
 import { isAbortError, streamChatWithContinuation } from '../providers/types';
+import { stripThinking } from '../persona/thinking';
+import { DEFAULT_PROTECTED_PATHS, loadGuardrails } from '../agent/guardrails';
+import { isSensitive } from '../mentions';
+import { cancelNetwork, commit as commitStaged, stagedDiffForPrompt } from './repo';
 
 /**
  * How much of the staged diff to hand the model. A large diff costs proportionally more and
@@ -18,7 +21,7 @@ import { isAbortError, streamChatWithContinuation } from '../providers/types';
 const DIFF_CHAR_CAP = 12_000;
 
 /** Reply is a commit message, not code — no need for the extension's general `maxTokens` budget. */
-const MAX_REPLY_TOKENS = 400;
+const MAX_REPLY_TOKENS = 1200; // headroom: reasoning models spend tokens thinking before the message
 
 const TRUNCATION_NOTICE = '\n\n[diff truncated — showing the first part only]';
 
@@ -48,20 +51,23 @@ export function stripWrappingFence(text: string): string {
 	return match ? match[1].trim() : text;
 }
 
-/** Runs `git` in `cwd` and resolves with stdout; rejects with git's own message on failure. */
-function git(args: string[], cwd: string, input?: string): Promise<string> {
-	return new Promise((resolve, reject) => {
-		const child = execFile('git', args, { cwd, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
-			if (err) {
-				reject(new Error(stderr.trim() || err.message));
-			} else {
-				resolve(stdout);
-			}
-		});
-		if (input !== undefined) {
-			child.stdin?.end(input);
-		}
-	});
+/**
+ * Whether a staged file's text may go into the prompt: never for credentials, keys or the user's
+ * protected paths. Those files appear as a one-line marker instead.
+ */
+export function promptMayShow(protectedPaths: readonly string[]): (rel: string) => boolean {
+	return rel => !isSensitive(rel, protectedPaths);
+}
+
+/** The staged diff for the prompt, bounded and with protected files replaced by markers. */
+function readStagedDiff(cwd: string): Promise<string> {
+	let protectedPaths: readonly string[] = DEFAULT_PROTECTED_PATHS;
+	try {
+		protectedPaths = [...new Set([...DEFAULT_PROTECTED_PATHS, ...loadGuardrails().protectedPaths])];
+	} catch {
+		// settings unreadable: the defaults still apply
+	}
+	return stagedDiffForPrompt(cwd, promptMayShow(protectedPaths));
 }
 
 /**
@@ -79,11 +85,28 @@ export async function generateCommitMessage(
 		vscode.window.showErrorMessage('Open a project folder first.');
 		return;
 	}
+	// Made before the git read so a cancel during it is honoured.
+	const controller = new AbortController();
+	if (token.isCancellationRequested) {
+		controller.abort();
+	}
+	const sub = token.onCancellationRequested(() => controller.abort());
+	try {
+		await generate(registry, cwd, controller);
+	} finally {
+		sub.dispose();
+	}
+}
+
+async function generate(registry: ProviderRegistry, cwd: string, controller: AbortController): Promise<void> {
 	let diff: string;
 	try {
-		diff = await git(['diff', '--cached', '--no-color', '--no-ext-diff', '--no-textconv'], cwd);
+		diff = await readStagedDiff(cwd);
 	} catch (err) {
 		vscode.window.showErrorMessage(`Could not read the staged changes: ${err instanceof Error ? err.message : String(err)}`);
+		return;
+	}
+	if (controller.signal.aborted) {
 		return;
 	}
 	if (!diff.trim()) {
@@ -108,12 +131,6 @@ export async function generateCommitMessage(
 		return;
 	}
 
-	const controller = new AbortController();
-	if (token.isCancellationRequested) {
-		controller.abort();
-	}
-	const sub = token.onCancellationRequested(() => controller.abort());
-
 	let result: { text: string; truncated: boolean };
 	try {
 		const model = registry.getModel(providerId);
@@ -137,11 +154,9 @@ export async function generateCommitMessage(
 		}
 		vscode.window.showErrorMessage(`Failed to generate commit message: ${err instanceof Error ? err.message : String(err)}`);
 		return;
-	} finally {
-		sub.dispose();
 	}
 
-	const message = stripWrappingFence(result.text.trim());
+	const message = stripWrappingFence(stripThinking(result.text).trim());
 	if (!message) {
 		vscode.window.showWarningMessage(`${provider.info.label} returned an empty commit message.`);
 		return;
@@ -152,7 +167,7 @@ export async function generateCommitMessage(
 		await vscode.env.clipboard.writeText(message);
 	} else if (action === 'Commit') {
 		try {
-			await git(['commit', '-F', '-'], cwd, message + '\n');
+			await commitStaged(cwd, message);
 			vscode.window.showInformationMessage('Committed the staged changes.');
 		} catch (err) {
 			vscode.window.showErrorMessage(`Commit failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -165,7 +180,9 @@ let draftAbort: AbortController | undefined;
 
 /** Stops the draft the Changes view is waiting for, if any. */
 export function cancelDraftCommitMessage(): void {
+	// The same Cancel button serves a slow push or pull; whichever is running stops.
 	draftAbort?.abort();
+	cancelNetwork();
 }
 
 /**
@@ -174,7 +191,24 @@ export function cancelDraftCommitMessage(): void {
  * notices: every problem is thrown as an `Error` whose text is fit to display.
  */
 export async function draftCommitMessage(registry: ProviderRegistry, cwd: string): Promise<string> {
-	const diff = await git(['diff', '--cached', '--no-color', '--no-ext-diff', '--no-textconv'], cwd);
+	// The controller exists before the first await so a cancel during the git read works.
+	draftAbort?.abort();
+	const controller = new AbortController();
+	draftAbort = controller;
+	try {
+		return await draft(registry, cwd, controller);
+	} finally {
+		if (draftAbort === controller) {
+			draftAbort = undefined;
+		}
+	}
+}
+
+async function draft(registry: ProviderRegistry, cwd: string, controller: AbortController): Promise<string> {
+	const diff = await readStagedDiff(cwd);
+	if (controller.signal.aborted) {
+		throw new Error('Cancelled.');
+	}
 	if (!diff.trim()) {
 		throw new Error('Stage some changes first.');
 	}
@@ -186,9 +220,6 @@ export async function draftCommitMessage(registry: ProviderRegistry, cwd: string
 	if (provider.info.requiresApiKey && !(await registry.hasCredentials(providerId))) {
 		throw new Error(`No API key configured for ${provider.info.label}.`);
 	}
-	draftAbort?.abort();
-	const controller = new AbortController();
-	draftAbort = controller;
 	try {
 		const model = registry.getModel(providerId);
 		const result = await withProviderResilience(registry, providerId, model, apiKey => streamChatWithContinuation(provider, {
@@ -200,7 +231,7 @@ export async function draftCommitMessage(registry: ProviderRegistry, cwd: string
 			signal: controller.signal,
 			onToken: () => { /* the view shows its own spinner */ },
 		}));
-		const message = stripWrappingFence(result.text.trim());
+		const message = stripWrappingFence(stripThinking(result.text).trim());
 		if (!message) {
 			throw new Error(`${provider.info.label} returned an empty commit message.`);
 		}

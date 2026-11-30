@@ -17,8 +17,8 @@ type Log = (level: string, ...parts: unknown[]) => void;
  * available even when it fell back to the `basic_text` backend, which uses a hard-coded
  * password and protects nothing; that case is treated as unavailable.
  */
-export function keychainAvailable(safeStorage: SafeStorage): boolean {
-	if (!safeStorage.isEncryptionAvailable()) {
+export async function keychainAvailable(safeStorage: SafeStorage): Promise<boolean> {
+	if (!await safeStorage.isAsyncEncryptionAvailable()) {
 		return false;
 	}
 	if (process.platform === 'linux' && typeof safeStorage.getSelectedStorageBackend === 'function') {
@@ -49,36 +49,35 @@ function loadSecretKey(userDataDir: string, log: Log): Buffer {
 }
 
 /**
- * Secrets use the OS keychain through `safeStorage`. Where none exists (a bare Linux
+ * Secrets use the OS keychain through the async `safeStorage` calls (the sync ones are deprecated; the data format is the same). Where none exists (a bare Linux
  * session), AES-256-GCM under a random key in a 0600 file — which protects the secrets file
  * on its own but not against another process running as the same user; the shell says so.
  * Blobs carry a scheme prefix; unprefixed blobs from earlier versions are still read.
  */
-export function createSecretCodec({ userDataDir, safeStorage, log }: { userDataDir: string; safeStorage: SafeStorage; log: Log }): Pick<HostEnvironment, 'encrypt' | 'decrypt'> {
-	const useKeychain = keychainAvailable(safeStorage);
+export function createSecretCodec({ userDataDir, safeStorage, log, useKeychain }: { userDataDir: string; safeStorage: SafeStorage; log: Log; useKeychain: boolean }): Pick<HostEnvironment, 'encrypt' | 'decrypt'> {
 	let key: Buffer | undefined;
 	const aesKey = () => key ?? (key = loadSecretKey(userDataDir, log));
 	const tag = Buffer.from(BLOB_TAG + (useKeychain ? 'k' : 'a'));
-	const encryptRaw = (plain: string): Buffer => {
+	const encryptRaw = async (plain: string): Promise<Buffer> => {
 		if (useKeychain) {
-			return safeStorage.encryptString(plain);
+			return safeStorage.encryptStringAsync(plain);
 		}
 		const iv = crypto.randomBytes(12);
 		const cipher = crypto.createCipheriv('aes-256-gcm', aesKey(), iv);
 		const body = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
 		return Buffer.concat([iv, cipher.getAuthTag(), body]);
 	};
-	const decryptRaw = (data: Buffer, keychain: boolean): string => {
+	const decryptRaw = async (data: Buffer, keychain: boolean): Promise<string> => {
 		if (keychain) {
-			return safeStorage.decryptString(data);
+			return (await safeStorage.decryptStringAsync(data)).result;
 		}
 		const decipher = crypto.createDecipheriv('aes-256-gcm', aesKey(), data.subarray(0, 12));
 		decipher.setAuthTag(data.subarray(12, 28));
 		return Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8');
 	};
 	return {
-		encrypt: plain => Buffer.concat([tag, encryptRaw(plain)]),
-		decrypt: data => {
+		encrypt: async plain => Buffer.concat([tag, await encryptRaw(plain)]),
+		decrypt: async data => {
 			if (data.subarray(0, BLOB_TAG.length).toString() === BLOB_TAG) {
 				const scheme = data.subarray(BLOB_TAG.length, BLOB_TAG.length + 1).toString();
 				if ((scheme === 'k') !== useKeychain) {

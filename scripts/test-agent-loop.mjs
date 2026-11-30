@@ -184,12 +184,28 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 	const provider = fakeProvider([
 		{ content: '', toolCalls: [{ id: 'c0', name: 'list_files', args: { path: '.' } }] },
 		{ content: 'All done.', toolCalls: [] },
-		{ content: 'Yes, finished.', toolCalls: [] },
 	]);
 	const runner = new AgentRunner(provider, approver, 10);
 	const result = await runner.run([{ role: 'user', content: 'go' }], params, noopCallbacks());
 	assert.deepStrictEqual(result, { reason: 'done' });
-	assert.strictEqual(provider.seen.length, 3, 'a run that did work is still asked to confirm');
+	assert.strictEqual(provider.seen.length, 2, 'a finished summary is not asked to be repeated');
+}
+
+// 1d-ii. Prose announcing an action after tool work IS nudged; a reply that only restates it is
+// not displayed, and the nudge turn is removed from history once the run moves on.
+{
+	const provider = fakeProvider([
+		{ content: '', toolCalls: [{ id: 'c0', name: 'list_files', args: { path: '.' } }] },
+		{ content: 'Next, I will update the config now.', toolCalls: [] },
+		{ content: 'Done.', toolCalls: [] },
+	]);
+	const ends = [];
+	const cb = { ...noopCallbacks(), onStepEnd: t => ends.push(t) };
+	const result = await new AgentRunner(provider, approver, 10).run([{ role: 'user', content: 'go' }], params, cb);
+	assert.deepStrictEqual(result, { reason: 'done' });
+	assert.strictEqual(provider.seen.length, 3);
+	assert.match(provider.seen[2].at(-1), /reply only "Done\."/, 'the nudge asks for a bare Done');
+	assert.strictEqual(ends.at(-1), '', 'the restating reply is not displayed');
 }
 
 // 1e. A run handed work (Auto's implementer, which is given a plan and told to carry it
@@ -198,12 +214,11 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 {
 	const provider = fakeProvider([
 		{ content: 'That is already implemented.', toolCalls: [] },
-		{ content: 'Confirmed, nothing left.', toolCalls: [] },
 	]);
 	const runner = new AgentRunner(provider, approver, 10, { expectsWork: true });
 	const result = await runner.run([{ role: 'user', content: 'implement the plan' }], params, noopCallbacks());
 	assert.deepStrictEqual(result, { reason: 'done' });
-	assert.strictEqual(provider.seen.length, 2, 'a run that was handed work is still nudged');
+	assert.strictEqual(provider.seen.length, 1, 'no blanket nudge, even for a run handed work');
 }
 
 // 2. The nudge is not repeated forever: exactly one per quiet stretch.
@@ -292,7 +307,7 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 	const sent = provider.seen.at(-1);
 	assert.deepStrictEqual(
 		sent.filter(m => m.startsWith('assistant:')),
-		['assistant:On it.', 'assistant:Listed them.'],
+		['assistant:On it.'],
 		'the halves were merged into one assistant turn with the recovered call stripped',
 	);
 	assert.ok(!sent.some(m => m.includes('cut off mid-response')), 'the provisional continuation prompt is gone');
@@ -454,7 +469,7 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 			steps++;
 			// Keep requesting tools so the loop keeps going and re-evaluates compaction.
 			return steps < 8
-				? { content: '', toolCalls: [{ id: 'c' + steps, name: 'list_dir', args: { path: 'dir' + steps } }], truncated: false }
+				? { content: '', toolCalls: [{ id: 'c' + steps, name: 'list_files', args: { path: 'dir' + steps } }], truncated: false }
 				: { content: 'done', toolCalls: [], truncated: false };
 		},
 	};
@@ -496,8 +511,8 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 		},
 		async runAgentStep() {
 			steps++;
-			return steps < 12
-				? { content: 'x'.repeat(40_000), toolCalls: [{ id: 'c' + steps, name: 'list_dir', args: { path: 'dir' + steps } }], truncated: false }
+			return steps < 10
+				? { content: 'x'.repeat(40_000), toolCalls: [{ id: 'c' + steps, name: 'list_files', args: { path: 'dir' + steps } }], truncated: false }
 				: { content: 'done', toolCalls: [], truncated: false };
 		},
 	};
@@ -533,13 +548,12 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 		{ content: '', toolCalls: [] },
 		{ content: '', toolCalls: [{ id: 'c1', name: 'list_files', args: { path: '.' } }] },
 		{ content: 'Fixed it.', toolCalls: [] },
-		{ content: 'Yes, really done.', toolCalls: [] },
 	]);
 	const cb = noopCallbacks();
 	const runner = new AgentRunner(provider, approver, 10);
 	const result = await runner.run([{ role: 'user', content: 'go' }], params, cb);
 	assert.deepStrictEqual(result, { reason: 'done' }, 'the run recovered and finished');
-	assert.strictEqual(provider.seen.length, 4, 'the empty reply was retried, not treated as done');
+	assert.strictEqual(provider.seen.length, 3, 'the empty reply was retried, not treated as done');
 	assert.match(provider.seen[1].at(-1), /^user:.*empty/i, 'the retry is injected as a user turn');
 	assert.ok(cb.notes.some(n => /empty reply/i.test(n)), 'the user is told about the empty reply');
 	// The empty turn itself is never recorded: several backends reject an assistant
@@ -579,14 +593,14 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 		steps.push({ content: '', toolCalls: [] });
 		steps.push({ content: '', toolCalls: [{ id: `c${i}`, name: 'list_files', args: { path: '.' } }] });
 	}
-	steps.push({ content: 'done', toolCalls: [] }, { content: 'confirmed', toolCalls: [] });
+	steps.push({ content: 'done', toolCalls: [] });
 	const provider = fakeProvider(steps);
 	// A budget of 5 covers the three tool steps plus the closing nudge and nothing more;
 	// if the three empty retries also cost a step the run would hit `limit` instead.
 	const runner = new AgentRunner(provider, approver, 5);
 	const result = await runner.run([{ role: 'user', content: 'go' }], params, noopCallbacks());
 	assert.strictEqual(result.reason, 'done', 'empty retries do not burn the step budget');
-	assert.strictEqual(provider.seen.length, 8);
+	assert.strictEqual(provider.seen.length, 7);
 }
 
 // 15. A tool that returns nothing must never be recorded as an empty `tool` message:
@@ -685,13 +699,11 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 	const provider = fakeProvider([
 		{ content: '', toolCalls: [{ id: 't1', name: 'update_todos', args: { items: [{ content: 'Ship it', status: 'completed' }] } }] },
 		{ content: 'Done.', toolCalls: [] },
-		{ content: 'Confirmed.', toolCalls: [] },
 	]);
 	const runner = new AgentRunner(provider, approver, 10);
 	const result = await runner.run([{ role: 'user', content: 'go' }], params, noopCallbacks());
 	assert.strictEqual(result.reason, 'done');
-	assert.strictEqual(provider.seen.length, 3, 'only the single generic nudge fires');
-	assert.doesNotMatch(provider.seen[2].at(-1), /checklist still has open items/);
+	assert.strictEqual(provider.seen.length, 2, 'no nudge fires: nothing is open');
 }
 
 // 18. An MCP tool the server did NOT declare read-only can have changed the workspace, so
@@ -732,7 +744,7 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 	const runner = new AgentRunner(provider, approver, 10, { mcp });
 	const result = await runner.run([{ role: 'user', content: 'go' }], params, noopCallbacks());
 	assert.strictEqual(result.reason, 'done');
-	assert.strictEqual(provider.seen.length, 3, 'only the single generic nudge fires');
+	assert.strictEqual(provider.seen.length, 2, 'research through MCP is not nudged');
 }
 
 // 18c. In a workspace with nothing to run, the gate stays silent. Demanding verification
@@ -754,7 +766,7 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 		const runner = new AgentRunner(provider, approver, 10, { mcp });
 		const result = await runner.run([{ role: 'user', content: 'go' }], params, noopCallbacks());
 		assert.strictEqual(result.reason, 'done');
-		assert.strictEqual(provider.seen.length, 3, 'no verify nudge when there is no command to run');
+		assert.strictEqual(provider.seen.length, 2, 'no verify nudge when there is no command to run');
 	} finally {
 		workspaceFiles = previous;
 	}
@@ -1181,7 +1193,7 @@ let lastPlanRequest;
  * Drives one Auto run and returns the prompt the reviewer was actually sent. `agentSteps`
  * are replayed to the implementer; the plan and review phases stream a fixed string.
  */
-async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', content: 'do it' }], limitTokens } = {}) {
+async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', content: 'refactor the module and update every caller' }], limitTokens } = {}) {
 	let reviewPrompt = '';
 	// The planner now explores with read-only tools, so it runs through runAgentStep (recognised
 	// by the absence of write tools); only the review phase is left on streamChat.
@@ -1317,7 +1329,7 @@ async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', c
 	assert.deepStrictEqual(
 		[
 			lastPlanRequest.maxTokens < 1000,
-			/earlier message\(s\) removed/.test(sent),
+			/earlier messages removed/.test(sent),
 			sent.length < history.reduce((n, m) => n + m.content.length, 0),
 		],
 		[true, true, true],
@@ -2287,7 +2299,7 @@ async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', c
 	};
 	const noop = () => { };
 	await new AutoOrchestrator(registry, autoRouter, approver, 5).run(
-		{ history: [{ role: 'user', content: 'do it' }], baseSystemPrompt: 'base', signal: new AbortController().signal },
+		{ history: [{ role: 'user', content: 'refactor the module and update every caller' }], baseSystemPrompt: 'base', signal: new AbortController().signal },
 		{ phase: noop, token: noop, agentStepStart: noop, agentStepEnd: noop, onToolStart: noop, onToolEnd: noop, note: noop },
 	);
 	assert.match(implementerSystem, /AGENT mode/);
@@ -2323,7 +2335,7 @@ async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', c
 	const noop = () => { };
 	const notes = [];
 	await new AutoOrchestrator(registry, autoRouter, approver, 5).run(
-		{ history: [{ role: 'user', content: 'do it' }], baseSystemPrompt: 'base', signal: new AbortController().signal },
+		{ history: [{ role: 'user', content: 'refactor the module and update every caller' }], baseSystemPrompt: 'base', signal: new AbortController().signal },
 		{ phase: noop, token: noop, agentStepStart: noop, agentStepEnd: noop, onToolStart: noop, onToolEnd: noop, note: t => notes.push(t) },
 	);
 	assert.strictEqual(planTools.length, 1, 'the plan was made by a tool-using run');
@@ -2428,21 +2440,22 @@ async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', c
 	const notes = [];
 	const noop = () => { };
 	await new AutoOrchestrator(registry, router, approver, 5, undefined, undefined, 0, false, undefined).run(
-		{ history: [{ role: 'user', content: 'do it' }], baseSystemPrompt: 'base', signal: new AbortController().signal },
+		{ history: [{ role: 'user', content: 'refactor the module and update every caller' }], baseSystemPrompt: 'base', signal: new AbortController().signal },
 		{ phase: noop, token: noop, agentStepStart: noop, agentStepEnd: noop, onToolStart: noop, onToolEnd: noop, note: t => notes.push(t) },
 	);
-	assert.deepStrictEqual(used.plan, ['a:a-1', 'b:b-1'], 'plan skipped a-2 after A\'s 429');
+	assert.deepStrictEqual(used.code, ['a:a-1', 'b:b-1', 'a:a-1', 'b:b-1'], 'plan, then implement, each skipped a-2 after A\'s 429');
 	assert.strictEqual(used.code.at(-1), 'b:b-1', 'the implementer fell back before doing anything');
 	assert.ok(notes.some(n => /A failed — trying B · b-1/.test(n)), notes.join(' | '));
 
 	// A pinned model is honoured as-is: it fails rather than being swapped.
 	const pinnedRouter = { ...router, async resolveRoleCandidates(role) { return [cand('a', 'a-1', { role, source: 'configured' })]; } };
-	used.plan.length = 0;
+	used.code.length = 0;
 	await assert.rejects(new AutoOrchestrator(registry, pinnedRouter, approver, 5).run(
-		{ history: [{ role: 'user', content: 'do it' }], baseSystemPrompt: 'base', signal: new AbortController().signal },
+		{ history: [{ role: 'user', content: 'refactor the module and update every caller' }], baseSystemPrompt: 'base', signal: new AbortController().signal },
 		{ phase: noop, token: noop, agentStepStart: noop, agentStepEnd: noop, onToolStart: noop, onToolEnd: noop, note: noop },
 	), /429/);
-	assert.deepStrictEqual(used.plan, ['a:a-1']);
+	// No fallback exists, so the 429 is waited out with step retries — but only ever on the pinned model.
+	assert.ok(used.code.length >= 1 && used.code.every(x => x === 'a:a-1'), used.code.join(','));
 }
 
 // 55. A write-capable sub-agent gets the editing rules a plain Agent run follows; a research
@@ -2658,6 +2671,99 @@ for (const readOnly of [false, true]) {
 	} catch { threw = true; }
 	assert.ok(threw || ends.s1 === undefined, 'abort is not reported as a failed tool call');
 	assert.ok(!/Sub-agent failed/.test(ends.s1 ?? ''));
+}
+
+const provInfo = { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatterns: [], visionModelPatterns: [] };
+
+// 10. A 429 with no alternate key is retried with backoff; a 401 ends the run at once.
+{
+	let calls = 0;
+	const provider = {
+		info: provInfo,
+		async runAgentStep() {
+			calls++;
+			if (calls === 1) { throw new Error('Fake: rate limited (HTTP 429) - please try again in ~1s'); }
+			return { content: 'Hello.', toolCalls: [] };
+		},
+	};
+	const result = await new AgentRunner(provider, approver, 10, { onKeyFailure: async () => undefined, retryDelaysMs: [1] }).run([{ role: 'user', content: 'hi' }], params, noopCallbacks());
+	assert.equal(result.reason, 'done');
+	assert.equal(calls, 2, 'the single-key 429 was retried');
+	let n = 0;
+	const bad = { info: provInfo, async runAgentStep() { n++; throw new Error('Fake: authentication failed (HTTP 401)'); } };
+	const r2 = await new AgentRunner(bad, approver, 10, { onKeyFailure: async () => undefined, retryDelaysMs: [1] }).run([{ role: 'user', content: 'hi' }], params, noopCallbacks());
+	assert.equal(r2.reason, 'error');
+	assert.equal(n, 1, 'a 401 is not retried');
+}
+
+// 11. A first-byte timeout fails fast instead of being re-asked.
+{
+	let n = 0;
+	const provider = { info: provInfo, async runAgentStep() { n++; throw new Error('The provider did not start responding within 150s.'); } };
+	const result = await new AgentRunner(provider, approver, 10, { retryDelaysMs: [1] }).run([{ role: 'user', content: 'hi' }], params, noopCallbacks());
+	assert.equal(result.reason, 'error');
+	assert.equal(n, 1);
+	assert.match(result.detail, /never started answering/);
+}
+
+// 12. Truncated tool calls: brake after 2 rounds, stalled after 4, oversized args dropped from history.
+{
+	const provider = fakeProvider(Array.from({ length: 10 }, (_, i) => ({
+		content: '', truncated: true,
+		toolCalls: [{ id: `t${i}`, name: 'write_file', args: { path: 'a.ts', content: 'x'.repeat(5000) } }],
+	})));
+	const result = await new AgentRunner(provider, approver, 20).run([{ role: 'user', content: 'go' }], params, noopCallbacks());
+	assert.equal(result.reason, 'stalled');
+	assert.equal(provider.seen.length, 4);
+	assert.ok(provider.seen[2].join('\n').includes('stop writing one long answer'), 'brake appended after 2 rounds');
+	assert.ok(!provider.seen[3].join('\n').includes('xxxxxxxxxx'), 'oversized args are not kept in history');
+}
+
+// 13. Ten steps in which every call fails stop the run; six inject a stop-and-ask turn.
+{
+	const provider = fakeProvider(Array.from({ length: 20 }, (_, i) => ({
+		content: '', toolCalls: [{ id: `f${i}`, name: 'read_file', args: { path: `missing${i}.ts` } }],
+	})));
+	const result = await new AgentRunner(provider, approver, 30).run([{ role: 'user', content: 'go' }], params, noopCallbacks());
+	assert.equal(result.reason, 'stalled');
+	assert.equal(provider.seen.length, 10);
+	assert.ok(provider.seen[6].join('\n').includes('ALL failed'));
+}
+
+// 14. Malformed args are not replayed; an unparseable text call is reported back; a thinking-only
+// turn takes the empty-reply path.
+{
+	const provider = fakeProvider([
+		{ content: '', toolCalls: [{ id: 'm0', name: 'read_file', args: { __malformedArgs: '{"path": GARBAGE' } }] },
+		{ content: '<tool_call>{not json at all</tool_call>', toolCalls: [], unparsedToolCall: true },
+		{ content: '<thinking>hmm</thinking>', toolCalls: [] },
+		{ content: 'All finished.', toolCalls: [] },
+	]);
+	const sentCalls = [];
+	const runAgentStep = provider.runAgentStep;
+	provider.runAgentStep = async request => {
+		sentCalls.push(request.messages.flatMap(m => m.toolCalls ?? []).map(c => JSON.stringify(c.args)));
+		return runAgentStep.call(provider, request);
+	};
+	const result = await new AgentRunner(provider, approver, 10).run([{ role: 'user', content: 'go' }], params, noopCallbacks());
+	assert.equal(result.reason, 'done');
+	// The tool's own error may quote the raw text; what must not come back is the call itself.
+	assert.ok(!sentCalls[1].join('\n').includes('GARBAGE'), 'malformed args are not replayed as the assistant call');
+	assert.deepEqual(sentCalls[1], ['{}']);
+	assert.ok(provider.seen[2].join('\n').includes('could not be parsed'), 'the model is told the call failed to parse');
+	assert.ok(provider.seen[3].join('\n').includes('Your last reply arrived empty'), 'thinking-only is an empty reply');
+}
+
+// 15. The wall-clock ceiling does not count time spent waiting on the user.
+{
+	let clock = 0;
+	const provider = fakeProvider([
+		{ content: '', toolCalls: [{ id: 'a0', name: 'ask_user', args: { question: 'which?', options: [{ label: 'x' }, { label: 'y' }] } }] },
+		{ content: 'ok', toolCalls: [] },
+	]);
+	const slow = { confirm: async () => ({ approved: true }), ask: async () => { clock += 10_000_000; return 'x'; } };
+	const result = await new AgentRunner(provider, slow, 10, { maxRunMs: 60_000, now: () => clock }).run([{ role: 'user', content: 'go' }], params, noopCallbacks());
+	assert.equal(result.reason, 'done', 'prompt wait is excluded from the ceiling');
 }
 
 console.log('test-agent-loop: all assertions passed');

@@ -170,6 +170,14 @@ export function stripThinkingTags(text: string): string {
 	return text.replace(RAW_THINKING_BLOCK, '').trim();
 }
 
+/**
+ * What a turn actually said: both the rendered and the raw reasoning forms removed. A turn
+ * that is only reasoning has no visible text, and must be judged empty rather than as an answer.
+ */
+export function visibleText(text: string): string {
+	return stripThinkingTags(stripThinking(text)).trim();
+}
+
 /** The subset of a chat message {@link stripHistoryThinking} needs; keeps this module free of provider imports. */
 interface HistoryMessage {
 	role: string;

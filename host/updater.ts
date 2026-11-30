@@ -204,6 +204,7 @@ export class UpdateService {
 
 	private getBackend(): Promise<UpdaterBackend> {
 		this.backend ??= this.opts.backend().then(b => {
+			if (!b) { throw new Error('updater backend unavailable'); }
 			// Download without asking; install on quit if the person never clicks Restart.
 			b.autoDownload = true;
 			b.autoInstallOnAppQuit = true;

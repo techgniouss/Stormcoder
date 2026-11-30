@@ -523,7 +523,11 @@ export class Controller {
 			case 'readFile': {
 				const file = String(args[0]);
 				if (!this.isEditable(file, false)) { throw new Error('That file cannot be edited here.'); }
-				return fs.promises.readFile(file, 'utf8').catch(() => '');
+				// A file that does not exist yet reads as empty; any other failure must reach the editor, or Save would overwrite the real file with nothing.
+				return fs.promises.readFile(file, 'utf8').catch(err => {
+					if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') { return ''; }
+					throw err;
+				});
 			}
 			case 'writeFile': {
 				const file = String(args[0]);
@@ -543,7 +547,15 @@ export class Controller {
 					}
 				}
 				await fs.promises.mkdir(path.dirname(file), { recursive: true });
-				await fs.promises.writeFile(file, text, 'utf8');
+				// Write beside the file and rename over it, so a crash mid-write cannot leave a half-written settings or mcp.json.
+				const tmp = `${file}.${process.pid}.tmp`;
+				try {
+					await fs.promises.writeFile(tmp, text, 'utf8');
+					await fs.promises.rename(tmp, file);
+				} catch (err) {
+					await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+					throw err;
+				}
 				if (isSettings) {
 					reloadSettings();
 				}

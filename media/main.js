@@ -33,9 +33,9 @@
 
 	/**
 	 * @typedef {{ role: string, label?: string, provider?: string, model?: string, source?: string }} AutoPhase
-	 * @typedef {{ role: 'user'|'assistant', content: string, images?: {mimeType:string,data:string}[], kind?: 'info'|'error'|'auto', phases?: AutoPhase[], fromAgentSession?: {id:string,title:string}, fromEditor?: boolean, page?: {id:string,title:string} }} Msg
+	 * @typedef {{ role: 'user'|'assistant', content: string, images?: {mimeType:string,data:string}[], kind?: 'info'|'error'|'auto', phases?: AutoPhase[], fromAgentSession?: {id:string,title:string}, steering?: boolean, fromEditor?: boolean, page?: {id:string,title:string} }} Msg
 	 * @typedef {{ content: string, status: 'pending'|'in_progress'|'completed' }} Todo
-	 * @typedef {{ id: string, title: string, messages: Msg[], streaming: boolean, pending: string|null, queue: string[], todos?: Todo[], runId?: string, runMode?: string, steerable?: boolean, compactSummary?: string, compactedUpTo?: number, mode?: string, undo?: { runId: string, files: string[] }, worktree?: { path: string, branch: string } }} Session
+	 * @typedef {{ id: string, title: string, messages: Msg[], streaming: boolean, pending: string|null, queue: string[], queueMentions?: string[][], queuePaused?: boolean, todos?: Todo[], runId?: string, runMode?: string, steerable?: boolean, compactSummary?: string, compactedUpTo?: number, mode?: string, undo?: { runId: string, files: string[] }, worktree?: { path: string, branch: string } }} Session
 	 */
 	/**
 	 * All chat tabs — the RENDERING CACHE, not the source of truth. Session ownership lives
@@ -58,6 +58,8 @@
 	let activeSessionId = '';
 	/** @type {{mimeType:string,data:string}[]} pending image attachments for the next send */
 	let pendingImages = [];
+	/** Attachments staged in other tabs' composers, swapped in when their tab is shown. @type {Map<string, {mimeType:string,data:string}[]>} */
+	const imagesBySession = new Map();
 	const MAX_IMAGE_DIM = 1568; // Claude's own internal long-edge cap; a sane default everywhere.
 	const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 	const MAX_IMAGES_PER_MESSAGE = 5;
@@ -81,6 +83,31 @@
 	/** @type {Map<string, { wrap: HTMLElement, out: HTMLElement, details: HTMLDetailsElement, summary: HTMLElement }>} running tool blocks (active session only), keyed by session + call id */
 	const toolEls = new Map();
 	let toolSeq = 0;
+	/**
+	 * Per-session record of everything that is drawn in the transcript but is not a message:
+	 * tool cards (with their result), resolved approval cards, edit-proposal bars, Auto phase
+	 * headers. `at` is how many messages the session had when it happened, so `renderAll` can
+	 * put each back in its place. In memory only; a reload restores messages from the host.
+	 * @type {Map<string, any[]>}
+	 */
+	const sessionEvents = new Map();
+	const EVENT_CAP = 500;
+	/**
+	 * @param {Session} s
+	 * @param {any} ev
+	 */
+	function recordEvent(s, ev) {
+		ev.at = s.messages.length;
+		let list = sessionEvents.get(s.id);
+		if (!list) { list = []; sessionEvents.set(s.id, list); }
+		list.push(ev);
+		if (list.length > EVENT_CAP) { list.splice(0, list.length - EVENT_CAP); }
+		return ev;
+	}
+	/** How many trailing messages a transcript draws; "Show earlier" widens it per session. */
+	const WINDOW_STEP = 60;
+	/** @type {Map<string, number>} */
+	const windowSizes = new Map();
 	/**
 	 * `stormcoder.chat.toolCalls`: fold runs of finished cards into one group, show every
 	 * card, or drop a card once it ends without error.
@@ -320,6 +347,94 @@
 		for (const el of body.querySelectorAll('details.thinking')) {
 			if (wasOpen.has(el.dataset.think)) { el.open = true; }
 		}
+		// The source, for Copy message: the rendered text loses fences and adds UI labels.
+		body.dataset.raw = text;
+		delete body.dataset.split;
+	}
+
+	/**
+	 * Index just past the last blank line in `text` that safely ends a top-level block (not
+	 * inside a code fence, and the next line starts a fresh block rather than continuing a
+	 * list, quote or indented block), or -1 when there is none.
+	 * @param {string} text
+	 */
+	function stableCut(text) {
+		let fence = false;
+		let cut = -1;
+		let pos = 0;
+		const lines = text.split('\n');
+		for (let i = 0; i < lines.length - 1; i++) {
+			const line = lines[i];
+			if (/^\s*(```|~~~)/.test(line)) { fence = !fence; }
+			pos += line.length + 1;
+			if (!fence && line.trim() === '' && i > 0 && lines[i - 1].trim() !== '') {
+				const next = lines[i + 1];
+				if (next.trim() !== '' && !/^(\s|[-*+]\s|\d+[.)]\s|>|\|)/.test(next) && !/^\s*(```|~~~)/.test(next)) {
+					cut = pos;
+				}
+			}
+		}
+		return cut;
+	}
+
+	/**
+	 * Streaming repaint: completed top-level blocks are rendered once and kept, only the
+	 * trailing block is re-rendered, so text selection and code scroll positions in finished
+	 * blocks survive. Reasoning blocks (indexed by position) fall back to a full render.
+	 * `commitPending` re-renders the whole turn once at the end.
+	 * @param {HTMLElement} body
+	 * @param {string} text
+	 */
+	function setStreamingMarkdown(body, text) {
+		const cut = text.includes('*Thinking') ? -1 : stableCut(text);
+		if (cut <= 0) { setBodyMarkdown(body, text); return; }
+		const stable = text.slice(0, cut);
+		let stableEl = /** @type {HTMLElement | null} */ (body.querySelector(':scope > .stream-stable'));
+		let tailEl = /** @type {HTMLElement | null} */ (body.querySelector(':scope > .stream-tail'));
+		if (!stableEl || !tailEl || body.dataset.split !== '1' || !stable.startsWith(body.dataset.stable || '')) {
+			body.innerHTML = '';
+			stableEl = document.createElement('div');
+			stableEl.className = 'stream-stable';
+			tailEl = document.createElement('div');
+			tailEl.className = 'stream-tail';
+			stableEl.style.display = tailEl.style.display = 'contents';
+			body.append(stableEl, tailEl);
+			body.dataset.stable = '';
+			body.dataset.split = '1';
+		}
+		const done = body.dataset.stable || '';
+		if (stable.length > done.length) {
+			// Only the newly completed blocks are added; earlier nodes are not touched.
+			const chunk = document.createElement('div');
+			chunk.style.display = 'contents';
+			chunk.innerHTML = renderMarkdown(stable.slice(done.length));
+			stableEl.appendChild(chunk);
+			body.dataset.stable = stable;
+		}
+		tailEl.innerHTML = renderMarkdown(text.slice(cut));
+		body.dataset.raw = text;
+	}
+	/**
+	 * Copies text to the clipboard, falling back to a hidden-textarea selection copy where the
+	 * async clipboard is refused (a frame without the permission). Resolves to whether it worked.
+	 * @param {string} text
+	 * @returns {Promise<boolean>}
+	 */
+	async function copyToClipboard(text) {
+		try {
+			await navigator.clipboard.writeText(text);
+			return true;
+		} catch {
+			const ta = document.createElement('textarea');
+			ta.value = text;
+			ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+			document.body.appendChild(ta);
+			ta.select();
+			let ok = false;
+			try { ok = document.execCommand('copy'); } catch { ok = false; }
+			ta.remove();
+			return ok;
+		}
 	}
 	/** Adds a header — the fence's language, then Copy / Insert — above each finalized code block. */
 	function enhanceCodeBlocks(container) {
@@ -337,18 +452,21 @@
 			lang.textContent = code.dataset.language || '';
 			bar.appendChild(lang);
 			const copyBtn = document.createElement('button');
+			copyBtn.type = 'button';
 			copyBtn.textContent = 'Copy';
+			copyBtn.setAttribute('aria-label', 'Copy code');
 			const insertBtn = document.createElement('button');
+			insertBtn.type = 'button';
 			insertBtn.textContent = 'Insert';
+			insertBtn.setAttribute('aria-label', 'Insert code at the cursor');
 			bar.appendChild(copyBtn);
-			bar.appendChild(insertBtn);
-			copyBtn.addEventListener('click', () => {
-				const text = code.textContent || '';
-				try {
-					navigator.clipboard?.writeText(text);
-					copyBtn.textContent = 'Copied';
-					setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1200);
-				} catch { /* clipboard may be unavailable */ }
+			// The standalone app (the chat inside the desktop shell frame) has no active
+			// editor to insert into, so the button would do nothing there.
+			if (window.parent === window) { bar.appendChild(insertBtn); }
+			copyBtn.addEventListener('click', async () => {
+				const ok = await copyToClipboard(code.textContent || '');
+				copyBtn.textContent = ok ? 'Copied' : 'Copy failed';
+				setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1400);
 			});
 			insertBtn.addEventListener('click', () => {
 				vscode.postMessage({ type: 'insertAtCursor', content: code.textContent || '' });
@@ -454,8 +572,11 @@
 		{ icon: 'slash', label: 'See all commands', hint: 'Slash commands and tips', mode: '', prompt: '/help' },
 	]);
 
+	/** Set around a `renderAll` that must leave the scroll position alone ("Show earlier"). */
+	let renderKeepScroll = false;
 	function renderAll() {
 		const s = cur();
+		const keepScroll = renderKeepScroll;
 		// The whole transcript is about to be rebuilt, `pending` included.
 		cancelStreamRender();
 		renderStashChip();
@@ -465,6 +586,11 @@
 		activeAssistantBody = null;
 		toolEls.clear();
 		renderTodos();
+		if (s) {
+			// Open approval cards are redrawn (and re-recorded) by `prompts.reattach` below.
+			const kept = (sessionEvents.get(s.id) || []).filter(ev => !(ev.kind === 'node' && ev.node.classList.contains('prompt-open')));
+			sessionEvents.set(s.id, kept);
+		}
 		if (!s) {
 			// Bootstrap window: the host's first `sessions` + `transcript` push hasn't landed
 			// yet (see the doc on `sessions` near the top of this file). Nothing to draw —
@@ -488,7 +614,11 @@
 				<div class="empty-sub">Ask about your code, plan a change, or hand the whole task to the agent — powered by the provider and model you choose.</div>
 				<div class="empty-chips"></div>
 				<div class="empty-keys"><span><kbd>Enter</kbd> send</span><span><kbd>Shift</kbd><kbd>Enter</kbd> new line</span><span><kbd>/</kbd> commands</span></div>
-				<div class="empty-footnote${hasCredential() ? ' hidden' : ''}">Add a provider key or sign in under Settings.</div>`;
+				<button type="button" class="empty-footnote${hasCredential() ? ' hidden' : ''}">Add a provider key or sign in under Settings.</button>`;
+			empty.querySelector('.empty-footnote')?.addEventListener('click', () => {
+				if (SETTINGS_ONLY) { els.settingsPanel.classList.remove('hidden'); renderSettings(); }
+				else { vscode.postMessage({ type: 'requestOpenSettings' }); }
+			});
 			const chips = /** @type {HTMLElement} */ (empty.querySelector('.empty-chips'));
 			for (const s of EMPTY_SUGGESTIONS) {
 				const chip = document.createElement('button');
@@ -532,7 +662,36 @@
 			els.messages.appendChild(empty);
 			return;
 		}
-		for (const [at, m] of s.messages.entries()) {
+		const total = s.messages.length;
+		const first = Math.max(0, total - (windowSizes.get(s.id) || WINDOW_STEP));
+		if (first > 0) {
+			const more = document.createElement('button');
+			more.type = 'button';
+			more.className = 'show-earlier';
+			more.textContent = `Show earlier messages (${first})`;
+			more.addEventListener('click', () => {
+				const m = els.messages;
+				const fromBottom = m.scrollHeight - m.scrollTop;
+				windowSizes.set(s.id, (windowSizes.get(s.id) || WINDOW_STEP) + WINDOW_STEP);
+				renderKeepScroll = true;
+				try { renderAll(); } finally { renderKeepScroll = false; }
+				m.scrollTop = m.scrollHeight - fromBottom;
+			});
+			els.messages.appendChild(more);
+		}
+		const events = sessionEvents.get(s.id) || [];
+		/** @type {Map<string, any>} tool cards drawn so far, so a delegate's calls nest under it */
+		const cards = new Map();
+		let nextEvent = 0;
+		const drawEventsUpTo = (limit) => {
+			while (nextEvent < events.length && events[nextEvent].at <= limit) {
+				const ev = events[nextEvent++];
+				if (ev.at >= first) { renderEvent(s, ev, cards); }
+			}
+		};
+		for (let at = first; at < total; at++) {
+			drawEventsUpTo(at);
+			const m = s.messages[at];
 			// The Auto run's model summary is a transcript entry like any other, so it survives
 			// a tab switch and a reload — the record of which models ran is the whole point of
 			// it, and a DOM node appended once does not survive either.
@@ -544,6 +703,10 @@
 				appendPageEl(m.page);
 				continue;
 			}
+			if (m.kind === 'error') {
+				appendNoticeEl(s, m, at);
+				continue;
+			}
 			const body = appendMessageEl(m.role, m.content, m.images);
 			if (m.kind) { body.parentElement?.classList.add(m.kind === 'auto' ? 'info' : m.kind); }
 			// Which transcript entry this bubble is, for "Edit and resend" (see beginPromptEdit).
@@ -551,7 +714,20 @@
 			// A message delivered by another chat tab's agent (send_agent_message) — carries
 			// no `kind` (it's a real, sendable turn, unlike an 'info'/'error' notice), so it
 			// is marked distinctly here instead, mirroring the `.steering` class below.
-			if (m.fromAgentSession) { body.parentElement?.classList.add('agent-message'); }
+			if (m.fromAgentSession) {
+				body.parentElement?.classList.add('agent-message');
+				addBadge(body.parentElement, 'From agent', true);
+			}
+			if (m.steering) {
+				body.parentElement?.classList.add('steering');
+				addBadge(body.parentElement, 'Steering');
+			}
+		}
+		drawEventsUpTo(Infinity);
+		if (toolCallsMode === 'hideSuccessful') {
+			for (const el of [...els.messages.querySelectorAll(':scope > .tool')]) { settleToolCard(/** @type {HTMLElement} */ (el)); }
+		} else {
+			foldToolCards();
 		}
 		renderUndoBar(s);
 		// Re-attach the in-flight assistant bubble when switching back to a streaming tab.
@@ -564,8 +740,108 @@
 		// a strip left over from the tab we just switched away from.
 		if (s.streaming) { startWorking(); } else { stopWorking(); }
 		renderOpenPrompts();
-		scrollToBottom(true);
+		if (!keepScroll) { scrollToBottom(true); }
 	}
+
+	/**
+	 * Marks a message with where it came from, as the first child of its body.
+	 * @param {HTMLElement | null} wrap
+	 * @param {string} text
+	 * @param {boolean} [agent]
+	 */
+	function addBadge(wrap, text, agent = false) {
+		const body = wrap && wrap.querySelector(':scope > .body');
+		if (!body) { return; }
+		const badge = document.createElement('span');
+		badge.className = agent ? 'msg-badge agent' : 'msg-badge';
+		badge.textContent = text;
+		body.insertBefore(badge, body.firstChild);
+	}
+
+	/**
+	 * Draws one recorded transcript event (see `sessionEvents`).
+	 * @param {Session} s
+	 * @param {any} ev
+	 * @param {Map<string, any>} cards
+	 */
+	function renderEvent(s, ev, cards) {
+		if (ev.kind === 'phase') {
+			appendPhaseHeader(ev.label, ev.provider, ev.model, ev.source);
+		} else if (ev.kind === 'node') {
+			// Cards still waiting on an answer are redrawn by `prompts.reattach`; only the
+			// settled ones (and edit bars) are kept as nodes.
+			if (!ev.node.classList.contains('prompt-open')) { els.messages.appendChild(ev.node); }
+		} else if (ev.kind === 'tool') {
+			const parent = ev.parentCallId ? cards.get(ev.parentCallId) : undefined;
+			const t = appendToolEl(ev.name, ev.args, parent ? childrenContainer(parent) : undefined);
+			cards.set(ev.id, t);
+			if (ev.running && s.streaming) {
+				toolEls.set(toolKey(s.id, ev.id), t);
+			} else if (ev.running) {
+				// The run ended without this call reporting back.
+				ev.running = false;
+				ev.stopped = true;
+			}
+			if (ev.stopped) { markToolStopped(t); } else if (!ev.running) { finishToolCard(t, ev); }
+		}
+	}
+
+	/** Marks a card whose run ended before the call reported back. */
+	function markToolStopped(t) {
+		t.wrap.classList.remove('running');
+		t.summary.textContent = 'stopped';
+	}
+
+	/** Longest tool output drawn in full; beyond it the middle is cut (Copy still has it all). */
+	const TOOL_OUT_MAX = 4000;
+	/** @param {string} text */
+	function clipToolOutput(text) {
+		if (text.length <= TOOL_OUT_MAX) { return text; }
+		const head = text.slice(0, 2800);
+		const tail = text.slice(-1000);
+		return `${head}\n… ${text.length - head.length - tail.length} more chars omitted …\n${tail}`;
+	}
+
+	/**
+	 * Fills a card from a finished tool event.
+	 * @param {{ wrap: HTMLElement, out: HTMLElement, details: HTMLDetailsElement, summary: HTMLElement }} t
+	 * @param {any} ev
+	 */
+	function finishToolCard(t, ev) {
+		const full = String(ev.result ?? '');
+		t.wrap.classList.remove('running');
+		t.wrap.classList.toggle('tool-error', !!ev.isError);
+		t.out.textContent = clipToolOutput(full);
+		t.summary.textContent = summarizeToolResult(ev.name, full, ev.isError);
+		// Failures stay open: an error the user has to click to discover is a bug report waiting to happen.
+		t.details.open = !!ev.isError;
+		if (!full || t.details.querySelector(':scope > .tool-out-bar')) { return; }
+		const bar = document.createElement('div');
+		bar.className = 'tool-out-bar';
+		const copy = document.createElement('button');
+		copy.type = 'button';
+		copy.className = 'tool-copy';
+		copy.textContent = 'Copy';
+		copy.setAttribute('aria-label', 'Copy tool output');
+		copy.addEventListener('click', async () => {
+			const ok = await copyToClipboard(full);
+			copy.textContent = ok ? 'Copied' : 'Copy failed';
+			setTimeout(() => { copy.textContent = 'Copy'; }, 1400);
+		});
+		const expand = document.createElement('button');
+		expand.type = 'button';
+		expand.className = 'tool-expand';
+		expand.textContent = 'Expand';
+		expand.setAttribute('aria-expanded', 'false');
+		expand.addEventListener('click', () => {
+			const on = t.out.classList.toggle('expanded');
+			expand.textContent = on ? 'Collapse' : 'Expand';
+			expand.setAttribute('aria-expanded', String(on));
+		});
+		bar.append(copy, expand);
+		t.details.appendChild(bar);
+	}
+
 	/**
 	 * The Undo bar under the tab's latest run that changed files (see the host's `checkpoint`
 	 * message). Kept on the session in memory only, like the host's own record of what to
@@ -578,8 +854,20 @@
 		const bar = document.createElement('div');
 		bar.className = 'edit-apply undo-bar';
 		const label = document.createElement('span');
-		label.textContent = `This run changed ${undo.files.length} file${undo.files.length === 1 ? '' : 's'}: ${undo.files.join(', ')}`;
+		label.textContent = 'Changed';
+		const list = document.createElement('details');
+		list.className = 'undo-files';
+		const listHead = document.createElement('summary');
+		listHead.textContent = `${undo.files.length} file${undo.files.length === 1 ? '' : 's'}`;
+		const ul = document.createElement('ul');
+		for (const file of undo.files) {
+			const li = document.createElement('li');
+			li.textContent = file;
+			ul.appendChild(li);
+		}
+		list.append(listHead, ul);
 		const button = document.createElement('button');
+		button.type = 'button';
 		button.textContent = 'Undo';
 		button.title = 'Restore these files to how they were before this run';
 		button.addEventListener('click', () => {
@@ -587,10 +875,11 @@
 			button.textContent = 'Undoing…';
 			vscode.postMessage({ type: 'undoRun', sessionId: s.id, runId: undo.runId });
 		});
-		bar.append(label, button);
+		bar.append(label, list, button);
 		// Inside the desktop shell the chat is a frame; the shell owns the Changes view.
 		if (window.parent !== window) {
 			const review = document.createElement('button');
+			review.type = 'button';
 			review.textContent = 'Review changes';
 			review.title = 'See what changed, then stage, commit and push';
 			review.addEventListener('click', () => {
@@ -669,11 +958,17 @@
 		if (images && images.length) {
 			const gallery = document.createElement('div');
 			gallery.className = 'message-images';
-			for (const img of images) {
+			images.forEach((img, n) => {
 				const el = document.createElement('img');
 				el.src = `data:${img.mimeType};base64,${img.data}`;
+				el.alt = `Attached image ${n + 1}`;
+				el.tabIndex = 0;
+				el.setAttribute('role', 'button');
+				const open = () => openImageViewer(el.src, el.alt);
+				el.addEventListener('click', open);
+				el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
 				gallery.appendChild(el);
-			}
+			});
 			body.insertBefore(gallery, body.firstChild);
 		}
 		enhanceCodeBlocks(body);
@@ -683,6 +978,100 @@
 		keepWorkingLast();
 		return body;
 	}
+	/**
+	 * Shows an attached image enlarged in a modal dialog (Esc or a click closes it).
+	 * @param {string} src
+	 * @param {string} alt
+	 */
+	function openImageViewer(src, alt) {
+		const dialog = /** @type {HTMLDialogElement} */ (document.createElement('dialog'));
+		dialog.className = 'image-viewer';
+		dialog.setAttribute('aria-label', alt);
+		dialog.style.cssText = 'padding:0;border:0;background:transparent;max-width:92vw;max-height:92vh;overflow:visible';
+		const big = document.createElement('img');
+		big.src = src;
+		big.alt = alt;
+		big.style.cssText = 'display:block;max-width:92vw;max-height:92vh;object-fit:contain;cursor:zoom-out';
+		dialog.appendChild(big);
+		dialog.addEventListener('click', () => dialog.close());
+		dialog.addEventListener('close', () => dialog.remove());
+		document.body.appendChild(dialog);
+		dialog.showModal();
+	}
+
+	/**
+	 * An error notice: plain text (never markdown) with Retry and Open settings where they apply.
+	 * @param {Session} s
+	 * @param {Msg} m
+	 * @param {number} at
+	 */
+	function appendNoticeEl(s, m, at) {
+		els.messages.querySelector('.empty')?.remove();
+		els.messages.classList.remove('is-empty');
+		const wrap = document.createElement('div');
+		wrap.className = 'message assistant error';
+		const roleEl = document.createElement('div');
+		roleEl.className = 'role';
+		roleEl.textContent = 'Assistant';
+		const body = document.createElement('div');
+		body.className = 'body';
+		body.textContent = m.content;
+		body.dataset.raw = m.content;
+		wrap.append(roleEl, body);
+		const retryAt = lastUserTurn(s);
+		const wantsKey = /api key|sign in|signed in|credential|no key|provider key|unauthori[sz]ed|40[13]/i.test(m.content);
+		if ((at === s.messages.length - 1 && retryAt >= 0 && !s.streaming) || wantsKey) {
+			const actions = document.createElement('div');
+			actions.className = 'notice-actions';
+			if (at === s.messages.length - 1 && retryAt >= 0 && !s.streaming) {
+				const retry = document.createElement('button');
+				retry.type = 'button';
+				retry.className = 'notice-retry';
+				retry.textContent = 'Retry';
+				retry.addEventListener('click', () => retryLastTurn(s));
+				actions.appendChild(retry);
+			}
+			if (wantsKey) {
+				const settings = document.createElement('button');
+				settings.type = 'button';
+				settings.className = 'notice-settings';
+				settings.textContent = 'Open settings';
+				settings.addEventListener('click', () => {
+					if (SETTINGS_ONLY) { els.settingsPanel.classList.remove('hidden'); renderSettings(); }
+					else { vscode.postMessage({ type: 'requestOpenSettings' }); }
+				});
+				actions.appendChild(settings);
+			}
+			wrap.appendChild(actions);
+		}
+		els.messages.appendChild(wrap);
+		keepWorkingLast();
+		return wrap;
+	}
+
+	/** Index of the session's last real user turn, or -1. @param {Session} s */
+	function lastUserTurn(s) {
+		for (let i = s.messages.length - 1; i >= 0; i--) {
+			const m = s.messages[i];
+			if (m.role === 'user' && !m.kind && !m.fromAgentSession) { return i; }
+		}
+		return -1;
+	}
+
+	/**
+	 * Sends the last user turn again (an error ended the run). Goes through `sendText`, cutting
+	 * the failed attempt out of the transcript first when the host allows editing that turn.
+	 * Attached images are not re-sent.
+	 * @param {Session} s
+	 */
+	function retryLastTurn(s) {
+		const at = lastUserTurn(s);
+		if (at < 0 || s.streaming) { return; }
+		const text = s.messages[at].content;
+		els.messages.querySelectorAll('.notice-actions').forEach(n => n.remove());
+		sendText(text, s.id === activeSessionId && canEditPrompt(at) ? { editIndex: at } : undefined, s);
+	}
+
 	/**
 	 * Renders a tool-call card. `container`, when given, is a sub-agent's `.tool-children`
 	 * group (see `childrenContainer`) rather than the top-level transcript — a delegate's
@@ -957,7 +1346,13 @@
 	const prompts = StormPrompts.create({
 		// Cards append straight into the transcript, which would leave them below the
 		// working strip — the run is still going, so the strip has to stay at the foot.
-		container: { appendChild: node => { els.messages.appendChild(node); keepWorkingLast(); } },
+		container: { appendChild: node => {
+			els.messages.appendChild(node);
+			keepWorkingLast();
+			// Kept so a card that has been answered is still there after the transcript is rebuilt.
+			const s = cur();
+			if (s) { recordEvent(s, { kind: 'node', node }); }
+		} },
 		// Answering a card hands the wait back to the model, so the strip's clock starts
 		// over — the seconds the user spent reading a diff are not the model being slow.
 		post: m => {
@@ -966,6 +1361,7 @@
 		},
 		// A card blocks the run on the user, so it is brought into view even mid-scroll.
 		scroll: () => scrollToBottom(true),
+		focusComposer: () => els.input.focus(),
 	});
 
 	/**
@@ -986,11 +1382,20 @@
 	 */
 	function addNotice(s, text, isError) {
 		if (!s) { return; }
+		// A turn still streaming is part of the transcript before the notice, or the two swap
+		// places the next time the transcript is rebuilt.
+		if (s.pending !== null) { commitPending(s); }
 		const content = (isError ? 'Warning: ' : '') + text;
-		s.messages.push({ role: 'assistant', content, kind: isError ? 'error' : 'info' });
+		/** @type {Msg} */
+		const note = { role: 'assistant', content, kind: isError ? 'error' : 'info' };
+		s.messages.push(note);
 		if (s.id === activeSessionId) {
-			const body = appendMessageEl('assistant', content);
-			body.parentElement?.classList.add(isError ? 'error' : 'info');
+			if (isError) {
+				appendNoticeEl(s, note, s.messages.length - 1);
+			} else {
+				const body = appendMessageEl('assistant', content);
+				body.parentElement?.classList.add('info');
+			}
 			scrollToBottom();
 		}
 		saveState();
@@ -1247,8 +1652,8 @@
 			chip.className = 'image-chip';
 			const thumb = document.createElement('img');
 			thumb.src = `data:${img.mimeType};base64,${img.data}`;
-			const remove = document.createElement('a');
-			remove.href = '#';
+			const remove = document.createElement('button');
+			remove.type = 'button';
 			remove.title = 'Remove image';
 			remove.setAttribute('aria-label', 'Remove image');
 			remove.innerHTML = icon('close', 10);
@@ -2436,7 +2841,7 @@
 		if (!currentContext) { els.contextChip.classList.add('hidden'); return; }
 		els.contextChip.classList.remove('hidden');
 		els.contextChip.innerHTML = `${icon('paperclip', 12)}<span class="chip-text">${escapeHtml(currentContext.label)}</span>`
-			+ `<a href="#" id="removeCtx" class="chip-remove" title="Remove attachment" aria-label="Remove attachment">${icon('close', 10)}</a>`;
+			+ `<button type="button" id="removeCtx" class="chip-remove" title="Remove attachment" aria-label="Remove attachment">${icon('close', 10)}</button>`;
 		els.contextChip.querySelector('#removeCtx')?.addEventListener('click', (e) => {
 			e.preventDefault(); currentContext = null; renderContext();
 		});
@@ -2505,9 +2910,9 @@
 		els.skillChip.classList.remove('hidden');
 		els.skillChip.innerHTML = active.map(skill =>
 			`<span class="skill-chip-item">${icon('book', 12)}<span class="chip-text">${escapeHtml(skill.name)}</span>`
-			+ `<a href="#" class="chip-remove" data-skill="${escapeHtml(skill.id)}" title="Deactivate this skill" aria-label="Deactivate skill">${icon('close', 10)}</a></span>`
+			+ `<button type="button" class="chip-remove" data-skill="${escapeHtml(skill.id)}" title="Deactivate this skill" aria-label="Deactivate skill">${icon('close', 10)}</button></span>`
 		).join('');
-		for (const link of els.skillChip.querySelectorAll('a[data-skill]')) {
+		for (const link of els.skillChip.querySelectorAll('button[data-skill]')) {
 			link.addEventListener('click', (e) => {
 				e.preventDefault();
 				vscode.postMessage({ type: 'toggleSkill', text: link.getAttribute('data-skill') });
@@ -2515,10 +2920,13 @@
 		}
 	}
 
+	/** What the box held, and in which chat, when an enhance was requested. @type {{ sessionId: string, text: string } | null} */
+	let enhanceRequest = null;
 	function enhance() {
 		const text = els.input.value.trim();
 		const s = cur();
 		if (!text || !s || s.streaming || enhancing) { return; }
+		enhanceRequest = { sessionId: s.id, text };
 		enhancing = true;
 		els.enhanceButton.disabled = true;
 		els.enhanceButton.classList.add('busy');
@@ -2559,6 +2967,43 @@
 		vscode.postMessage({ type: 'setQueue', sessionId: s.id, queue: s.queue.slice() });
 	}
 
+	/**
+	 * Adds a follow-up to a session's queue, with the files it mentions that it should carry
+	 * (kept in step with `queue`; the host only stores the text, so they are local).
+	 * @param {Session} s
+	 * @param {string} text
+	 * @param {string[]} mentions
+	 */
+	function pushQueue(s, text, mentions) {
+		const marks = s.queueMentions || (s.queueMentions = []);
+		while (marks.length < s.queue.length) { marks.push([]); }
+		marks.length = s.queue.length;
+		s.queue.push(text);
+		marks.push(mentions);
+		persistQueue(s);
+	}
+
+	/**
+	 * Sends the next queued follow-up if the tab is idle and Stop has not paused the queue.
+	 * @param {Session} s
+	 */
+	function drainQueue(s) {
+		if (!s.queue.length || s.queuePaused || s.streaming) { return; }
+		const next = /** @type {string} */ (s.queue.shift());
+		const marks = s.queueMentions && s.queueMentions.length === s.queue.length + 1 ? s.queueMentions.shift() : undefined;
+		if (s.queueMentions && !marks) { s.queueMentions = []; }
+		persistQueue(s);
+		if (s.id === activeSessionId) { renderQueueChips(); }
+		sendText(next, s.runMode && s.runMode !== 'edit' ? { mode: s.runMode, fromQueue: true, mentions: marks } : { fromQueue: true, mentions: marks }, s);
+	}
+
+	/** Stops the visible tab's run; queued follow-ups wait until the user resumes or clears them. */
+	function stopActiveRun() {
+		const s = cur();
+		if (s && s.queue.length) { s.queuePaused = true; renderQueueChips(); }
+		vscode.postMessage({ type: 'stop', sessionId: activeSessionId });
+	}
+
 	function renderQueueChips() {
 		if (!els.queueChips) { return; }
 		const s = cur();
@@ -2568,17 +3013,48 @@
 			return;
 		}
 		els.queueChips.classList.remove('hidden');
+		if (s.queuePaused) {
+			const note = document.createElement('span');
+			note.className = 'queue-chip queue-paused';
+			note.setAttribute('role', 'status');
+			const label = document.createElement('span');
+			label.className = 'chip-text';
+			label.textContent = `Queue paused, ${s.queue.length} waiting`;
+			const resume = document.createElement('button');
+			resume.type = 'button';
+			resume.className = 'queue-resume';
+			resume.textContent = 'Resume';
+			resume.addEventListener('click', () => {
+				s.queuePaused = false;
+				renderQueueChips();
+				drainQueue(s);
+			});
+			const clear = document.createElement('button');
+			clear.type = 'button';
+			clear.className = 'queue-clear';
+			clear.textContent = 'Clear';
+			clear.addEventListener('click', () => {
+				s.queue.length = 0;
+				s.queueMentions = [];
+				s.queuePaused = false;
+				renderQueueChips();
+				persistQueue(s);
+			});
+			note.append(label, resume, clear);
+			els.queueChips.appendChild(note);
+		}
 		s.queue.forEach((text, index) => {
 			const chip = document.createElement('span');
 			chip.className = 'queue-chip';
 			chip.title = text;
 			chip.innerHTML = `${icon('clock', 12)}<span class="chip-text">${escapeHtml(text)}</span>`
-				+ `<a href="#" class="chip-remove" title="Remove from queue" aria-label="Remove queued message">${icon('close', 10)}</a>`;
-			chip.querySelector('a')?.addEventListener('click', (e) => {
-				e.preventDefault();
+				+ `<button type="button" class="chip-remove" title="Remove from queue" aria-label="Remove queued message">${icon('close', 10)}</button>`;
+			chip.querySelector('button')?.addEventListener('click', () => {
 				s.queue.splice(index, 1);
-				renderQueueChips();
 				persistQueue(s);
+				s.queueMentions?.splice(index, 1);
+				if (!s.queue.length) { s.queuePaused = false; }
+				renderQueueChips();
 			});
 			els.queueChips.appendChild(chip);
 		});
@@ -2586,10 +3062,11 @@
 
 	/** Injects a steering message into the session's live agent run. */
 	function steer(s, text) {
-		s.messages.push({ role: 'user', content: text });
+		s.messages.push({ role: 'user', content: text, steering: true });
 		if (s.id === activeSessionId) {
 			const body = appendMessageEl('user', text);
 			body.parentElement?.classList.add('steering');
+			addBadge(body.parentElement, 'Steering');
 			scrollToBottom(true);
 		}
 		saveState();
@@ -2627,7 +3104,7 @@
 		// by the 'done' that has then been and gone — so send it straight away instead of
 		// leaving it as a chip the user has to notice. Same mode the drain would have used.
 		if (s.streaming) {
-			s.queue.push(text);
+			pushQueue(s, text, []);
 			if (s.id === activeSessionId) { renderQueueChips(); }
 			persistQueue(s);
 			return;
@@ -2826,12 +3303,16 @@
 		workingSince = Date.now();
 		const el = document.createElement('div');
 		el.className = 'working';
-		el.innerHTML = '<span class="working-glyph"></span><span class="working-word"></span><span class="working-meta"></span>';
+		// A status region, but the ticking clock is hidden from it so it does not announce every second.
+		el.setAttribute('role', 'status');
+		el.innerHTML = '<span class="working-glyph"></span><span class="working-line"><span class="working-word"></span><span class="working-meta"></span></span>';
 		els.messages.appendChild(el);
 		workingEl = el;
 		const glyphEl = /** @type {HTMLElement} */ (el.querySelector('.working-glyph'));
 		const wordEl = /** @type {HTMLElement} */ (el.querySelector('.working-word'));
 		const metaEl = /** @type {HTMLElement} */ (el.querySelector('.working-meta'));
+		metaEl.setAttribute('aria-hidden', 'true');
+		glyphEl.setAttribute('aria-hidden', 'true');
 		let word = pickWorkingWord();
 		let glyph = pickGlyph();
 		// Compared against the string we last wrote, not against glyphEl.innerHTML: the DOM
@@ -2844,16 +3325,21 @@
 			if (drawn !== glyph) { glyphEl.innerHTML = glyph; drawn = glyph; }
 			wordEl.textContent = `${word}…`;
 			metaEl.textContent = secs >= 8 ? ` ${formatElapsed(secs)}` : '';
-			// Long silence is almost always the provider-side free-tier queue: say so once.
-			// 25s of *silence*, not of run time — mid-run this used to accuse the provider of
-			// queueing while tool output was actively scrolling past. An open approval or
-			// question card is the other false positive: there the run is blocked on the
-			// user, who is looking at the card the hint would be talking over.
+			// Long silence: say so once, without guessing why (it differs by provider). 25s of
+			// *silence*, not of run time — mid-run this used to cry wolf while tool output was
+			// actively scrolling past. An open approval or question card is the other false
+			// positive: there the run is blocked on the user, who is looking at the card.
 			if (secs >= 25 && !workingHintShown && !prompts.size()) {
 				workingHintShown = true;
 				const hint = document.createElement('span');
 				hint.className = 'working-hint';
-				hint.textContent = 'Still queued at the provider — free-tier models can take a minute or two when busy. Consistently slow? Try a smaller model or another provider.';
+				hint.textContent = 'No output for 25s. Waiting on the model. ';
+				const stop = document.createElement('button');
+				stop.type = 'button';
+				stop.className = 'working-stop';
+				stop.textContent = 'Stop';
+				stop.addEventListener('click', stopActiveRun);
+				hint.appendChild(stop);
 				el.appendChild(hint);
 			}
 		};
@@ -2866,7 +3352,7 @@
 				return;
 			}
 			ticks++;
-			if (ticks % 3 === 0) { word = pickWorkingWord(); glyph = pickGlyph(); }
+			if (ticks % 9 === 0) { word = pickWorkingWord(); glyph = pickGlyph(); }
 			render();
 		}, 1000);
 	}
@@ -2919,15 +3405,28 @@
 	 * @type {number}
 	 */
 	let streamFrame = 0;
+	/** When the streaming bubble last repainted, for the ~90ms throttle. */
+	let streamLastPaint = 0;
+	const STREAM_PAINT_MS = 90;
 	/** @type {Session | null} The session whose pending text the queued frame will paint. */
 	let streamTarget = null;
 
-	function paintStream() {
+	/**
+	 * @param {boolean} [force] repaint even while text is selected inside the bubble (the commit path)
+	 */
+	function paintStream(force = false) {
 		const s = streamTarget;
+		if (!s || s.id !== activeSessionId || !activeAssistantBody) { streamTarget = null; return; }
+		// A repaint replaces the nodes under a selection and drops it: hold off while the
+		// reader is selecting text in this bubble, and retry on the next token.
+		if (!force) {
+			const sel = window.getSelection();
+			if (sel && !sel.isCollapsed && sel.anchorNode && activeAssistantBody.contains(sel.anchorNode)) { return; }
+		}
 		streamTarget = null;
-		if (!s || s.id !== activeSessionId || !activeAssistantBody) { return; }
+		streamLastPaint = performance.now();
 		activeAssistantBody.parentElement?.classList.remove('awaiting');
-		setBodyMarkdown(activeAssistantBody, s.pending || '');
+		setStreamingMarkdown(activeAssistantBody, s.pending || '');
 		scrollToBottom();
 	}
 
@@ -2935,7 +3434,8 @@
 	function scheduleStreamRender(s) {
 		streamTarget = s;
 		if (streamFrame) { return; }
-		streamFrame = requestAnimationFrame(() => { streamFrame = 0; paintStream(); });
+		const wait = Math.max(0, STREAM_PAINT_MS - (performance.now() - streamLastPaint));
+		streamFrame = window.setTimeout(() => { streamFrame = 0; paintStream(); }, wait);
 	}
 
 	/**
@@ -2944,10 +3444,10 @@
 	 * would be dropped from the rendered turn while still present in `s.pending`.
 	 */
 	function flushStreamRender() {
-		if (!streamFrame) { return; }
-		cancelAnimationFrame(streamFrame);
+		if (!streamFrame && !streamTarget) { return; }
+		clearTimeout(streamFrame);
 		streamFrame = 0;
-		paintStream();
+		paintStream(true);
 	}
 
 	/**
@@ -2956,7 +3456,7 @@
 	 * discarded is pure waste, and the rebuild renders `pending` itself.
 	 */
 	function cancelStreamRender() {
-		if (streamFrame) { cancelAnimationFrame(streamFrame); streamFrame = 0; }
+		if (streamFrame) { clearTimeout(streamFrame); streamFrame = 0; }
 		streamTarget = null;
 	}
 
@@ -2979,6 +3479,9 @@
 			const wrap = activeAssistantBody.parentElement;
 			wrap?.classList.remove('streaming');
 			if (s.pending) {
+				// A bubble painted in pieces is rendered whole once, so the finished turn is
+				// exactly what a reload would show (lists and numbering span block cuts).
+				if (activeAssistantBody.dataset.split) { setBodyMarkdown(activeAssistantBody, s.pending); }
 				enhanceCodeBlocks(activeAssistantBody);
 			} else {
 				wrap?.remove();
@@ -3004,12 +3507,22 @@
 		// the user had staged for their *current* composer onto an unrelated chat, and then
 		// clear it out from under them.
 		const isActiveSend = s.id === activeSessionId;
+		// A manual send ends a Stop-paused queue; a queue drain is not manual.
+		if (!(opts && opts.fromQueue)) { s.queuePaused = false; }
+		// The new run supersedes the last run's Undo and any Retry on an old error.
+		s.undo = undefined;
+		if (isActiveSend) {
+			els.messages.querySelector('.undo-bar')?.remove();
+			els.messages.querySelectorAll('.notice-actions').forEach(n => n.remove());
+		}
 		const images = (isActiveSend && pendingImages.length) ? pendingImages.slice() : undefined;
 		// "Edit and resend": the chat is cut back to just before the prompt being replaced.
 		// The host does the same to its own copy before it appends this turn (`editIndex`).
 		const editIndex = opts && typeof opts.editIndex === 'number' ? opts.editIndex : undefined;
 		if (editIndex !== undefined) {
 			s.messages.length = editIndex;
+			const recorded = sessionEvents.get(s.id);
+			if (recorded) { sessionEvents.set(s.id, recorded.filter(e => e.at < editIndex)); }
 			if (isActiveSend) { renderAll(); }
 		}
 		s.messages.push({ role: 'user', content: text, images });
@@ -3068,7 +3581,7 @@
 			fromQueue: !!(opts && opts.fromQueue),
 			text: text,
 			images: images,
-			mentions: isActiveSend ? collectMentions(text) : undefined,
+			mentions: opts && opts.mentions ? opts.mentions : (isActiveSend ? collectMentions(text) : undefined),
 		});
 		if (isActiveSend) { mentionPaths.clear(); }
 	}
@@ -3091,13 +3604,17 @@
 				showNotice('Editing was cancelled because a run is in progress. Your text is still in the box.', true);
 				return;
 			}
-			if (s.runMode === 'agent' && s.steerable !== false) {
+			// Steering has no way to carry file mentions (the host reads them on a normal send),
+			// so a message that mentions files is queued instead and keeps them.
+			const mentions = collectMentions(text);
+			if (s.runMode === 'agent' && s.steerable !== false && !mentions.length) {
 				steer(s, text);
 			} else {
-				s.queue.push(text);
+				pushQueue(s, text, mentions);
 				renderQueueChips();
 				persistQueue(s);
 			}
+			mentionPaths.clear();
 			els.input.value = ''; autoSize();
 			return;
 		}
@@ -3213,6 +3730,30 @@
 			els.mentionMenu.classList.add('hidden');
 			els.mentionMenu.innerHTML = '';
 		}
+		syncComboboxAria();
+	}
+
+	/**
+	 * Tells assistive tech which list the composer is driving and which row is current.
+	 * Called whenever either popup menu opens, moves or closes.
+	 */
+	function syncComboboxAria() {
+		const mention = mentionMenuOpen() && mentionItems.length > 0;
+		const slash = slashMenuOpen() && slashMatches.length > 0;
+		const input = els.input;
+		input.setAttribute('role', 'combobox');
+		input.setAttribute('aria-autocomplete', 'list');
+		input.setAttribute('aria-expanded', String(mention || slash));
+		if (mention) {
+			input.setAttribute('aria-controls', 'mentionMenu');
+			input.setAttribute('aria-activedescendant', 'mentionOption' + mentionIndex);
+		} else if (slash) {
+			input.setAttribute('aria-controls', 'slashMenu');
+			input.setAttribute('aria-activedescendant', 'slashOption' + slashIndex);
+		} else {
+			input.removeAttribute('aria-controls');
+			input.removeAttribute('aria-activedescendant');
+		}
 	}
 
 	/** The `@` being typed at the caret: `@` at the start or after whitespace, then non-space characters. */
@@ -3235,7 +3776,9 @@
 			const slash = file.lastIndexOf('/');
 			const row = document.createElement('div');
 			row.className = 'slash-item' + (i === mentionIndex ? ' active' : '');
+			row.id = 'mentionOption' + i;
 			row.setAttribute('role', 'option');
+			row.setAttribute('aria-selected', String(i === mentionIndex));
 			row.innerHTML = `<span class="slash-cmd">${escapeHtml(file.slice(slash + 1))}</span><span class="slash-desc">${escapeHtml(slash > 0 ? file.slice(0, slash) : '')}</span>`;
 			// mousedown, not click, so the box keeps focus and the caret (as the slash menu does).
 			row.addEventListener('mousedown', e => { e.preventDefault(); mentionIndex = i; applyMention(); });
@@ -3243,6 +3786,7 @@
 		});
 		els.mentionMenu.querySelector('.slash-item.active')?.scrollIntoView({ block: 'nearest' });
 		els.mentionMenu.classList.toggle('hidden', !mentionItems.length && !notice);
+		syncComboboxAria();
 	}
 
 	/** Called after every edit of the box: opens, narrows or closes the list. */
@@ -3280,7 +3824,26 @@
 
 	/** The files to attach with `text`: the chosen ones whose `@path` is still in it. @param {string} text */
 	function collectMentions(text) {
-		return [...mentionPaths].filter(file => text.includes('@' + file));
+		return [...mentionPaths].filter(file => isMentioned(text, file));
+	}
+
+	/**
+	 * Whether `text` names `file` as a whole `@path`: preceded by the start or whitespace and
+	 * followed by the end, whitespace or closing punctuation, so `@a.ts` does not match
+	 * `@a.ts.bak`. Works for paths that contain spaces, since the full path is matched.
+	 * @param {string} text
+	 * @param {string} file
+	 */
+	function isMentioned(text, file) {
+		const needle = '@' + file;
+		let from = 0;
+		for (;;) {
+			const at = text.indexOf(needle, from);
+			if (at < 0) { return false; }
+			const after = text.slice(at + needle.length);
+			if ((at === 0 || /\s/.test(text[at - 1])) && (after === '' || /^([\s,;:!?)\]}'"]|\.(\s|$))/.test(after))) { return true; }
+			from = at + 1;
+		}
 	}
 
 	/** Filtered matches currently shown in the slash menu, and which one is highlighted. */
@@ -3296,6 +3859,7 @@
 		els.slashMenu.classList.add('hidden');
 		els.slashMenu.innerHTML = '';
 		slashMatches = [];
+		syncComboboxAria();
 	}
 
 	function renderSlashMenu() {
@@ -3304,7 +3868,9 @@
 			const c = slashMatches[i];
 			const row = document.createElement('div');
 			row.className = 'slash-item' + (i === slashIndex ? ' active' : '');
+			row.id = 'slashOption' + i;
 			row.setAttribute('role', 'option');
+			row.setAttribute('aria-selected', String(i === slashIndex));
 			row.innerHTML = `<span class="slash-cmd">/${escapeHtml(c.cmd)}</span><span class="slash-desc">${escapeHtml(c.desc)}</span>`;
 			// mousedown, not click: it fires before the textarea would blur, so preventing
 			// it here keeps focus (and the caret) in the composer instead of tearing the
@@ -3316,6 +3882,7 @@
 			});
 			els.slashMenu.appendChild(row);
 		}
+		syncComboboxAria();
 	}
 
 	/**
@@ -3333,8 +3900,8 @@
 		slashMatches = slashCommands.filter(c => c.cmd.startsWith(partial));
 		if (!slashMatches.length) { hideSlashMenu(); return; }
 		slashIndex = 0;
-		renderSlashMenu();
 		els.slashMenu.classList.remove('hidden');
+		renderSlashMenu();
 	}
 
 	function moveSlashSelection(delta) {
@@ -3438,6 +4005,16 @@
 	function autoSize() {
 		els.input.style.height = 'auto';
 		els.input.style.height = Math.min(els.input.scrollHeight, 200) + 'px';
+	}
+
+	// The empty-state hero reserves room for the composer; publish its real height so the
+	// starter chips never sit behind it, and re-fit the input if its frame was hidden at load.
+	const composerEl = document.getElementById('composer');
+	if (composerEl && typeof ResizeObserver !== 'undefined') {
+		new ResizeObserver(() => {
+			document.documentElement.style.setProperty('--composer-h', composerEl.offsetHeight + 'px');
+			autoSize();
+		}).observe(composerEl);
 	}
 
 	// ---- Events -----------------------------------------------------------------
@@ -3779,7 +4356,7 @@
 	els.micButton.addEventListener('click', () => { if (dictation) { stopDictation(false); } else { void startDictation(); } });
 	document.addEventListener('keydown', e => { if (e.key === 'Escape' && dictation) { e.preventDefault(); stopDictation(true); } }, true);
 	els.sendButton.addEventListener('click', send);
-	els.stopButton.addEventListener('click', () => vscode.postMessage({ type: 'stop', sessionId: activeSessionId }));
+	els.stopButton.addEventListener('click', stopActiveRun);
 	els.input.addEventListener('input', () => { autoSize(); updateSlashMenu(); updateMentionMenu(); });
 	els.input.addEventListener('click', updateMentionMenu);
 	els.input.addEventListener('blur', () => setTimeout(hideMentionMenu, 120));
@@ -4098,6 +4675,7 @@
 				const s = sessionFor(msg);
 				if (!s) { break; }
 				commitPending(s);
+				recordEvent(s, { kind: 'phase', label: msg.label, provider: msg.provider, model: msg.model, source: msg.source });
 				if (s.id === activeSessionId) {
 					noteWorkingProgress();
 					appendPhaseHeader(msg.label, msg.provider, msg.model, msg.source);
@@ -4170,7 +4748,10 @@
 				const s = sessionFor(msg);
 				if (!s) { break; }
 				commitPending(s);
-				// Tool blocks are rendered live only for the visible tab.
+				// Recorded for every tab, so the card is still there after a tab switch or any
+				// transcript rebuild; drawn live only for the visible one.
+				const id = msg.id || ('t' + (toolSeq++));
+				recordEvent(s, { kind: 'tool', id, name: msg.name, args: msg.args, parentCallId: msg.parentCallId, running: true });
 				if (s.id === activeSessionId) {
 					noteWorkingProgress();
 					// `parentCallId` names a delegate's `spawn_subagent` card; when that card
@@ -4179,28 +4760,33 @@
 					// top-level card — visible but unparented beats vanishing silently.
 					const parent = msg.parentCallId ? toolEls.get(toolKey(s.id, msg.parentCallId)) : undefined;
 					const el = appendToolEl(msg.name, msg.args, parent ? childrenContainer(parent) : undefined);
-					toolEls.set(toolKey(s.id, msg.id || ('t' + (toolSeq++))), el);
+					toolEls.set(toolKey(s.id, id), el);
 				}
 				break;
 			}
 			case 'toolEnd': {
 				const s = sessionFor(msg);
-				// Blocks only exist for the visible tab; a background tab's toolEnd used to
-				// fall through to the id-less lookup and close an unrelated live block.
-				if (!s || s.id !== activeSessionId) { break; }
-				const prefix = toolKey(s.id, '');
-				const key = msg.id ? toolKey(s.id, msg.id) : [...toolEls.keys()].find(k => k.startsWith(prefix));
-				const t = key ? toolEls.get(key) : undefined;
+				if (!s) { break; }
+				const events = sessionEvents.get(s.id) || [];
+				const ev = msg.id
+					? events.find(e => e.kind === 'tool' && e.id === msg.id)
+					: events.find(e => e.kind === 'tool' && e.running);
+				if (ev) {
+					ev.running = false;
+					ev.result = String(msg.result ?? '');
+					ev.isError = !!msg.isError;
+					if (msg.name) { ev.name = msg.name; }
+				}
+				// Cards are drawn only for the visible tab; a background tab's result is kept
+				// above and shows when the tab is next drawn.
+				if (s.id !== activeSessionId) { break; }
 				// Outside the block lookup: a tool that started while this tab was in the
 				// background has no block here, but its finishing is still progress.
 				noteWorkingProgress();
-				if (key && t) {
-					t.wrap.classList.remove('running');
-					t.wrap.classList.toggle('tool-error', !!msg.isError);
-					t.out.textContent = String(msg.result).slice(0, 4000);
-					t.summary.textContent = summarizeToolResult(msg.name, msg.result, msg.isError);
-					// Failures stay open: an error the user has to click to discover is a bug report waiting to happen.
-					t.details.open = !!msg.isError;
+				const key = ev ? toolKey(s.id, ev.id) : undefined;
+				const t = key ? toolEls.get(key) : undefined;
+				if (key && t && ev) {
+					finishToolCard(t, ev);
 					toolEls.delete(key);
 					settleToolCard(t.wrap);
 					scrollToBottom();
@@ -4248,15 +4834,33 @@
 				break;
 			}
 			case 'editProposal': {
+				const s = sessionFor(msg);
+				if (!s) { break; }
+				commitPending(s);
 				const bar = document.createElement('div');
-				bar.className = 'edit-apply';
-				bar.innerHTML = `<span>Proposed changes to <code>${escapeHtml(msg.path || 'file')}</code></span> <button id="applyEditBtn">Apply</button>`;
-				els.messages.appendChild(bar);
-				bar.querySelector('#applyEditBtn')?.addEventListener('click', () => {
+				bar.className = 'edit-apply edit-proposal';
+				const label = document.createElement('span');
+				label.append('Proposed changes to ');
+				const code = document.createElement('code');
+				code.textContent = msg.path || 'file';
+				label.appendChild(code);
+				const apply = document.createElement('button');
+				apply.type = 'button';
+				apply.className = 'apply-edit-btn';
+				apply.textContent = 'Apply';
+				apply.addEventListener('click', () => {
 					vscode.postMessage({ type: 'applyEdit', proposalId: msg.proposalId });
-					bar.querySelector('button')?.setAttribute('disabled', 'true');
+					apply.disabled = true;
+					apply.textContent = 'Applied';
 				});
-				scrollToBottom();
+				bar.append(label, apply);
+				// Kept as a node: the bar (and whether it was applied) survives a rebuild.
+				recordEvent(s, { kind: 'node', node: bar });
+				if (s.id === activeSessionId) {
+					els.messages.appendChild(bar);
+					keepWorkingLast();
+					scrollToBottom();
+				}
 				break;
 			}
 			case 'context':
@@ -4296,13 +4900,17 @@
 				break;
 			case 'enhancedPrompt':
 				endEnhance();
-				els.input.value = msg.text || els.input.value;
-				autoSize(); els.input.focus();
+				if (enhanceRequest && enhanceRequest.sessionId === activeSessionId && els.input.value.trim() === enhanceRequest.text) {
+					els.input.value = msg.text || els.input.value;
+					autoSize(); els.input.focus();
+				} else if (msg.text) {
+					showNotice('Enhanced prompt ready, but the box changed while it ran, so it was not applied:\n\n' + msg.text, false);
+				}
+				enhanceRequest = null;
 				break;
 			case 'enhanceError':
 				endEnhance();
-				appendMessageEl('assistant', 'ℹ️ ' + msg.message).parentElement?.classList.add('info');
-				scrollToBottom();
+				showNotice(msg.message, false);
 				break;
 			case 'skills':
 				skillsList = msg.skills || [];
@@ -4369,6 +4977,9 @@
 				const s = sessionFor(msg);
 				if (!s) { break; }
 				s.streaming = false;
+				for (const ev of sessionEvents.get(s.id) || []) {
+					if (ev.kind === 'tool' && ev.running) { ev.running = false; ev.stopped = true; }
+				}
 				// A run that ends between toolStart and toolEnd — an abort, or an error
 				// thrown out of an approval the user never answered — leaves its block
 				// spinning forever. Close every one this tab still has open.
@@ -4382,13 +4993,8 @@
 				commitPending(s);
 				renderTabs();
 				if (s.id === activeSessionId) { updateComposer(); }
-				// A queued follow-up starts as soon as the tab is idle again.
-				if (s.queue.length) {
-					const next = s.queue.shift();
-					persistQueue(s);
-					if (s.id === activeSessionId) { renderQueueChips(); }
-					sendText(next, s.runMode && s.runMode !== 'edit' ? { mode: s.runMode, fromQueue: true } : { fromQueue: true }, s);
-				}
+				// A queued follow-up starts as soon as the tab is idle again, unless Stop paused the queue.
+				drainQueue(s);
 				break;
 			}
 			case 'inline':
@@ -4410,13 +5016,30 @@
 				// a session this cache has never seen yet starts with an empty one until its
 				// own `transcript` push arrives.
 				const prevById = new Map(sessions.map(s => [s.id, s]));
+				const prevActive = activeSessionId;
 				sessions = (Array.isArray(msg.sessions) ? msg.sessions : [])
 					.filter(s => s && typeof s === 'object' && typeof s.id === 'string')
-					.map(s => ({ ...s, messages: prevById.get(s.id)?.messages || [] }));
+					.map(s => {
+						const prev = prevById.get(s.id);
+						// Client-only state the host's summary does not carry.
+						return { ...s, messages: prev?.messages || [], undo: prev?.undo, queuePaused: prev?.queuePaused, queueMentions: prev?.queueMentions };
+					});
 				activeSessionId = msg.activeSessionId;
+				for (const id of [...sessionEvents.keys()]) {
+					if (!prevById.has(id) && !sessions.some(x => x.id === id)) { sessionEvents.delete(id); }
+				}
 				syncModeUI();
 				renderTabs();
-				renderAll();
+				// Only a different tab needs the transcript redrawn; a metadata-only push
+				// (title, mode, queue) must not collapse open tool output or jump the scroll.
+				if (activeSessionId !== prevActive) {
+					// Images staged for one chat must not follow the user into another.
+					if (prevActive) { imagesBySession.set(prevActive, pendingImages); }
+					pendingImages = imagesBySession.get(activeSessionId) || [];
+					imagesBySession.delete(activeSessionId);
+					renderImageChips();
+					renderAll();
+				}
 				updateComposer();
 				break;
 			}
@@ -4425,7 +5048,13 @@
 				// windowing is a later phase's work.
 				const s = sessions.find(x => x.id === msg.sessionId);
 				if (!s) { break; }
+				const before = s.messages.length;
 				s.messages = Array.isArray(msg.messages) ? msg.messages.filter(m => m && typeof m === 'object') : [];
+				const recorded = sessionEvents.get(s.id);
+				if (recorded && s.messages.length < before) {
+					// The transcript was cut back (clear, edit and resend): events after the cut are gone too.
+					sessionEvents.set(s.id, recorded.filter(e => e.at <= s.messages.length));
+				}
 				if (s.id === activeSessionId) { renderAll(); }
 				break;
 			}
@@ -4436,6 +5065,9 @@
 				if (!s) { break; }
 				s.runId = msg.runId;
 				s.runMode = msg.mode;
+				// A new run supersedes the last run's Undo.
+				s.undo = undefined;
+				if (s.id === activeSessionId) { els.messages.querySelector('.undo-bar')?.remove(); }
 				// A run this panel didn't start (a paired phone sent it) arrives with nothing set
 				// up locally: without this the tab never showed as running, Stop stayed hidden,
 				// and every agent step's commitPending took `!s.streaming` as the run being over

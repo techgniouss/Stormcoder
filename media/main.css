@@ -298,11 +298,6 @@ button:focus-visible, select:focus-visible, summary:focus-visible, a:focus-visib
 	border: 1px solid var(--vscode-contrastBorder, color-mix(in srgb, var(--vscode-charts-blue, #4ea1ff) 30%, transparent));
 	box-shadow: 0 0 46px color-mix(in srgb, var(--vscode-charts-blue, #4ea1ff) 26%, transparent);
 	user-select: none;
-	animation: hero-float 5s ease-in-out infinite;
-}
-@keyframes hero-float {
-	0%, 100% { transform: translateY(0); }
-	50% { transform: translateY(-7px); }
 }
 .empty-title {
 	font-size: 1.35em;
@@ -384,12 +379,19 @@ button:focus-visible, select:focus-visible, summary:focus-visible, a:focus-visib
 
 /* Blocks carry their own vertical rhythm (markdown.js emits no break beside them), so the
    bubble's padding is the only space at its edges. */
+/* A turn that only called tools leaves an assistant bubble with no text. Each one still took a
+   flex-gap slot in #messages (22px apiece), so a tool-heavy run left a tall blank band between
+   the text before and after it. Not `.user`: an empty user message is never produced. */
+.message:not(.user):has(> .body:empty) { display: none; }
 .message .body > :first-child { margin-top: 0; }
 .message .body > :last-child { margin-bottom: 0; }
 
+.body { --code-bar-h: 26px; }
+/* While a block streams it has no toolbar yet; the space the toolbar will take is reserved above it so
+   adding the toolbar at commit does not push the text down. */
 .body pre {
 	background: var(--vscode-textCodeBlock-background, rgba(127, 127, 127, 0.15));
-	margin: 0.5em 0;
+	margin: calc(0.5em + var(--code-bar-h)) 0 0.5em;
 	padding: 8px;
 	border-radius: 4px;
 	overflow-x: auto;
@@ -458,6 +460,8 @@ button:focus-visible, select:focus-visible, summary:focus-visible, a:focus-visib
 /* Code-block header: language + Copy / Insert, joined to the block it acts on. It used to
    float above the block with a gap between them, reading as a stray toolbar. */
 .code-actions {
+	box-sizing: border-box;
+	height: var(--code-bar-h, 26px);
 	display: flex;
 	align-items: center;
 	gap: 2px;
@@ -752,6 +756,11 @@ button:focus-visible, select:focus-visible, summary:focus-visible, a:focus-visib
 	text-overflow: ellipsis;
 }
 .chip-remove {
+	appearance: none;
+	border: 0;
+	padding: 0;
+	background: none;
+	font: inherit;
 	flex: none;
 	display: inline-flex;
 	align-items: center;
@@ -1032,15 +1041,23 @@ body.settings-window #settingsPanel {
 }
 .tool > details { margin-left: 19px; }
 .tool-out {
-	margin: 0; max-height: 180px; overflow: auto; font-size: 0.85em;
+	margin: 0; max-height: 180px; overflow: auto; font-size: 0.85em; resize: vertical;
 	white-space: pre-wrap; word-break: break-word;
 	font-family: var(--vscode-editor-font-family, monospace);
 }
+.tool-out.expanded { max-height: 60vh; }
+.tool-out-bar { display: flex; justify-content: flex-end; gap: 2px; margin-bottom: 2px; }
+.tool-copy, .tool-expand {
+	background: transparent; color: var(--muted, var(--vscode-descriptionForeground)); border: none; border-radius: 3px;
+	padding: 1px 6px; font-size: 0.78em; font-family: inherit; cursor: pointer;
+}
+.tool-copy:hover, .tool-expand:hover { background: var(--vscode-toolbar-hoverBackground, rgba(127, 127, 127, 0.25)); color: var(--vscode-foreground); }
+.tool-copy:focus-visible, .tool-expand:focus-visible { outline: 1px solid var(--vscode-focusBorder, currentColor); outline-offset: 1px; }
 .tool-summary {
-	font-size: 0.85em; cursor: pointer; opacity: 0.8;
+	font-size: 0.85em; cursor: pointer; color: var(--muted, var(--vscode-descriptionForeground));
 	user-select: none;
 }
-.tool-summary:hover { opacity: 1; }
+.tool-summary:hover { color: var(--vscode-foreground); }
 details[open] > .tool-summary { margin-bottom: 4px; }
 /* A delegated sub-agent's own tool calls, grouped under its spawn_subagent card instead of
    appearing as unrelated top-level cards (indent + rule mirrors .thinking-body below). */
@@ -1208,6 +1225,13 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 	border: 1px solid var(--vscode-panel-border, transparent);
 }
 .edit-apply code { font-family: var(--vscode-editor-font-family, monospace); }
+/* The undo bar lists every changed file: let long paths wrap, and fold a long list behind a summary. */
+.undo-bar { flex-wrap: wrap; }
+.undo-bar > span, .undo-bar .undo-files { flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere; }
+.undo-bar .undo-files > summary { cursor: pointer; }
+.undo-bar .undo-files ul { margin: 4px 0 0; padding-left: 18px; }
+/* Older turns skip layout and paint until scrolled near, so a long chat stays responsive. */
+.message:not(:nth-last-child(-n+20)) { content-visibility: auto; contain-intrinsic-size: auto 120px; }
 
 .message.info .body { background: var(--vscode-textBlockQuote-background, rgba(127,127,127,0.12)); }
 
@@ -1344,7 +1368,12 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 	display: block;
 }
 /* A round remove badge floating on the thumbnail's corner, not a black tab glued to it. */
-.image-chip a {
+.image-chip a, .image-chip button {
+	appearance: none;
+	border: 0;
+	padding: 0;
+	font: inherit;
+	cursor: pointer;
 	position: absolute;
 	top: 3px;
 	right: 3px;
@@ -1360,13 +1389,16 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 	opacity: 0.85;
 	transition: opacity 0.12s ease, background-color 0.12s ease;
 }
-.image-chip a:hover { opacity: 1; background: var(--chip-scrim-hover); }
+.image-chip a:hover, .image-chip button:hover, .image-chip button:focus-visible { opacity: 1; background: var(--chip-scrim-hover); }
+.image-chip button:focus-visible { outline: 2px solid var(--on-chip); outline-offset: -2px; }
 .message-images {
 	display: flex;
 	flex-wrap: wrap;
 	gap: 6px;
 	margin-bottom: 6px;
 }
+.message-images img { cursor: zoom-in; }
+.message-images img:focus-visible { outline: 2px solid var(--vscode-focusBorder, currentColor); outline-offset: 2px; }
 .message-images img {
 	max-width: 200px;
 	max-height: 200px;
@@ -1509,7 +1541,7 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 .message.awaiting { display: none; }
 .working {
 	display: flex;
-	align-items: baseline;
+	align-items: center;
 	gap: 4px;
 	flex-wrap: wrap;
 	margin: 2px 2px 4px;
@@ -1522,7 +1554,7 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	align-self: center;
+	flex: none;
 	width: 30px;
 	height: 30px;
 	line-height: 0;
@@ -1598,6 +1630,11 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 @keyframes slash-blink { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
 @keyframes star-twinkle { 0%, 100% { transform: scale(1) rotate(0); opacity: 1; } 50% { transform: scale(.8) rotate(22deg); opacity: .8; } }
 @keyframes cloud-flash { 0%, 55%, 100% { opacity: 1; } 62%, 70% { opacity: .1; } 78% { opacity: 1; } 86% { opacity: .2; } }
+.working-line {
+	display: inline-block;
+	min-width: 0;
+	line-height: 1.3;
+}
 .working-word {
 	font-style: italic;
 	animation: working-breathe 1.6s ease-in-out infinite;
@@ -1622,7 +1659,6 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 @media (prefers-reduced-motion: reduce) {
 	.working-word { animation: none; }
 	.thor-glyph, .storm-glyph, .doom-glyph, .hero-glyph, .thor-glyph *, .storm-glyph *, .doom-glyph *, .hero-glyph * { animation: none !important; }
-	.empty-hero { animation: none; }
 }
 
 /* ---- Agent task checklist ---- */
@@ -1643,7 +1679,7 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 .todo-title { font-weight: 600; margin-bottom: 4px; opacity: 0.8; }
 .todo-item { display: flex; gap: 6px; padding: 1px 0; align-items: baseline; }
 .todo-icon { flex: none; }
-.todo-completed { opacity: 0.55; text-decoration: line-through; }
+.todo-completed { color: var(--muted, var(--vscode-descriptionForeground)); text-decoration: line-through; }
 .todo-in_progress { font-weight: 600; }
 
 /* ---- Remote control: on/off switch and pairing help ---- */
@@ -2008,3 +2044,125 @@ details[open] > .tool-summary::before,
 	border-radius: 4px;
 }
 .general-settings .settings-text { width: 260px; max-width: 100%; }
+
+/* ---- Controls added to the transcript and composer ----
+   Buttons here are quiet text controls: no native chrome, a hover wash, and a visible focus ring. */
+.show-earlier, .notice-actions button, .queue-resume, .queue-clear, .working-stop {
+	appearance: none;
+	font: inherit;
+	color: var(--vscode-foreground);
+	background: transparent;
+	border: 1px solid var(--vscode-panel-border, rgba(127, 127, 127, 0.3));
+	border-radius: 999px;
+	cursor: pointer;
+	transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.show-earlier:hover, .notice-actions button:hover, .queue-resume:hover, .queue-clear:hover, .working-stop:hover {
+	background: var(--vscode-toolbar-hoverBackground, rgba(127, 127, 127, 0.18));
+	border-color: var(--vscode-widget-border, rgba(127, 127, 127, 0.5));
+}
+.show-earlier:focus-visible, .notice-actions button:focus-visible, .queue-resume:focus-visible, .queue-clear:focus-visible, .working-stop:focus-visible, .empty-footnote:focus-visible, .tool-copy:focus-visible, .tool-expand:focus-visible {
+	outline: 2px solid var(--vscode-focusBorder, currentColor);
+	outline-offset: 2px;
+}
+/* Older messages are folded away: a centred pill at the top of the transcript. */
+.show-earlier {
+	align-self: center;
+	margin: 0 0 6px;
+	padding: 4px 14px;
+	font-size: 0.85em;
+	color: var(--vscode-descriptionForeground);
+}
+.show-earlier:hover { color: var(--vscode-foreground); }
+/* Retry / Open settings under an error. */
+.notice-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-top: 8px;
+}
+.notice-actions button { padding: 4px 12px; font-size: 0.85em; font-weight: 500; }
+.notice-actions .notice-retry { border-color: var(--vscode-focusBorder, currentColor); }
+/* A paused queue: the note shares the dashed queue chip, with two inline actions. */
+.queue-paused {
+	height: auto;
+	min-height: 22px;
+	flex-wrap: wrap;
+	padding: 2px 4px 2px 8px;
+	white-space: normal;
+}
+.queue-resume, .queue-clear {
+	padding: 0 8px;
+	height: 18px;
+	font-size: 0.95em;
+	line-height: 16px;
+	border-radius: 999px;
+}
+.queue-resume { color: var(--vscode-textLink-foreground, var(--vscode-foreground)); border-color: var(--vscode-focusBorder, currentColor); }
+.working-stop {
+	margin-left: 6px;
+	padding: 0 8px;
+	font-size: 0.95em;
+	font-style: normal;
+}
+/* The empty-state nudge is a button that reads as muted, underlined text. */
+.empty-footnote {
+	appearance: none;
+	background: none;
+	border: 0;
+	padding: 4px 8px;
+	border-radius: 6px;
+	font-family: inherit;
+	color: var(--vscode-descriptionForeground);
+	text-decoration: underline;
+	text-underline-offset: 3px;
+	opacity: 1;
+	cursor: pointer;
+}
+.empty-footnote:hover { color: var(--vscode-foreground); }
+/* The streaming renderer wraps settled blocks and the live tail in two boxes that must not take part in layout. */
+.stream-stable, .stream-tail { display: contents; }
+/* An attached image shown enlarged. */
+dialog.image-viewer {
+	padding: 0;
+	border: 0;
+	background: transparent;
+	max-width: 92vw;
+	max-height: 92vh;
+	overflow: visible;
+	border-radius: 12px;
+}
+dialog.image-viewer::backdrop { background: var(--scrim, rgba(0, 0, 0, 0.62)); }
+dialog.image-viewer img {
+	display: block;
+	max-width: 92vw;
+	max-height: 92vh;
+	object-fit: contain;
+	border-radius: 12px;
+	box-shadow: var(--shadow-float, 0 12px 40px rgba(0, 0, 0, 0.5)); /* taste-skill-ignore: floating image */
+}
+dialog.image-viewer::after {
+	content: "Esc to close";
+	position: absolute;
+	top: 10px;
+	right: 10px;
+	padding: 3px 10px;
+	border-radius: 999px;
+	background: var(--chip-scrim);
+	color: var(--on-chip);
+	font-size: 0.78em;
+	pointer-events: none;
+	opacity: 0.9;
+}
+/* Tool output actions sit quietly at the corner of the output. */
+.tool-out-bar { padding-top: 2px; }
+.tool-copy, .tool-expand { min-height: 22px; border-radius: 6px; color: var(--muted, var(--vscode-descriptionForeground)); }
+@media (pointer: coarse), (max-width: 520px) {
+	.tool-copy, .tool-expand, .show-earlier, .notice-actions button, .queue-resume, .queue-clear, .working-stop { min-height: 32px; }
+	.image-chip button { width: 24px; height: 24px; }
+	.chip-remove { width: 24px; height: 24px; }
+}
+@media (forced-colors: active) {
+	.show-earlier, .notice-actions button, .queue-resume, .queue-clear, .working-stop, .empty-footnote { border: 1px solid ButtonText; color: ButtonText; }
+	dialog.image-viewer::backdrop { background: Canvas; opacity: 0.8; }
+}

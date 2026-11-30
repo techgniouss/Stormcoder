@@ -81,15 +81,31 @@
 				sel.value = opt.value;
 				sel.dispatchEvent(new Event('change', { bubbles: true }));
 			});
+			// Arrow keys move between modes (roving tabindex: only the chosen one is a tab stop).
+			b.addEventListener('keydown', e => {
+				const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+				if (!step && e.key !== 'Home' && e.key !== 'End') { return; }
+				e.preventDefault();
+				const enabled = buttons.filter(x => !x.disabled);
+				const at = enabled.indexOf(b);
+				const next = e.key === 'Home' ? enabled[0] : e.key === 'End' ? enabled[enabled.length - 1] : enabled[(at + step + enabled.length) % enabled.length];
+				if (next) { next.click(); next.focus(); }
+			});
 			seg.appendChild(b);
 			buttons.push(b);
 		}
 		sel.parentNode.insertBefore(seg, sel);
 		sel.classList.add('seg-source');
 		const sync = () => {
+			const tip = sel.getAttribute('title') || sel.dataset.tip || '';
 			for (const b of buttons) {
 				const on = b.dataset.value === sel.value;
 				b.setAttribute('aria-checked', String(on));
+				b.tabIndex = on ? 0 : -1;
+				// Same explanation the (hidden) select carries, on each segment.
+				const option = Array.from(sel.options).find(o => o.value === b.dataset.value);
+				const hint = (option && option.title) || tip;
+				if (hint) { b.title = hint; }
 				b.classList.toggle('on', on);
 				if (on) {
 					thumb.style.setProperty('--x', b.offsetLeft + 'px');
@@ -149,6 +165,8 @@
 			btn.classList.toggle('hidden', sel.classList.contains('hidden'));
 			const title = sel.getAttribute('title') || sel.dataset.tip;
 			if (title) { btn.dataset.tip = title; btn.removeAttribute('title'); sel.removeAttribute('title'); sel.dataset.tip = title; }
+			// Screen readers get "Model: gpt-5", not just the current value.
+			btn.setAttribute('aria-label', `${btn.dataset.tip || sel.getAttribute('aria-label') || sel.id}: ${text.textContent}`);
 		};
 		/** One-line explanations for options whose label alone does not say what they do. */
 		const DETAILS = {
@@ -200,6 +218,8 @@
 
 	// ------------------------------------------------------------------ message actions
 
+	/** The platform's command key, for shortcut labels. */
+	const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? 'Cmd' : 'Ctrl';
 	const COPY_ICON = 'M5.5 5.5h7v8h-7zM3.5 10.5v-8h7';
 	const CHECK_ICON = 'M3.5 8.5l3 3 6-7';
 	/** @param {string} d */
@@ -229,6 +249,15 @@
 		}
 	}
 
+	/**
+	 * The markdown a message body was drawn from (kept on the node by the chat), so a copy
+	 * has its code fences and none of the UI labels. Falls back to the visible text.
+	 * @param {HTMLElement} body
+	 */
+	function messageSource(body) {
+		return (body.dataset.raw !== undefined ? body.dataset.raw : body.innerText).trim();
+	}
+
 	/** Adds a hover copy button to each message that does not have one. */
 	function decorateMessages() {
 		for (const msg of document.querySelectorAll('#messages > .message')) {
@@ -242,9 +271,9 @@
 			btn.setAttribute('aria-label', 'Copy message');
 			btn.appendChild(actionIcon(COPY_ICON));
 			btn.addEventListener('click', async () => {
-				const body = msg.querySelector('.body');
+				const body = /** @type {HTMLElement | null} */ (msg.querySelector('.body'));
 				if (!body) { return; }
-				if (await copyText(/** @type {HTMLElement} */ (body).innerText.trim())) {
+				if (await copyText(messageSource(body))) {
 					btn.classList.add('done');
 					btn.replaceChildren(actionIcon(CHECK_ICON));
 					btn.dataset.tip = 'Copied';
@@ -304,7 +333,7 @@
 			items.push({ label: 'New chat in a worktree', icon: CTX.branch, onSelect: () => window.dispatchEvent(new CustomEvent('stormcoder-new-worktree-chat')) });
 			if (tab.classList.contains('chat-tab')) { items.push({ label: 'Close chat', icon: CTX.close, onSelect: () => { const x = tab.querySelector('.tab-close'); if (x) { /** @type {HTMLElement} */ (x).click(); } } }); }
 		} else {
-			if (selection) { items.push({ label: 'Copy selection', icon: CTX.copy, shortcut: ['Ctrl', 'C'], onSelect: () => { void copyText(selection); } }); }
+			if (selection) { items.push({ label: 'Copy selection', icon: CTX.copy, shortcut: [MOD, 'C'], onSelect: () => { void copyText(selection); } }); }
 			if (selection && msg && msg.classList.contains('assistant')) {
 				items.push({ label: 'Quote in reply', icon: CTX.quote, onSelect: () => quoteInComposer(selection) });
 			}
@@ -314,7 +343,7 @@
 			}
 			if (msg) {
 				const body = msg.querySelector('.body');
-				items.push({ label: 'Copy message', icon: CTX.copy, onSelect: () => { if (body) { void copyText(/** @type {HTMLElement} */ (body).innerText.trim()); } } });
+				items.push({ label: 'Copy message', icon: CTX.copy, onSelect: () => { if (body) { void copyText(messageSource(/** @type {HTMLElement} */ (body))); } } });
 			}
 			const index = msg instanceof HTMLElement && msg.classList.contains('user') ? Number(msg.dataset.index) : NaN;
 			if (Number.isInteger(index)) {
@@ -327,7 +356,7 @@
 			}
 			if (msg || pre) {
 				items.push({ type: 'sep' });
-				items.push({ label: 'Select all', icon: CTX.all, shortcut: ['Ctrl', 'A'], onSelect: () => { const r = document.createRange(); r.selectNodeContents(messagesEl || document.body); const sel = window.getSelection(); if (sel) { sel.removeAllRanges(); sel.addRange(r); } } });
+				items.push({ label: 'Select all', icon: CTX.all, shortcut: [MOD, 'A'], onSelect: () => { const r = document.createRange(); r.selectNodeContents(messagesEl || document.body); const sel = window.getSelection(); if (sel) { sel.removeAllRanges(); sel.addRange(r); } } });
 			}
 		}
 		if (!items.length) { return; }

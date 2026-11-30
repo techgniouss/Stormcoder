@@ -164,6 +164,11 @@ export interface AgentStep {
 	readonly finishReason?: FinishReason;
 	/** The step's reasoning blocks, for replay with its tool calls. See {@link ChatMessage.thinkingBlocks}. */
 	readonly thinkingBlocks?: ThinkingBlock[];
+	/**
+	 * True when the prose held a text tool-call wrapper (`<tool_call>`, `<function_call>`)
+	 * that matched but could not be parsed, so no call was recovered from it.
+	 */
+	readonly unparsedToolCall?: boolean;
 }
 
 /** The outcome of a completed {@link ChatProvider.streamChat} call. */
@@ -822,6 +827,18 @@ function backoffMs(attempt: number, response?: Response): number {
  * so it's worth being more patient about than a network error or a queued-request timeout.
  */
 const RATE_LIMIT_RETRIES = 4;
+
+/** 4xx statuses that mean "retry the identical request" rather than "the request is wrong". */
+const RETRYABLE_CLIENT_STATUSES: ReadonlySet<number> = new Set([408, 409, 425]);
+
+/**
+ * Whether `message` is the first-byte timeout {@link apiFetch} raises. The transport has
+ * already retried it by then, so the agent loop treats it as "this model is queued or dead"
+ * and fails fast instead of re-asking the same queue for minutes.
+ */
+export function isFirstByteTimeout(message: string): boolean {
+	return /did not start responding within/i.test(message);
+}
 
 /**
  * A pooled credential's 429 goes straight to account fallback; single-key setups retain

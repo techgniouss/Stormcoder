@@ -65,6 +65,7 @@
 	 *   post: (message: any) => void,
 	 *   scroll?: () => void,
 	 *   activeSessionId?: () => string,
+	 *   focusComposer?: () => void,
 	 * }} deps
 	 */
 	function create(deps) {
@@ -88,11 +89,19 @@
 			const entry = open.get(id);
 			if (!entry) { return false; }
 			open.delete(id);
-			const { card } = entry;
+			const { card, request } = entry;
+			// A prompt tracked for a background tab has no card yet; nothing to redraw.
+			if (!card) { return true; }
 			card.classList.remove('prompt-open');
 			card.classList.add(stateClass);
 			card.textContent = '';
-			card.appendChild(el('div', 'prompt-resolved', summary));
+			card.removeAttribute?.('role');
+			card.removeAttribute?.('tabindex');
+			// Keep a record of what was decided, not just that something was: "Allowed: Run npm test".
+			const subject = request.type === 'askRequest' ? request.question : request.title;
+			card.appendChild(el('div', 'prompt-resolved', subject ? `${summary}: ${subject}` : summary));
+			const first = String(request.detail || '').split('\n').find(line => line.trim());
+			if (first) { card.appendChild(el('div', 'prompt-resolved-detail', first.trim())); }
 			return true;
 		}
 
@@ -108,12 +117,18 @@
 			if (!retire(id, summary, 'prompt-answered')) { return; }
 			deps.post({ type: 'promptResponse', promptId: id, response });
 			scroll();
+			// The card held focus; hand it back so the user can keep typing.
+			deps.focusComposer?.();
 		}
 
 		/** @param {PromptRequest} request */
 		function shell(request, className) {
 			const card = el('div', `prompt-card prompt-open ${className}`);
 			card.setAttribute('data-prompt-id', request.id);
+			// A card that blocks the run is an alert: announced when it appears, and focusable.
+			card.setAttribute('role', 'alertdialog');
+			card.setAttribute('tabindex', '-1');
+			card.setAttribute('aria-label', String(request.title || request.question || 'The agent needs your answer'));
 			open.set(request.id, { request, card });
 			deps.container.appendChild(card);
 			return card;
@@ -131,6 +146,8 @@
 				card.appendChild(pre);
 			}
 			const actions = el('div', 'prompt-actions');
+			/** @type {any} */
+			let primary;
 			const feedback = textInput('prompt-feedback', 'Optional: tell the agent what to do instead…');
 
 			/** @param {'allow'|'always'|'deny'} act */
@@ -148,6 +165,7 @@
 				const button = el('button', `prompt-btn ${extra}`.trim(), label);
 				button.setAttribute('data-act', act);
 				button.addEventListener('click', () => decide(act));
+				if (act === 'allow') { primary = button; }
 				actions.appendChild(button);
 			}
 			card.appendChild(actions);
@@ -158,6 +176,7 @@
 			});
 			card.appendChild(feedback);
 			scroll();
+			primary?.focus?.();
 			return card;
 		}
 
@@ -185,13 +204,17 @@
 				answerBox.value = request.chosen.join(', ');
 				for (const { label, button } of buttons) {
 					button.classList.toggle('prompt-option-on', chosen.has(label));
+					button.setAttribute('aria-pressed', chosen.has(label) ? 'true' : 'false');
 				}
 			};
 			/** @param {string} text */
 			const submit = text => {
 				const value = String(text || '').trim();
 				if (!value) { return; }
-				answer(request.id, { answer: value }, value);
+				// A multi-select answer goes out as an array too, so a label that itself contains a
+				// comma cannot be split apart; `answer` stays a string for hosts that read only that.
+				const picked = multi && chosen.size && value === [...chosen].join(', ');
+				answer(request.id, picked ? { answer: value, answers: [...chosen] } : { answer: value }, value);
 			};
 
 			const list = el('div', 'prompt-options');
@@ -199,6 +222,7 @@
 				const label = String(option && option.label || '');
 				if (!label) { continue; }
 				const button = el('button', 'prompt-option');
+				if (multi) { button.setAttribute('aria-pressed', chosen.has(label) ? 'true' : 'false'); }
 				button.appendChild(el('span', 'prompt-option-label', label));
 				if (option.description) {
 					button.appendChild(el('span', 'prompt-option-desc', String(option.description)));
@@ -227,6 +251,7 @@
 			});
 			if (chosen.size) { syncChoices(); }
 			scroll();
+			(buttons[0]?.button ?? answerBox).focus?.();
 			return card;
 		}
 

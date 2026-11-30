@@ -110,6 +110,14 @@ const PID = 'mistral'; // a real provider id registered by ProviderRegistry's co
 	assert.equal(registry.cooldowns.isCoolingDown(PID, 'model-x'), false, '503 is not a quota signal');
 }
 
+{
+	const { shortRetryWaitMs } = await import(new URL('../out/providers/resilience.js', import.meta.url));
+	assert.equal(shortRetryWaitMs('x: rate limited (HTTP 429) - try again in ~2s'), 2000);
+	assert.equal(shortRetryWaitMs('x: rate limited (HTTP 429) - try again in ~600s'), Infinity, 'long waits are not sat out');
+	assert.equal(shortRetryWaitMs('x: HTTP 429 daily quota, try again in ~2s'), Infinity, 'daily exhaustion is not waited on');
+	assert.equal(shortRetryWaitMs('x: HTTP 429'), Infinity, 'no stated wait');
+}
+
 console.log('All provider-resilience assertions passed.');
 
 Module._load = originalLoad;

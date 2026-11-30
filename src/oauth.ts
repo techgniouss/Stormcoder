@@ -559,7 +559,7 @@ function waitForOAuthCallback(label: string, authorize: (redirectUri: string) =>
 			const code = url.searchParams.get('code');
 			const error = url.searchParams.get('error');
 			res.writeHead(code && !error ? 200 : 400, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
-			res.end('Sign-in received. Return to Stormcoder. You can close this page.');
+			res.end(code && !error ? 'Sign-in received. Return to Stormcoder. You can close this page.' : 'Sign-in was cancelled or failed. You can close this tab.');
 			finish(() => {
 				if (error || !code) { reject(new Error(`${label} sign-in was rejected or returned an invalid callback.`)); }
 				else { resolve({ code, redirectUri }); }
@@ -574,7 +574,7 @@ function waitForOAuthCallback(label: string, authorize: (redirectUri: string) =>
 			if (!address || typeof address === 'string') { finish(() => reject(new Error('Could not start the browser callback.'))); return; }
 			redirectUri = `http://localhost:${address.port}${callbackPath}`;
 			void vscode.window.withProgress(
-				{ location: vscode.ProgressLocation.Notification, title: `Waiting for ${label} sign-in in the browser…`, cancellable: true },
+				{ location: vscode.ProgressLocation.Notification, title: `Waiting for ${label} sign-in in the browser (times out in ${Math.round(SIGN_IN_TIMEOUT_MS / 60000)} min)…`, cancellable: true },
 				(_progress, cancel) => new Promise<void>(done => {
 					progressDone = done;
 					cancelSubscription = cancel.onCancellationRequested(() => finish(() => resolve(undefined)));
@@ -796,8 +796,11 @@ function waitForOpenRouterCallback(codeChallenge: string): Promise<string | unde
 			}
 			const error = requestUrl.searchParams.get('error');
 			const code = requestUrl.searchParams.get('code');
-			res.writeHead(200, { 'Content-Type': 'text/html' });
-			res.end('<html><body style="font-family:sans-serif"><h2>Sign-in received</h2><p>You can close this window and return to the editor.</p></body></html>');
+			const ok = !!code && !error;
+			res.writeHead(ok ? 200 : 400, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+			res.end(ok
+				? '<html><body style="font-family:sans-serif"><h2>Sign-in received</h2><p>You can close this window and return to the editor.</p></body></html>'
+				: '<html><body style="font-family:sans-serif"><h2>Sign-in failed</h2><p>Sign-in was cancelled or failed. You can close this tab.</p></body></html>');
 			finish(() => {
 				if (error) {
 					reject(new Error(`OpenRouter sign-in was rejected: ${error}`));
@@ -834,11 +837,11 @@ function waitForOpenRouterCallback(codeChallenge: string): Promise<string | unde
 				if (!opened) {
 					finish(() => reject(new Error('Could not open the sign-in page in a browser.')));
 				}
-			});
+			}, () => finish(() => reject(new Error('Could not open the sign-in page in a browser.'))));
 		});
 
 		void vscode.window.withProgress(
-			{ location: vscode.ProgressLocation.Notification, title: 'Waiting for OpenRouter sign-in in the browser…', cancellable: true },
+			{ location: vscode.ProgressLocation.Notification, title: `Waiting for OpenRouter sign-in in the browser (times out in ${Math.round(SIGN_IN_TIMEOUT_MS / 60000)} min)…`, cancellable: true },
 			(_progress, cancel) => new Promise<void>(done => {
 				cancel.onCancellationRequested(() => finish(() => resolve(undefined)));
 				const poll = setInterval(() => {
@@ -848,7 +851,7 @@ function waitForOpenRouterCallback(codeChallenge: string): Promise<string | unde
 					}
 				}, 250);
 			}),
-		);
+		).then(undefined, () => finish(() => reject(new Error('OpenRouter sign-in was interrupted.'))));
 	});
 }
 

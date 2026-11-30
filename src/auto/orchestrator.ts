@@ -58,6 +58,73 @@ export interface AutoRunParams {
 	readonly steering?: () => string[];
 }
 
+/** Words that mark work big enough to be worth planning first. */
+const BIG_WORK = /\b(refactor|migrat\w*|redesign|rewrite|architect\w*|overhaul|from scratch|across (the )?(app|codebase|project|repo)|entire|every (file|screen|page)|several|multiple|end[- ]to[- ]end|new feature|implement (a|the) .{25,}|build|create|add|set ?up|integrat\w*|auth\w*|database|\bdb\b|schema|app|website|site|api|backend|frontend|service|pipeline|dashboard|feature|system|module|support for|convert|port|upgrade|install)\b/i;
+
+/** Signs of several separate asks in one message. */
+const MULTI_ASK = /(^|\s)\d\s*[.)]\s|\b(and also|and then|also|then|after that|afterwards|as well as|plus|additionally|first|second|finally|next)\b|;/i;
+
+/** A message that asks about the code rather than asking for a change. */
+const QUESTION_START = /^(why|what|how|where|when|which|who|does|did|is|are|was|were|explain|tell me|show me|describe|summari[sz]e)\b/i;
+/** A polite request for a change, which is work even when phrased as a question. */
+const REQUEST_START = /^(please|can|could|would|will|should|do|go ahead|let's|lets)\b/i;
+
+/** What {@link isSimpleRequest} needs to know beyond the message itself. */
+export interface TriageContext {
+	/** Editor or file context text was attached to the request. */
+	readonly hasContext?: boolean;
+	/** The conversation carries image attachments. */
+	readonly hasImages?: boolean;
+	/** The previous assistant turn, when there is one. */
+	readonly previousAssistant?: string;
+	/** Number of messages in the conversation. */
+	readonly historyLength?: number;
+}
+
+/** Whether an assistant reply looks like a plan or proposal awaiting a go-ahead. */
+function looksLikePlan(text: string | undefined): boolean {
+	if (!text) {
+		return false;
+	}
+	return text.length > 600 || /(^|\n)\s*\d+[.)]\s/.test(text) || /\b(plan|proposal|proceed|shall i|should i|want me to)\b/i.test(text);
+}
+
+/**
+ * Whether a message only asks a question about the code (no change requested), so the
+ * implementer should answer it rather than be pushed to do tool work.
+ */
+export function isQuestionOnly(text: string): boolean {
+	const t = text.trim();
+	return t.length > 0 && !REQUEST_START.test(t) && (t.endsWith('?') || QUESTION_START.test(t));
+}
+
+/**
+ * Whether a request is small enough to skip the plan and review phases. An allow-list: simple
+ * only when short, a single paragraph, free of multi-step or big-work wording, carrying no
+ * attached context or images, and not answering a plan the assistant just put forward (a bare
+ * "yes" or "do it" after a large plan must still plan and review). Anything else plans.
+ */
+export function isSimpleRequest(text: string, ctx: TriageContext = {}): boolean {
+	const t = text.trim();
+	if (!t || t.length > 200 || t.includes('\n')) {
+		return false;
+	}
+	if (ctx.hasContext || ctx.hasImages || looksLikePlan(ctx.previousAssistant)) {
+		return false;
+	}
+	if (isQuestionOnly(t)) {
+		return true;
+	}
+	if (BIG_WORK.test(t) || MULTI_ASK.test(t)) {
+		return false;
+	}
+	// A terse follow-up ("yes", "continue") deep into a conversation refers to earlier, possibly large work.
+	if (t.length < 25 && (ctx.historyLength ?? 0) > 4) {
+		return false;
+	}
+	return true;
+}
+
 /** Collects what the implementer did, so the reviewer can critique the real changes. */
 export interface ChangeSink {
 	readonly narration: string[];
@@ -71,6 +138,24 @@ export interface ChangeSink {
 	 * that stopped at the step limit.
 	 */
 	unfinished?: string;
+}
+
+/** How many of the implementer's last narrations the reviewer's brief carries. */
+const REVIEW_NARRATIONS = 6;
+
+/** Step ceiling for the single post-review fix round. */
+const FIX_ROUND_MAX_STEPS = 20;
+
+/** Whether a review ends with an ISSUES verdict; tolerant of case, bold and punctuation, read from the last lines. */
+export function reviewVerdictIsIssues(text: string): boolean {
+	const tail = text.trim().split('\n').slice(-3).join('\n');
+	const m = /verdict\W*(issues|pass)/i.exec(tail);
+	return !!m && m[1].toLowerCase() === 'issues';
+}
+
+/** Keeps the end of a long text (the most recent work), marking the cut. */
+function capTail(text: string, max: number): string {
+	return text.length > max ? `… [earlier output omitted, ${text.length} chars total]\n` + text.slice(text.length - max) : text;
 }
 
 /** Step budget for the planner's read-only exploration; a plan needs a handful of reads, not a run. */
@@ -198,8 +283,40 @@ export class AutoOrchestrator {
 		// brief and is not constrained. Routing on this beats discovering it as a provider 400
 		// several phases in, and it means an image simply steers Auto to a model that can see.
 		const needs = { vision: params.history.some(m => !!m.images?.length) };
-		const planCandidates = await this.router.resolveRoleCandidates('plan', needs, memo);
 		const codeCandidates = await this.router.resolveRoleCandidates('code', needs, memo);
+		const maxTokens = this.registry.getMaxTokens();
+		const ctxMessages: ChatMessage[] = params.contextText
+			? [contextTurn(params.contextText)]
+			: [];
+		const lastUser = [...params.history].reverse().find(m => m.role === 'user')?.content ?? '';
+		const previousAssistant = [...params.history].reverse().find(m => m.role === 'assistant')?.content;
+
+		// --- 0. TRIAGE ----------------------------------------------------------
+		// A small, self-contained request does not need a planning model, a plan to follow and a
+		// reviewer on top: each phase is a full model round trip, so a one-line fix cost minutes.
+		// Resolved before the plan and review roles so an unavailable planner cannot fail it. A
+		// user who pinned a plan or review model asked for that pipeline, so it is not skipped.
+		const pinned = (await this.router.resolveRoleCandidates('plan', needs, memo))[0]?.source === 'configured'
+			|| (this.router.isReviewEnabled() && (await this.router.resolveRoleCandidates('review', {}, memo))[0]?.source === 'configured');
+		if (!pinned && isSimpleRequest(lastUser, {
+			hasContext: !!params.contextText?.trim(),
+			hasImages: needs.vision,
+			previousAssistant,
+			historyLength: params.history.length,
+		})) {
+			requireReady(codeCandidates[0]);
+			const question = isQuestionOnly(lastUser);
+			cb.note(question ? 'Question — answering directly, no separate plan or review.' : 'Small request — implementing directly, no separate plan or review.');
+			const sink: ChangeSink = { narration: [], changes: [], pending: new Map() };
+			await this.runCode(codeCandidates, [
+				{ role: 'system', content: codeSystem(params.baseSystemPrompt, false, params.thinking, false) },
+				...ctxMessages,
+				...params.history,
+			], maxTokens, params.signal, cb, sink, params.steering, compactOf(params, (base, compact) => codeSystem(base, compact, params.thinking, false)), !question);
+			return;
+		}
+
+		const planCandidates = await this.router.resolveRoleCandidates('plan', needs, memo);
 		const reviewEnabled = this.router.isReviewEnabled();
 		let reviewCandidates = reviewEnabled ? await this.router.resolveRoleCandidates('review', {}, memo) : [];
 
@@ -215,12 +332,6 @@ export class AutoOrchestrator {
 			}
 		}
 
-		const maxTokens = this.registry.getMaxTokens();
-		const ctxMessages: ChatMessage[] = params.contextText
-			? [contextTurn(params.contextText)]
-			: [];
-		const lastUser = [...params.history].reverse().find(m => m.role === 'user')?.content ?? '';
-
 		// --- 1. PLAN ------------------------------------------------------------
 		// A planner that can read the repository names real files; one that cannot invents them.
 		// Text-only streaming remains the fallback for a model without tool calling.
@@ -229,12 +340,20 @@ export class AutoOrchestrator {
 			...ctxMessages,
 			...params.history,
 		];
-		const planText = await this.planWithTools(planCandidates, planSeed, maxTokens, params.signal, cb)
-			?? await this.streamWithFallback('plan', planCandidates, [
+		const toolPlan = await this.planWithTools(planCandidates, planSeed, maxTokens, params.signal, cb);
+		let planText = toolPlan.plan;
+		if (planText === undefined) {
+			// Never repeat the request on a provider that just failed it.
+			const textCandidates = planCandidates.filter(c => !toolPlan.failedProviders.has(c.providerId));
+			if (!textCandidates.some(c => c.ready)) {
+				throw toolPlan.failure instanceof Error ? toolPlan.failure : new Error('No planning model is available.');
+			}
+			planText = await this.streamWithFallback('plan', textCandidates, [
 				{ role: 'system', content: planSystem(params.baseSystemPrompt) },
 				...ctxMessages,
 				...params.history,
 			], maxTokens, params.signal, cb, compactOf(params, planSystem));
+		}
 
 		if (params.signal.aborted) {
 			throw new DOMException('Aborted', 'AbortError');
@@ -243,7 +362,7 @@ export class AutoOrchestrator {
 		// --- 2. IMPLEMENT (agent tool-loop) -------------------------------------
 		const sink: ChangeSink = { narration: [], changes: [], pending: new Map() };
 		const steps = this.router.isDecompose() ? extractSteps(planText) : [];
-		if (steps.length >= 2) {
+		if (steps.length >= MIN_DECOMPOSED_STEPS) {
 			await this.runCodeDecomposed(codeCandidates, steps, planText, ctxMessages, params, maxTokens, cb, sink);
 		} else {
 			await this.runCode(codeCandidates, [
@@ -260,28 +379,59 @@ export class AutoOrchestrator {
 		}
 
 		// --- 3. REVIEW ----------------------------------------------------------
-		const reviewText = await this.streamWithFallback('review', reviewCandidates, [
-			{ role: 'system', content: reviewSystem(params.baseSystemPrompt) },
-			{
-				role: 'user',
-				content:
-					`Original request:\n${lastUser}\n\n` +
-					`Plan that was followed:\n${planText}\n\n` +
-					`Implementer's summary:\n${sink.narration.join('\n') || '(none)'}\n\n` +
-					`Actual changes made:\n${sink.changes.join('\n\n') || '(no file or command changes were recorded)'}\n\n` +
-					(sink.unfinished
-						? `IMPORTANT — the implementation did NOT run to completion:\n${sink.unfinished}\n` +
-						`Treat the changes above as partial. Say explicitly what is still missing; do not report the work complete.\n\n`
-						: '') +
-					`Review the changes above against the request and plan. Point out correctness bugs, ` +
-					`missed steps and risks. Be concise and specific. If it is correct and complete, say so.`,
-			},
-		], maxTokens, params.signal, cb, compactOf(params, reviewSystem));
+		// The brief is capped: the last few narrations and truncated changes, about 40% of the
+		// review model's request budget, so a long implementation cannot overflow the reviewer.
+		const reviewBudgetChars = Math.max(6000, Math.floor(this.reviewBudgetTokens(reviewCandidates[0], maxTokens) * 4 * 0.4));
+		const changesText = capTail(sink.changes.join('\n\n') || '(no file or command changes were recorded)', Math.floor(reviewBudgetChars * 0.7));
+		const narrationText = capTail(sink.narration.slice(-REVIEW_NARRATIONS).join('\n') || '(none)', Math.floor(reviewBudgetChars * 0.2));
+		let reviewText: string;
+		try {
+			reviewText = await this.streamWithFallback('review', reviewCandidates, [
+				{ role: 'system', content: reviewSystem(params.baseSystemPrompt) },
+				{
+					role: 'user',
+					content:
+						`Original request:
+${truncate(lastUser, Math.floor(reviewBudgetChars * 0.1))}
+
+` +
+						`Plan that was followed:
+${truncate(planText, Math.floor(reviewBudgetChars * 0.2))}
+
+` +
+						`Implementer's summary:
+${narrationText}
+
+` +
+						`Actual changes made:
+${changesText}
+
+` +
+						(sink.unfinished
+							? `IMPORTANT — the implementation did NOT run to completion:
+${sink.unfinished}
+` +
+							`Treat the changes above as partial. Say explicitly what is still missing; do not report the work complete.
+
+`
+							: '') +
+						`Review the changes above against the request and plan. Point out correctness bugs, ` +
+						`missed steps and risks. Be concise and specific. If it is correct and complete, say so.`,
+				},
+			], maxTokens, params.signal, cb, compactOf(params, reviewSystem));
+		} catch (err) {
+			// The implementation is finished and on disk; a reviewer that cannot run must not turn it into a failed run.
+			if (params.signal.aborted || isAbortError(err)) {
+				throw err;
+			}
+			cb.note(`Review skipped: ${err instanceof Error ? err.message : String(err)}`);
+			return;
+		}
 
 		// One fix round, not a loop: the reviewer has no tools and can be wrong, so what it
 		// reports is handed to the implementer as claims to verify, and the run ends after.
 		// A partial implementation is not retried here — it already says why it stopped.
-		if (!/^\s*\**VERDICT:?\**\s*ISSUES/im.test(reviewText) || params.signal.aborted || sink.unfinished) {
+		if (!reviewVerdictIsIssues(reviewText) || params.signal.aborted || sink.unfinished) {
 			return;
 		}
 		cb.note('The review found problems — running one fix round.');
@@ -289,15 +439,35 @@ export class AutoOrchestrator {
 			{ role: 'system', content: codeSystem(params.baseSystemPrompt, false, params.thinking) },
 			...ctxMessages,
 			...params.history,
-			{ role: 'assistant', content: `Plan that was followed:\n\n${planText}\n\nWhat I implemented:\n${sink.narration.slice(-3).join('\n') || '(see the changes above)'}` },
-			{ role: 'user', content: `An independent reviewer, who could not run anything, reported these problems:\n\n${reviewText}\n\nCheck each one against the actual code. Fix the ones that are real using your tools, ignore any that are wrong and say why, then re-run the project's build or tests.` },
-		], maxTokens, params.signal, cb, sink, params.steering, compactOf(params, (base, compact) => codeSystem(base, compact, params.thinking)));
+			{ role: 'assistant', content: `Plan that was followed:
+
+${truncate(planText, 6000)}
+
+What I implemented:
+${sink.narration.slice(-3).join('\n') || '(see the changes above)'}` },
+			{ role: 'user', content: `An independent reviewer, who could not run anything, reported these problems:
+
+${truncate(reviewText, 8000)}
+
+Check each one against the actual code. Fix the ones that are real using your tools, ignore any that are wrong and say why, then re-run the project's build or tests.` },
+		], maxTokens, params.signal, cb, sink, params.steering, compactOf(params, (base, compact) => codeSystem(base, compact, params.thinking)), true, FIX_ROUND_MAX_STEPS);
+	}
+
+	/** Request budget in tokens of a role's first candidate, for sizing the review brief. */
+	private reviewBudgetTokens(a: RoleAssignment | undefined, maxTokens: number): number {
+		const provider = a ? this.registry.getProvider(a.providerId) : undefined;
+		if (!a || !provider) {
+			return 16000;
+		}
+		return this.textBudgets(provider, a, maxTokens).contextBudget;
 	}
 
 	/**
 	 * Plans with read-only tools so the plan is grounded in files the planner actually opened.
-	 * Returns undefined when no candidate can do that (no tool calling) or the attempt produced
-	 * nothing, and the caller falls back to the text-only planner.
+	 * A candidate's text counts as the plan only when its run finished (`reason === 'done'`);
+	 * otherwise the next candidate is tried. `plan` is undefined when no candidate produced one
+	 * (no tool calling, or every attempt ended early), and `failedProviders` names providers
+	 * that failed outright so the text-only fallback does not repeat the request on them.
 	 */
 	private async planWithTools(
 		candidates: RoleAssignment[],
@@ -305,49 +475,71 @@ export class AutoOrchestrator {
 		maxTokens: number,
 		signal: AbortSignal,
 		cb: AutoCallbacks,
-	): Promise<string | undefined> {
-		const a = candidates.find(c => c.ready);
-		const provider = a ? this.registry.getProvider(a.providerId) : undefined;
-		if (!a || !provider?.runAgentStep || !modelSupportsTools(provider.info, a.model)) {
-			return undefined;
-		}
-		cb.phase('plan', a, false);
-		const runner = new AgentRunner(provider, this.approver, Math.min(this.maxSteps, PLAN_MAX_STEPS), {
-			readOnly: true,
-			guardrails: this.guardrails,
-			...this.budgetFor(provider, a, maxTokens),
-			keepHead: seed.length,
-			...this.runLimits(),
-			...this.keyResilienceOptions(a.providerId, a.model),
-		});
-		let plan = '';
-		try {
-			const outcome = await runner.run(seed, {
-				model: a.model,
-				apiKey: await this.apiKey(a.providerId),
-				baseUrl: this.registry.getBaseUrl(a.providerId),
-				maxTokens,
-				signal,
-			}, {
-				onStepStart: () => cb.agentStepStart(),
-				onToken: delta => cb.token(delta),
-				onStepEnd: content => { if (content.trim()) { plan = content; } cb.agentStepEnd(content); },
-				onToolStart: (call, parentCallId) => cb.onToolStart(call, parentCallId),
-				onToolEnd: (call, result, isError, parentCallId) => cb.onToolEnd(call, result, isError, parentCallId),
-				onNote: text => cb.note(text),
+	): Promise<{ plan?: string; failedProviders: Set<string>; failure?: unknown }> {
+		const failedProviders = new Set<string>();
+		let failure: unknown;
+		for (let i = 0; i < candidates.length; i++) {
+			const a = candidates[i];
+			if (!a.ready || failedProviders.has(a.providerId)) {
+				continue;
+			}
+			const provider = this.registry.getProvider(a.providerId);
+			if (!provider?.runAgentStep || !modelSupportsTools(provider.info, a.model)) {
+				continue;
+			}
+			cb.phase('plan', a, false);
+			const runner = new AgentRunner(provider, this.approver, Math.min(this.maxSteps, PLAN_MAX_STEPS), {
+				readOnly: true,
+				guardrails: this.guardrails,
+				fastFailRateLimit: candidates.slice(i + 1).some(c => c.ready),
+				...this.budgetFor(provider, a, maxTokens),
+				keepHead: seed.length,
+				...this.runLimits(),
+				...this.keyResilienceOptions(a.providerId, a.model),
 			});
-			if (outcome.reason !== 'done' && outcome.detail) {
-				cb.note(`Planning: ${outcome.detail}`);
+			let plan = '';
+			try {
+				const outcome = await runner.run(seed, {
+					model: a.model,
+					apiKey: await this.apiKey(a.providerId),
+					baseUrl: this.registry.getBaseUrl(a.providerId),
+					maxTokens,
+					signal,
+				}, {
+					onStepStart: () => cb.agentStepStart(),
+					onToken: delta => cb.token(delta),
+					onStepEnd: content => { if (content.trim()) { plan = content; } cb.agentStepEnd(content); },
+					onToolStart: (call, parentCallId) => cb.onToolStart(call, parentCallId),
+					onToolEnd: (call, result, isError, parentCallId) => cb.onToolEnd(call, result, isError, parentCallId),
+					onNote: text => cb.note(text),
+				});
+				if (outcome.reason === 'done') {
+					if (plan.trim()) {
+						return { plan, failedProviders };
+					}
+					continue;
+				}
+				// An unfinished planning run's last message is a fragment, not a plan.
+				if (outcome.detail) {
+					cb.note(`Planning: ${outcome.detail}`);
+				}
+				if (outcome.failure) {
+					failure = outcome.failure;
+					failedProviders.add(a.providerId);
+				}
+			} catch (err) {
+				if (signal.aborted || isAbortError(err)) {
+					throw err;
+				}
+				cb.note(`Planning with tools failed (${err instanceof Error ? err.message : String(err)}).`);
+				failure = err;
+				failedProviders.add(a.providerId);
 			}
-		} catch (err) {
-			if (signal.aborted || isAbortError(err)) {
-				throw err;
-			}
-			cb.note(`Planning with tools failed (${err instanceof Error ? err.message : String(err)}) — planning from the request alone instead.`);
-			return undefined;
 		}
-		return plan.trim() ? plan : undefined;
+		return { failedProviders, failure };
 	}
+
+
 
 	/**
 	 * The candidate the implementer falls back to after candidate `i` failed with `err`, or -1.
@@ -446,6 +638,8 @@ export class AutoOrchestrator {
 		sink: ChangeSink,
 		steering?: () => string[],
 		compactSystem?: string,
+		expectsWork = true,
+		maxSteps = this.maxSteps,
 	): Promise<void> {
 		let lastError: unknown;
 		for (let i = 0; i < candidates.length; i++) {
@@ -462,13 +656,15 @@ export class AutoOrchestrator {
 			cb.phase('code', a, false);
 			// The whole seed is the task definition (system prompt, context, plan, the
 			// instruction); only what the agent produces during the run may be compacted.
-			const runner = new AgentRunner(provider, this.approver, this.maxSteps, {
+			const runner = new AgentRunner(provider, this.approver, Math.min(maxSteps, this.maxSteps), {
 				mcp: this.mcp,
 				guardrails: this.guardrails,
+				fastFailRateLimit: candidates.slice(i + 1).some(c => c.ready),
 				// This phase was handed a plan and told to carry it out, so "already done"
 				// with no tool call is worth one push-back — the reading that lets a chat
-				// turn end on its first reply must not also let the implementer opt out.
-				expectsWork: true,
+				// turn end on its first reply must not also let the implementer opt out. A plain
+				// question is the exception: it is answered, not worked.
+				expectsWork,
 				...this.budgetFor(provider, a, maxTokens),
 				keepHead: seed.length,
 				steering,
@@ -696,6 +892,9 @@ export function extractSteps(plan: string): string[] {
 /** The most steps a plan is split into; a longer list is more likely prose than a work breakdown. */
 const MAX_DECOMPOSED_STEPS = 12;
 
+/** Fewer steps than this run as one implementer pass: a sub-agent per step costs more than it saves. */
+const MIN_DECOMPOSED_STEPS = 4;
+
 function requireReady(a: RoleAssignment): void {
 	if (!a.ready) {
 		throw new Error(`${a.roleLabel} model is unavailable — ${a.problem ?? 'not configured.'}`);
@@ -856,9 +1055,11 @@ function planSystem(base: string, tools = false): string {
  * than a plain Agent run on the same model, and was told writes need approval, which is
  * false under the default policy.
  */
-function codeSystem(base: string, compact = false, thinking?: boolean): string {
+function codeSystem(base: string, compact = false, thinking?: boolean, hasPlan = true): string {
 	return `${base}\n\n${modeDoctrine('agent', { compact, thinking })}\n\n`
-		+ 'You are the IMPLEMENTER in an automated plan → implement → review pipeline. A plan has already been prepared — follow it, '
+		+ (hasPlan
+			? 'You are the IMPLEMENTER in an automated plan → implement → review pipeline. A plan has already been prepared — follow it, '
+			: 'You are the IMPLEMENTER in an automated pipeline. No separate plan was prepared for this request; work from the request itself, ')
 		+ 'using your tools to make and verify the changes. When finished, briefly summarize what you changed.';
 }
 

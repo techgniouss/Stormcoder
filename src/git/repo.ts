@@ -25,6 +25,10 @@ const TEXT_CAP = 400_000;
 /** Commits listed under "not pushed". */
 const UNPUSHED_CAP = 20;
 const TREE_CAP = 5000;
+/** Most files the status list carries; the rest are counted in `moreFiles`. */
+const FILE_CAP = 2000;
+/** Output cap for one diff, so a huge or minified file cannot fail the call. */
+const DIFF_BUFFER = 8 * 1024 * 1024;
 
 /** A problem worth showing the user as it is, with a coarse kind the UI can act on. */
 export class GitError extends Error {
@@ -53,6 +57,11 @@ export interface RepoFile {
 	/** Lines added and removed across the staged and unstaged changes; null when git does not count them (untracked, binary). */
 	readonly added: number | null;
 	readonly removed: number | null;
+	/** Counts of the staged part alone, and of the unstaged part alone. */
+	readonly stagedAdded: number | null;
+	readonly stagedRemoved: number | null;
+	readonly unstagedAdded: number | null;
+	readonly unstagedRemoved: number | null;
 }
 
 /** A commit that exists only locally. */
@@ -65,6 +74,8 @@ export interface RepoCommit {
 export interface StashEntry {
 	/** `stash@{n}`; positions shift when one is dropped, so always re-read before acting. */
 	readonly ref: string;
+	/** The stash commit's hash: an action checks the ref still points at it before acting. */
+	readonly sha: string;
 	readonly message: string;
 	/** When it was saved, as git words it ("2 hours ago"). */
 	readonly when: string;
@@ -90,6 +101,11 @@ export interface RepoStatus {
 	readonly behind: number;
 	readonly merging: boolean;
 	readonly files: RepoFile[];
+	/** Files beyond the cap that are not in `files` (the count may be a lower bound when git's output was cut). */
+	readonly moreFiles: number;
+	readonly moreFilesApprox: boolean;
+	/** How many files are staged in all, whatever the cap hid. */
+	readonly stagedTotal: number;
 	readonly unpushed: RepoCommit[];
 	/** The newest commit is local only, so it can be taken back with a soft reset. */
 	readonly canUndoCommit: boolean;
@@ -131,28 +147,43 @@ interface RunResult {
 	readonly stdout: string;
 	readonly stderr: string;
 	readonly code: number;
+	/** The output passed the buffer limit; `stdout` holds what arrived before git was stopped. */
+	readonly overflow: boolean;
+}
+
+interface RunOptions {
+	/** Let git read pathspec magic (`:(exclude)`, globs). Off by default. */
+	readonly glob?: boolean;
+	readonly maxBuffer?: number;
+	/** Stops the command (a cancelled push or pull). */
+	readonly signal?: AbortSignal;
 }
 
 /** Runs git and resolves with its output and exit code; rejects only when git cannot be started. */
-function run(args: string[], cwd: string, input?: string, timeout = TIMEOUT_MS): Promise<RunResult> {
+function run(args: string[], cwd: string, input?: string, timeout = TIMEOUT_MS, opts: RunOptions = {}): Promise<RunResult> {
 	return new Promise((resolve, reject) => {
 		// `core.fsmonitor` in a repository's own config names a program git runs on status and
 		// diff. A repository is content someone else may have written, so it is switched off for
 		// every call made here, read-only ones included.
-		const child = execFile('git', ['-c', 'color.ui=false', '-c', 'core.fsmonitor=false', ...args], {
+		// `--literal-pathspecs`: a file name such as `app/[id]/page.tsx` or `*.log` is a name, never a
+		// pattern that would match (and stage or delete) other files. Only the stash call, which
+		// uses `:(exclude)` magic on purpose, turns it off.
+		const child = execFile('git', [...(opts.glob ? [] : ['--literal-pathspecs']), '-c', 'color.ui=false', '-c', 'core.fsmonitor=false', ...args], {
 			cwd,
-			maxBuffer: MAX_BUFFER,
+			maxBuffer: opts.maxBuffer ?? MAX_BUFFER,
 			windowsHide: true,
 			timeout,
 			// No prompts: a credential question would hang a window the user cannot see.
 			env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0' },
+			signal: opts.signal,
 		}, (err, stdout, stderr) => {
 			if (err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
 				reject(err);
 				return;
 			}
 			const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as unknown as { code: number }).code : 1) : 0;
-			resolve({ stdout, stderr, code });
+			const overflow = !!err && (err as NodeJS.ErrnoException).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+			resolve({ stdout: stdout ?? '', stderr: stderr ?? '', code, overflow });
 		});
 		if (input !== undefined) {
 			child.stdin?.end(input);
@@ -161,8 +192,8 @@ function run(args: string[], cwd: string, input?: string, timeout = TIMEOUT_MS):
 }
 
 /** Runs git and returns stdout; throws a {@link GitError} carrying git's own words when it fails. */
-async function ok(args: string[], cwd: string, input?: string, timeout?: number): Promise<string> {
-	const r = await run(args, cwd, input, timeout);
+async function ok(args: string[], cwd: string, input?: string, timeout?: number, opts?: RunOptions): Promise<string> {
+	const r = await run(args, cwd, input, timeout, opts);
 	if (r.code !== 0) {
 		throw new GitError(`${r.stderr}${r.stdout}`.trim() || `git ${args[0]} failed`, 'failed');
 	}
@@ -215,8 +246,8 @@ function parseNumstat(out: string, into: Map<string, { a: number | null; d: numb
 }
 
 /** Reads the repository state. Never throws for "not a repository" or "git missing"; those are results. */
-export async function status(cwd: string): Promise<RepoStatus> {
-	const empty: RepoStatus = { isRepo: false, ahead: 0, behind: 0, merging: false, files: [], unpushed: [], canUndoCommit: false, stashes: 0, stashList: [], prefix: '' };
+export async function status(cwd: string, fileCap = FILE_CAP): Promise<RepoStatus> {
+	const empty: RepoStatus = { isRepo: false, ahead: 0, behind: 0, merging: false, files: [], moreFiles: 0, moreFilesApprox: false, stagedTotal: 0, unpushed: [], canUndoCommit: false, stashes: 0, stashList: [], prefix: '' };
 	let root: string | undefined;
 	try {
 		root = await repoRoot(cwd);
@@ -226,16 +257,28 @@ export async function status(cwd: string): Promise<RepoStatus> {
 	if (!root) {
 		return empty;
 	}
-	const [st, unstagedNum, stagedNum, merge, stashRaw] = await Promise.all([
-		ok(['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'], root),
+	const [stRun, unstagedNum, stagedNum, merge, stashRaw] = await Promise.all([
+		run(['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'], root),
 		run(['diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv'], root),
 		run(['diff', '--cached', '--numstat', '-z', '--no-ext-diff', '--no-textconv'], root),
 		run(['rev-parse', '-q', '--verify', 'MERGE_HEAD'], root),
-		run(['stash', 'list', '--format=%gd%x00%gs%x00%cr'], root),
+		run(['stash', 'list', '--format=%gd%x00%gs%x00%cr%x00%H'], root),
 	]);
-	const counts = new Map<string, { a: number | null; d: number | null }>();
-	parseNumstat(unstagedNum.stdout, counts);
-	parseNumstat(stagedNum.stdout, counts);
+	// A status that ran past the buffer still has a usable beginning; only a real failure is an error.
+	if (stRun.code !== 0 && !stRun.overflow) {
+		throw new GitError(`${stRun.stderr}${stRun.stdout}`.trim() || 'git status failed', 'failed');
+	}
+	let st = stRun.stdout;
+	if (stRun.overflow) {
+		// Drop the record the cut went through.
+		st = st.slice(0, st.lastIndexOf('\0') + 1);
+	}
+	const unstagedCounts = new Map<string, { a: number | null; d: number | null }>();
+	const stagedCounts = new Map<string, { a: number | null; d: number | null }>();
+	parseNumstat(unstagedNum.stdout, unstagedCounts);
+	parseNumstat(stagedNum.stdout, stagedCounts);
+	/** Adds two optional counts; unknown (binary) stays unknown. */
+	const plus = (x: number | null | undefined, y: number | null | undefined): number | null => (x === null || y === null ? null : (x ?? 0) + (y ?? 0));
 
 	let branch: string | undefined;
 	let detached = false;
@@ -267,7 +310,8 @@ export async function status(cwd: string): Promise<RepoStatus> {
 			const from = renamed ? records[++i] : undefined;
 			const index = xy[0];
 			const work = xy[1];
-			const c = counts.get(file);
+			const cs = stagedCounts.get(file);
+			const cu = unstagedCounts.get(file);
 			const code = index !== '.' ? index : work;
 			files.push({
 				path: file,
@@ -277,14 +321,18 @@ export async function status(cwd: string): Promise<RepoStatus> {
 				unstaged: work !== '.',
 				untracked: false,
 				conflict: false,
-				added: c ? c.a : null,
-				removed: c ? c.d : null,
+				added: cs || cu ? plus(cs?.a, cu?.a) : null,
+				removed: cs || cu ? plus(cs?.d, cu?.d) : null,
+				stagedAdded: cs ? cs.a : null,
+				stagedRemoved: cs ? cs.d : null,
+				unstagedAdded: cu ? cu.a : null,
+				unstagedRemoved: cu ? cu.d : null,
 			});
 		} else if (rec.startsWith('u ')) {
 			const file = rec.split(' ').slice(10).join(' ');
-			files.push({ path: file, status: 'C', staged: false, unstaged: true, untracked: false, conflict: true, added: null, removed: null });
+			files.push({ path: file, status: 'C', staged: false, unstaged: true, untracked: false, conflict: true, added: null, removed: null, stagedAdded: null, stagedRemoved: null, unstagedAdded: null, unstagedRemoved: null });
 		} else if (rec.startsWith('? ')) {
-			files.push({ path: rec.slice(2), status: 'A', staged: false, unstaged: true, untracked: true, conflict: false, added: null, removed: null });
+			files.push({ path: rec.slice(2), status: 'A', staged: false, unstaged: true, untracked: true, conflict: false, added: null, removed: null, stagedAdded: null, stagedRemoved: null, unstagedAdded: null, unstagedRemoved: null });
 		}
 	}
 
@@ -297,10 +345,14 @@ export async function status(cwd: string): Promise<RepoStatus> {
 		prefix = '';
 	}
 	const stashList: StashEntry[] = stashRaw.stdout.split('\n').filter(Boolean).map(line => {
-		const [ref, subject, when] = line.split('\0');
-		return { ref, message: (subject ?? '').replace(/^(On [^:]*|WIP on [^:]*): /, ''), when: when ?? '' };
+		const [ref, subject, when, sha] = line.split('\0');
+		return { ref, sha: sha ?? '', message: (subject ?? '').replace(/^(On [^:]*|WIP on [^:]*): /, ''), when: when ?? '' };
 	});
-	return { isRepo: true, root, branch, detached, upstream, ahead, behind, merging: merge.code === 0, files, unpushed, canUndoCommit, stashes: stashList.length, stashList, prefix: prefix.startsWith('..') ? '' : prefix };
+	// Conflicts first, then staged, then the rest, so the cap never hides what a commit needs.
+	const rank = (f: RepoFile): number => (f.conflict ? 0 : f.staged ? 1 : f.untracked ? 3 : 2);
+	const stagedTotal = files.filter(f => f.staged).length;
+	const shown = files.length > fileCap ? files.map((f, i) => ({ f, i })).sort((x, y) => rank(x.f) - rank(y.f) || x.i - y.i).map(x => x.f).slice(0, fileCap) : files;
+	return { isRepo: true, root, branch, detached, upstream, ahead, behind, merging: merge.code === 0, files: shown, moreFiles: files.length - shown.length + (stRun.overflow ? 1 : 0), moreFilesApprox: stRun.overflow, stagedTotal, unpushed, canUndoCommit, stashes: stashList.length, stashList, prefix: prefix.startsWith('..') ? '' : prefix };
 }
 
 async function listUnpushed(root: string, upstream: string | undefined): Promise<RepoCommit[]> {
@@ -369,16 +421,25 @@ export async function diff(cwd: string, rel: string, area: 'staged' | 'unstaged'
 	const common = ['--no-color', '--no-ext-diff', '--no-textconv', '-U3'];
 	let r: RunResult;
 	if (area === 'untracked') {
-		if (isSymlink(path.join(root, file))) {
+		const abs = path.join(root, file);
+		if (isSymlink(abs)) {
 			return { rows: [], binary: false, truncated: false };
 		}
+		// A folder on the way that is a link or junction out of the project must not make a file elsewhere readable.
+		if (!await staysInside(await fs.promises.realpath(root), abs)) {
+			throw new GitError('This file is outside the project.', 'path');
+		}
 		// `--no-index` exits 1 when the files differ, which is the normal case here.
-		r = await run(['diff', '--no-index', ...common, '--', process.platform === 'win32' ? 'NUL' : '/dev/null', file], root);
+		r = await run(['diff', '--no-index', ...common, '--', process.platform === 'win32' ? 'NUL' : '/dev/null', file], root, undefined, undefined, { maxBuffer: DIFF_BUFFER });
 	} else {
-		r = await run(['diff', ...(area === 'staged' ? ['--cached'] : []), ...common, '--', file], root);
+		r = await run(['diff', ...(area === 'staged' ? ['--cached'] : []), ...common, '--', file], root, undefined, undefined, { maxBuffer: DIFF_BUFFER });
+	}
+	if (!r.overflow && r.code !== 0 && !(area === 'untracked' && r.code === 1)) {
+		throw new GitError(`${r.stderr}${r.stdout}`.trim() || 'git diff failed', 'failed');
 	}
 	const parsed = parseUnifiedDiff(r.stdout);
-	return { ...parsed, hunkable: area !== 'untracked' && !parsed.binary && !parsed.truncated && parsed.rows.length > 0 };
+	const truncated = parsed.truncated || r.overflow;
+	return { ...parsed, truncated, hunkable: area !== 'untracked' && !parsed.binary && !truncated && parsed.rows.length > 0 };
 }
 
 /** Splits a one-file diff into its header and its hunks, each kept as raw text so it can be re-applied. */
@@ -432,7 +493,7 @@ export async function stageHunk(cwd: string, rel: string, area: 'staged' | 'unst
  */
 export async function discard(cwd: string, paths: string[]): Promise<void> {
 	const root = await requireRoot(cwd);
-	const st = await status(root);
+	const st = await status(root, Infinity);
 	const known = new Map(st.files.map(f => [f.path, f]));
 	for (const p of paths.map(safeRelPath)) {
 		const f = known.get(p);
@@ -461,7 +522,7 @@ export async function stash(cwd: string): Promise<void> {
 	const now = new Date();
 	const pad = (n: number) => String(n).padStart(2, '0');
 	const label = `${st.branch ?? 'detached'}, ${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
-	const out = await ok(['stash', 'push', '--include-untracked', '-m', label, '--', '.', ...STASH_EXCLUDE], root);
+	const out = await ok(['stash', 'push', '--include-untracked', '-m', label, '--', '.', ...STASH_EXCLUDE], root, undefined, undefined, { glob: true });
 	if (/No local changes to save/i.test(out)) {
 		throw new GitError('Nothing to stash.', 'nothing');
 	}
@@ -471,6 +532,26 @@ export async function stash(cwd: string): Promise<void> {
 function safeStashRef(ref: unknown): string {
 	if (typeof ref !== 'string' || !/^stash@\{\d{1,4}\}$/.test(ref)) {
 		throw new GitError('That is not a stash.', 'path');
+	}
+	return ref;
+}
+
+/**
+ * A stash action's target: `stash@{n}`, or `stash@{n}#<sha>` as the Changes view sends it. With a
+ * sha the ref is resolved again first and must still be that stash commit, because positions
+ * shift when another stash is dropped or pushed and a drop cannot be undone.
+ */
+async function checkedStashRef(root: string, target: unknown): Promise<string> {
+	if (typeof target !== 'string') {
+		throw new GitError('That is not a stash.', 'path');
+	}
+	const [rawRef, sha] = target.split('#');
+	const ref = safeStashRef(rawRef);
+	if (sha !== undefined) {
+		const now = await run(['rev-parse', '-q', '--verify', ref], root);
+		if (!/^[0-9a-f]{7,64}$/i.test(sha) || now.code !== 0 || now.stdout.trim() !== sha) {
+			throw new GitError('The stash list changed, reopen it.', 'nothing');
+		}
 	}
 	return ref;
 }
@@ -497,7 +578,7 @@ export function parseMultiDiff(text: string): StashDiff {
 /** What a stash holds, file by file (untracked files included where git can show them). */
 export async function stashShow(cwd: string, ref: string): Promise<StashDiff> {
 	const root = await requireRoot(cwd);
-	const name = safeStashRef(ref);
+	const name = await checkedStashRef(root, ref);
 	const args = ['--no-color', '--no-ext-diff', '--no-textconv'];
 	let r = await run(['stash', 'show', '-p', '--include-untracked', ...args, name], root);
 	if (r.code !== 0) {
@@ -513,7 +594,7 @@ export async function stashShow(cwd: string, ref: string): Promise<StashDiff> {
 /** Restores a stash. `pop` drops it afterwards; `apply` keeps it. git keeps it either way if the restore conflicts. */
 export async function stashRestore(cwd: string, ref: string, drop: boolean): Promise<void> {
 	const root = await requireRoot(cwd);
-	const r = await run(['stash', drop ? 'pop' : 'apply', safeStashRef(ref)], root);
+	const r = await run(['stash', drop ? 'pop' : 'apply', await checkedStashRef(root, ref)], root);
 	if (r.code !== 0) {
 		const output = `${r.stderr}${r.stdout}`.trim();
 		throw new GitError(`${output || 'git stash failed'}\n\nThe stash was kept. Resolve the conflicts, then drop it when you are done.`, 'conflict');
@@ -523,7 +604,7 @@ export async function stashRestore(cwd: string, ref: string, drop: boolean): Pro
 /** Deletes a stash for good. The UI asks first. */
 export async function stashDrop(cwd: string, ref: string): Promise<void> {
 	const root = await requireRoot(cwd);
-	await ok(['stash', 'drop', safeStashRef(ref)], root);
+	await ok(['stash', 'drop', await checkedStashRef(root, ref)], root);
 }
 
 /** The page that opens a pull request (or merge request) for the current branch on its host. */
@@ -658,6 +739,31 @@ async function requireRoot(cwd: string): Promise<string> {
 	return root;
 }
 
+/** The push or pull in flight, so the view's Cancel can stop it. */
+let netAbort: AbortController | undefined;
+
+/** Stops the push or pull that is running, if any. */
+export function cancelNetwork(): void {
+	netAbort?.abort();
+}
+
+/** Runs a git command that talks to the remote, stoppable through {@link cancelNetwork}. */
+async function networkRun(args: string[], root: string): Promise<RunResult> {
+	const controller = new AbortController();
+	netAbort = controller;
+	try {
+		const r = await run(args, root, undefined, undefined, { signal: controller.signal });
+		if (controller.signal.aborted) {
+			throw new GitError('Cancelled.', 'nothing');
+		}
+		return r;
+	} finally {
+		if (netAbort === controller) {
+			netAbort = undefined;
+		}
+	}
+}
+
 /** Classifies a failed commit or push from git's own words. */
 function classify(output: string, fallback: GitError['kind']): GitError['kind'] {
 	if (/tell me who you are|empty ident name|unable to auto-detect email/i.test(output)) {
@@ -669,14 +775,18 @@ function classify(output: string, fallback: GitError['kind']): GitError['kind'] 
 	return fallback;
 }
 
-/** True when the repository has a hook that can veto a commit. A hook's output is its own words, so the failure is recognised by the hook existing, not by the text. */
-async function hasCommitHook(root: string): Promise<boolean> {
+/** Hooks that can veto or follow a commit or merge, and the ones that can stop a push. */
+const COMMIT_HOOKS = ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-merge-commit', 'post-merge', 'post-rewrite', 'pre-auto-gc'];
+const PUSH_HOOKS = ['pre-push', 'reference-transaction'];
+
+/** True when the repository has one of these hooks. A hook's output is its own words, so the failure is recognised by the hook existing, not by the text. */
+async function hasHook(root: string, names: readonly string[]): Promise<boolean> {
 	const r = await run(['rev-parse', '--git-path', 'hooks'], root);
 	if (r.code !== 0) {
 		return false;
 	}
 	const dir = path.resolve(root, r.stdout.trim());
-	return ['pre-commit', 'prepare-commit-msg', 'commit-msg'].some(name => fs.existsSync(path.join(dir, name)));
+	return names.some(name => fs.existsSync(path.join(dir, name)) || fs.existsSync(path.join(dir, name + '.exe')) || fs.existsSync(path.join(dir, name + '.cmd')));
 }
 
 /** Commits what is staged with `message`. Hooks run; they are never skipped. */
@@ -690,14 +800,14 @@ export async function commit(cwd: string, message: string): Promise<{ hash: stri
 	if (st.merging && st.files.some(f => f.conflict)) {
 		throw new GitError('Resolve the conflicts before committing.', 'conflict');
 	}
-	if (!st.files.some(f => f.staged)) {
+	if (!st.stagedTotal) {
 		throw new GitError('Nothing is staged.', 'nothing');
 	}
 	const r = await run(['commit', '-F', '-'], root, text + '\n');
 	if (r.code !== 0) {
 		const output = `${r.stderr}${r.stdout}`.trim();
 		const kind = classify(output, 'failed');
-		throw new GitError(output || 'git commit failed', kind === 'failed' && await hasCommitHook(root) ? 'hook' : kind);
+		throw new GitError(output || 'git commit failed', kind === 'failed' && await hasHook(root, COMMIT_HOOKS) ? 'hook' : kind);
 	}
 	return { hash: (await ok(['rev-parse', '--short', 'HEAD'], root)).trim() };
 }
@@ -728,10 +838,11 @@ export async function push(cwd: string, publish: boolean): Promise<{ target: str
 	} else {
 		throw new GitError('This branch is not on a remote yet. Publish it first.', 'no-remote');
 	}
-	const r = await run(args, root);
+	const r = await networkRun(args, root);
 	if (r.code !== 0) {
 		const output = `${r.stderr}${r.stdout}`.trim();
-		throw new GitError(output || 'git push failed', classify(output, 'failed'));
+		const kind = classify(output, 'failed');
+		throw new GitError(output || 'git push failed', kind === 'failed' && await hasHook(root, PUSH_HOOKS) ? 'hook' : kind);
 	}
 	return { target };
 }
@@ -739,7 +850,7 @@ export async function push(cwd: string, publish: boolean): Promise<{ target: str
 /** Brings in the upstream's commits, only when that is a fast-forward (no merge commit, no rebase). */
 export async function pull(cwd: string): Promise<void> {
 	const root = await requireRoot(cwd);
-	const r = await run(['pull', '--ff-only'], root);
+	const r = await networkRun(['pull', '--ff-only'], root);
 	if (r.code !== 0) {
 		throw new GitError(`${r.stderr}${r.stdout}`.trim() || 'git pull failed', 'failed');
 	}
@@ -759,6 +870,34 @@ export async function undoCommit(cwd: string): Promise<void> {
 export async function abortMerge(cwd: string): Promise<void> {
 	const root = await requireRoot(cwd);
 	await ok(['merge', '--abort'], root);
+}
+
+/**
+ * The staged diff for a model prompt: `--stat` first, then each file's own diff cut to
+ * `perFileChars`, with a file `mayShow` refuses replaced by a one-line marker so its contents
+ * never leave this process. Bounded in files and in output, so a huge diff cannot fail the call.
+ */
+export async function stagedDiffForPrompt(cwd: string, mayShow: (path: string) => boolean, perFileChars = 3000, maxFiles = 60): Promise<string> {
+	const root = await requireRoot(cwd);
+	const names = (await run(['diff', '--cached', '--name-only', '-z', '--no-renames'], root)).stdout.split('\0').filter(Boolean);
+	if (!names.length) {
+		return '';
+	}
+	const stat = await run(['diff', '--cached', '--stat=120', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames'], root, undefined, undefined, { maxBuffer: 1024 * 1024 });
+	const parts: string[] = [stat.stdout.trim() ? stat.stdout.trim() + '\n' : ''];
+	for (const rel of names.slice(0, maxFiles)) {
+		if (!mayShow(rel)) {
+			parts.push(`[protected file changed: ${rel}]\n`);
+			continue;
+		}
+		const r = await run(['diff', '--cached', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-U2', '--', rel], root, undefined, undefined, { maxBuffer: 1024 * 1024 });
+		const text = r.stdout;
+		parts.push(text.length > perFileChars ? `${text.slice(0, perFileChars)}\n… [${rel}: diff cut, ${text.length} characters]\n` : text);
+	}
+	if (names.length > maxFiles) {
+		parts.push(`… and ${names.length - maxFiles} more file(s)\n`);
+	}
+	return parts.join('\n');
 }
 
 /** The staged diff as text, for drafting a commit message. */

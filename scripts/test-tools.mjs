@@ -245,7 +245,13 @@ function reset(initial = {}, options = {}) {
 {
 	const { commandSignature } = await import(new URL('../out/agent/tools.js', import.meta.url));
 	if (commandSignature) {
-		assert.strictEqual(commandSignature('npm run build'), commandSignature('npm run test'));
+		assert.notStrictEqual(commandSignature('npm run build'), commandSignature('npm run test'));
+		for (const risky of ['python -c "x"', 'node -e "x"', 'bash -c "x"', 'npx foo', 'docker run x', 'git push origin main']) {
+			assert.notStrictEqual(commandSignature(risky), commandSignature(risky.split(' ').slice(0, 2).join(' ') + ' other'), `exact: ${risky}`);
+		}
+		assert.strictEqual(commandSignature('ls -la src'), commandSignature('ls docs'));
+		assert.strictEqual(commandSignature('git diff HEAD~1'), commandSignature('git diff'));
+		assert.notStrictEqual(commandSignature('git diff --output=x'), commandSignature('git diff'));
 		assert.notStrictEqual(commandSignature('npm run build'), commandSignature('npm publish'));
 		assert.notStrictEqual(commandSignature('git status'), commandSignature('git push'));
 	}

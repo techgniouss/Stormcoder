@@ -416,7 +416,7 @@ export class SecretStorage {
 			return undefined;
 		}
 		try {
-			return host().decrypt(Buffer.from(raw, 'base64'));
+			return await host().decrypt(Buffer.from(raw, 'base64'));
 		} catch (err) {
 			// The stored value is left untouched (the key may be restored); only report that it is unreadable.
 			logHost(`The stored secret "${key}" could not be decrypted: ${err instanceof Error ? err.message : String(err)}`);
@@ -424,7 +424,7 @@ export class SecretStorage {
 		}
 	}
 	async store(key: string, value: string): Promise<void> {
-		this.data[key] = host().encrypt(value).toString('base64');
+		this.data[key] = (await host().encrypt(value)).toString('base64');
 		writeJsonFile(this.file, this.data);
 		this.emitter.fire({ key });
 	}

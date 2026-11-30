@@ -3,7 +3,7 @@
  *  Licensed under the MIT License.
  *--------------------------------------------------------------------------------------------*/
 
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, MenuItemConstructorOptions, net, Notification, protocol, safeStorage, screen, session, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, MenuItemConstructorOptions, nativeTheme, net, Notification, protocol, safeStorage, screen, session, shell } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
 import { pathToFileURL } from 'url';
@@ -27,7 +27,7 @@ const updates = new UpdateService({
 	// electron-updater is CommonJS: depending on the bundler, `autoUpdater` sits on the namespace or on `default`.
 	backend: async () => {
 		const mod: any = await import('electron-updater');
-		const updater = mod.autoUpdater ?? mod.default?.autoUpdater;
+		const updater = mod.default?.autoUpdater ?? mod.autoUpdater;
 		if (!updater) { throw new Error('electron-updater did not expose autoUpdater.'); }
 		return updater as UpdaterBackend;
 	},
@@ -35,11 +35,26 @@ const updates = new UpdateService({
 	// Only an installed build can replace itself, and on Linux only an AppImage (a .deb is the package manager's).
 	canSelfUpdate: app.isPackaged && (process.platform !== 'linux' || !!process.env.APPIMAGE),
 	repo: 'techgniouss/Stormcoder',
-	beforeInstall: async () => { closing = true; await controller.shutdown(); },
+	beforeInstall: async () => { closing = true; await shutdownWithin(SHUTDOWN_MS); },
 	log: (level, message) => logMain(level, message),
 });
 
 const SCHEME = 'stormcoder';
+/** Longest the engine may take to wind down before the app leaves anyway. */
+const SHUTDOWN_MS = 8000;
+
+/** Runs `controller.shutdown()` but never waits longer than `ms`; a hung shutdown must not keep the app alive. */
+async function shutdownWithin(ms: number): Promise<void> {
+	let timer: NodeJS.Timeout | undefined;
+	try {
+		await Promise.race([
+			controller.shutdown().catch(err => logMain('error', 'shutdown failed', err instanceof Error ? err : String(err))),
+			new Promise<void>(resolve => { timer = setTimeout(() => { logMain('warn', `shutdown did not finish in ${ms} ms`); resolve(); }, ms); }),
+		]);
+	} finally {
+		if (timer) { clearTimeout(timer); }
+	}
+}
 const ASSET_SCHEME = 'stormcoder-asset';
 const APP_NAME = 'Stormcoder';
 
@@ -80,7 +95,12 @@ function registerAssetProtocol(): void {
 	const allowedTop = new Set(['media', 'shell', 'skills', 'relay-pwa']);
 	protocol.handle(ASSET_SCHEME, request => {
 		const url = new URL(request.url);
-		const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '');
+		let rel: string;
+		try {
+			rel = decodeURIComponent(url.pathname).replace(/^\/+/, '');
+		} catch {
+			return new Response('Bad request', { status: 400 });
+		}
 		const parts = rel.split('/');
 		if (parts[0] === 'view') {
 			return new Response(controller.getViewHtml(parts[1]) ?? '<!doctype html><title>Starting</title>', {
@@ -102,7 +122,19 @@ function registerAssetProtocol(): void {
 	});
 }
 
-interface WindowBounds { x?: number; y?: number; width: number; height: number; maximized?: boolean }
+interface WindowBounds { x?: number; y?: number; width: number; height: number; maximized?: boolean; fullscreen?: boolean; theme?: 'light' | 'dark' }
+
+/** Header colours per theme; the grounds match `--ground` in shell/tokens.css. */
+const CHROME = {
+	dark: { color: '#111114', symbolColor: '#a4a4ae', height: 48 },
+	light: { color: '#f3f3f6', symbolColor: '#55555f', height: 48 },
+} as const;
+
+/** The theme to open with: the one last shown, else the system's. */
+function savedTheme(raw: unknown): 'light' | 'dark' {
+	const t = (raw as { theme?: unknown } | undefined)?.theme;
+	return t === 'light' || t === 'dark' ? t : nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+}
 
 /** Accepts saved window geometry only if it is sane: finite numbers, a usable size, and a position that is on a connected display. */
 function validBounds(raw: unknown): WindowBounds | undefined {
@@ -166,7 +198,9 @@ function showAttention(kind: AttentionKind, sessionId: string | undefined): void
 }
 
 function createWindow(): void {
-	const b = validBounds(readJsonFile<unknown>(windowFile, undefined));
+	const saved = readJsonFile<unknown>(windowFile, undefined);
+	const b = validBounds(saved);
+	const chrome = CHROME[savedTheme(saved)];
 	window = new BrowserWindow({
 		width: b?.width ?? 1280,
 		height: b?.height ?? 820,
@@ -174,7 +208,7 @@ function createWindow(): void {
 		y: b?.y,
 		minWidth: 720,
 		minHeight: 520,
-		backgroundColor: '#111114',
+		backgroundColor: chrome.color,
 		title: APP_NAME,
 		autoHideMenuBar: true,
 		// No native strip: the page's own header is the title bar and the system's window buttons sit
@@ -182,7 +216,7 @@ function createWindow(): void {
 		titleBarStyle: 'hidden',
 		...(process.platform === 'darwin'
 			? { trafficLightPosition: { x: 18, y: 16 } }
-			: { titleBarOverlay: { color: '#111114', symbolColor: '#a4a4ae', height: 48 } }),
+			: { titleBarOverlay: { ...chrome } }),
 		webPreferences: {
 			preload: path.join(__dirname, 'preload.js'),
 			contextIsolation: true,
@@ -193,6 +227,9 @@ function createWindow(): void {
 	});
 	if (b?.maximized) {
 		window.maximize();
+	}
+	if (b?.fullscreen) {
+		window.setFullScreen(true);
 	}
 	// Nothing the page does may navigate the window away or open another one; links go to the browser.
 	window.webContents.setWindowOpenHandler(({ url }) => {
@@ -239,8 +276,10 @@ function createWindow(): void {
 	window.on('close', () => {
 		if (window && !window.isDestroyed() && !window.isMinimized()) {
 			const maximized = window.isMaximized();
+			const fullscreen = window.isFullScreen();
 			const prior = readJsonFile<WindowBounds | undefined>(windowFile, undefined);
-			writeJsonFile(windowFile, { ...(maximized ? prior : window.getBounds()), maximized });
+			// A maximized or full-screen window reports the screen's size, not the one to come back to: keep the earlier bounds.
+			writeJsonFile(windowFile, { ...(maximized || fullscreen ? prior : window.getBounds()), maximized, fullscreen, theme: prior?.theme });
 		}
 	});
 	// Stops the taskbar flash a notification started once the user is back.
@@ -318,14 +357,15 @@ if (!app.requestSingleInstanceLock()) {
 			const media = details as { requestingUrl?: string; mediaType?: string };
 			return allowsMicrophone({ permission, url: media.requestingUrl, mediaTypes: media.mediaType ? [media.mediaType] : [], voiceOn: controller.voiceEnabled(), assetOrigin: ASSET_ORIGIN });
 		});
+		const useKeychain = await keychainAvailable(safeStorage);
 		controller = new Controller({
 			appRoot,
 			userDataDir,
 			uriScheme: SCHEME,
 			appVersion: app.getVersion(),
 			platform: process.platform,
-			secureStorage: keychainAvailable(safeStorage),
-			codec: createSecretCodec({ userDataDir, safeStorage, log: (level, ...parts) => logMain(level, ...parts) }),
+			secureStorage: useKeychain,
+			codec: createSecretCodec({ userDataDir, safeStorage, useKeychain, log: (level, ...parts) => logMain(level, ...parts) }),
 			send: (channel, payload) => { if (window && !window.isDestroyed()) { window.webContents.send(channel, payload); } },
 			openExternal: async url => { await shell.openExternal(url); return true; },
 			readClipboard: async () => clipboard.readText(),
@@ -378,19 +418,25 @@ if (!app.requestSingleInstanceLock()) {
 			},
 		}, extension, prepareViewHtml);
 
-		ipcMain.on('renderer:ready', () => controller.rendererIsReady());
+		/** Only the app's own pages may call the main process; a frame showing anything else is ignored. */
+		const trusted = (e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean => (e.senderFrame?.url ?? '').startsWith(`${ASSET_SCHEME}://app/shell/`);
+		ipcMain.on('renderer:ready', e => { if (trusted(e)) { controller.rendererIsReady(); } });
 		// The window buttons take the page's header colour; only the two theme names are accepted.
-		ipcMain.on('window:chrome', (_e, theme: unknown) => {
-			if (process.platform === 'darwin' || !window || window.isDestroyed()) { return; }
-			const light = theme === 'light';
-			try { window.setTitleBarOverlay({ color: light ? '#f3f3f6' : '#111114', symbolColor: light ? '#55555f' : '#a4a4ae', height: 48 }); } catch { /* overlay not available */ }
+		ipcMain.on('window:chrome', (e, theme: unknown) => {
+			if (!trusted(e)) { return; }
+			if (!window || window.isDestroyed()) { return; }
+			const name = theme === 'light' ? 'light' : 'dark';
+			try { window.setTitleBarOverlay({ ...CHROME[name] }); } catch { /* overlay not available */ }
+			const prior = readJsonFile<Record<string, unknown> | undefined>(windowFile, undefined);
+			if (prior?.theme !== name) { writeJsonFile(windowFile, { ...prior, theme: name }); }
 		});
-		ipcMain.on('view:message', (_e, view, message) => { void controller.handleCall('sendToView', [view, message]); });
-		ipcMain.on('ui:response', (_e, id, value) => { void controller.handleCall('respond', [id, value]); });
-		ipcMain.handle('app:command', (_e, id: string, ...args: unknown[]) => controller.handleCall('command', [id, ...args]));
-		ipcMain.handle('file:read', (_e, file: string) => controller.handleCall('readFile', [file]));
-		ipcMain.handle('file:write', (_e, file: string, text: string) => controller.handleCall('writeFile', [file, text]));
-		ipcMain.handle('dialog:open', (_e, opts) => controller.handleCall('openDialog', [opts]));
+		ipcMain.on('view:message', (e, view, message) => { if (trusted(e)) { void controller.handleCall('sendToView', [view, message]); } });
+		ipcMain.on('ui:response', (e, id, value) => { if (trusted(e)) { void controller.handleCall('respond', [id, value]); } });
+		const refuse = (): never => { throw new Error('Not allowed from this frame.'); };
+		ipcMain.handle('app:command', (e, id: string, ...args: unknown[]) => trusted(e) ? controller.handleCall('command', [id, ...args]) : refuse());
+		ipcMain.handle('file:read', (e, file: string) => trusted(e) ? controller.handleCall('readFile', [file]) : refuse());
+		ipcMain.handle('file:write', (e, file: string, text: string) => trusted(e) ? controller.handleCall('writeFile', [file, text]) : refuse());
+		ipcMain.handle('dialog:open', (e, opts) => trusted(e) ? controller.handleCall('openDialog', [opts]) : refuse());
 
 		registerAssetProtocol();
 		const nav = (view: string) => window?.webContents.send('app:navigate', { view });
@@ -436,6 +482,6 @@ if (!app.requestSingleInstanceLock()) {
 		}
 		e.preventDefault();
 		closing = true;
-		void controller.shutdown().finally(() => app.quit());
+		void shutdownWithin(SHUTDOWN_MS).then(() => app.quit(), () => app.exit(0)).finally(() => setTimeout(() => app.exit(0), 3000).unref());
 	});
 }

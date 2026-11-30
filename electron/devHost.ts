@@ -17,7 +17,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { Controller } from '../host/controller';
 import { ASSET_ORIGIN } from '../host/vscode';
 import { MISSING_PAGE, PAGE_HEADERS } from '../host/pages';
-import { createSecretCodec } from './secrets';
+import { createSecretCodec, keychainAvailable } from './secrets';
 import { prepareViewHtml } from './viewHtml';
 import * as extension from '../src/extension';
 import { UpdateService, UpdaterBackend } from '../host/updater';
@@ -30,7 +30,7 @@ const MIME: Record<string, string> = { '.html': 'text/html', '.js': 'text/javasc
 let socket: WebSocket | undefined;
 const key = crypto.randomBytes(32);
 
-type Codec = { encrypt(plain: string): Buffer; decrypt(data: Buffer): string };
+type Codec = { encrypt(plain: string): Buffer | Promise<Buffer>; decrypt(data: Buffer): string | Promise<string> };
 const throwaway: Codec = {
 	encrypt: plain => { const iv = crypto.randomBytes(12); const c = crypto.createCipheriv('aes-256-gcm', key, iv); const b = Buffer.concat([c.update(plain, 'utf8'), c.final()]); return Buffer.concat([iv, c.getAuthTag(), b]); },
 	decrypt: data => { const d = crypto.createDecipheriv('aes-256-gcm', key, data.subarray(0, 12)); d.setAuthTag(data.subarray(12, 28)); return Buffer.concat([d.update(data.subarray(28)), d.final()]).toString('utf8'); },
@@ -49,7 +49,7 @@ const appCodecReady: Promise<void> = process.env.MJ_APP_KEYS === '1' && process.
 		const { app, safeStorage } = await import('electron');
 		app.setName('Stormcoder');
 		await app.whenReady();
-		appCodec = createSecretCodec({ userDataDir, safeStorage, log: (level, ...parts) => console.error(level, ...parts) });
+		appCodec = createSecretCodec({ userDataDir, safeStorage, useKeychain: await keychainAvailable(safeStorage), log: (level, ...parts) => console.error(level, ...parts) });
 	})()
 	: Promise.resolve();
 

@@ -66,6 +66,8 @@ declare const StormPrompts: {
 		container: { appendChild(node: any): void };
 		post: (message: any) => void;
 		scroll?: () => void;
+		activeSessionId?: () => string;
+		focusComposer?: () => void;
 	}): {
 		render(request: StormPromptRequest): any;
 		track(request: StormPromptRequest): void;

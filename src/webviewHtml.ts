@@ -199,7 +199,7 @@ export const CHAT_APP_HTML = `
 			<div id="historyList"></div>
 		</section>
 
-		<main id="messages"></main>
+		<main id="messages" role="log" aria-live="polite" aria-relevant="additions" aria-label="Conversation"></main>
 
 		<footer id="composer">
 			<div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="Slash commands"></div>
@@ -210,7 +210,7 @@ export const CHAT_APP_HTML = `
 				<div id="queueChips" class="queue-chips hidden"></div>
 				<div id="imageChips" class="image-chips hidden"></div>
 				<div class="composer-input-row">
-					<textarea id="input" rows="1" placeholder="Ask anything… (Enter to send, Shift+Enter for newline)"></textarea>
+					<textarea id="input" rows="1" aria-label="Message" aria-controls="slashMenu mentionMenu" placeholder="Ask anything… (Enter to send, Shift+Enter for newline)"></textarea>
 					<button id="sendButton" class="send-button" title="Send">
 						<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2 2l12 6-12 6 3-6-3-6z"/></svg>
 					</button>

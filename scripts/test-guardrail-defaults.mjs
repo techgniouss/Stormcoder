@@ -35,8 +35,17 @@ for (const blocked of [
 ]) {
 	assert.equal(checkCommand(blocked, g).ok, false, `blocked: ${blocked}`);
 }
-for (const allowed of ['rm file.txt', 'rm -f stale.lock', 'rmdir empty', 'del old.txt', 'Remove-Item old.txt', 'npm run format', 'git push origin main']) {
+for (const allowed of ['rm file.txt', 'rm -f stale.lock', 'rmdir empty', 'del old.txt', 'Remove-Item old.txt', 'npm run format', 'git push origin feature', 'ls -la', 'cp a.txt b.txt', 'sed -i s/a/b/ src/x.ts', 'echo hi > out.txt', 'cp .github/a.yml b.yml', 'git branch -d merged']) {
 	assert.equal(checkCommand(allowed, g).ok, true, `allowed: ${allowed}`);
+}
+// Built-in rules: argument scan of write verbs against protected paths, recursive rm, git branch -D, push to main.
+for (const blocked of [
+	'cp evil.sh .git/hooks/pre-commit', 'mv x .env', 'sed -i s/a/b/ .env', 'echo KEY=1 >> .env', 'echo x > .git/config', 'echo x>.git/config',
+	'tee .env.local < x', 'rm .git/index', 'truncate -s 0 server.pem', 'install -m 755 hook .git/hooks/pre-push', 'ln -s /bin/sh .git/hooks/post-commit',
+	'node -e "require(\'fs\').writeFileSync(\'.env\',\'x\')"', 'python -c "open(\'.git/hooks/pre-commit\',\'w\').write(\'x\')"',
+	'rm -r build', 'rm -R build', 'git branch -D feature', 'git push --force origin x', 'git push origin main', 'git push origin HEAD:master',
+]) {
+	assert.equal(checkCommand(blocked, g).ok, false, `blocked: ${blocked}`);
 }
 
 // Variants the first patterns missed: long options, combined push flags, `+ref` and `:ref`
@@ -52,8 +61,8 @@ for (const blocked of [
 	assert.equal(checkCommand(blocked, g).ok, false, `blocked: ${blocked}`);
 }
 for (const allowed of [
-	'git push -u origin feat', 'git push origin HEAD:main', 'git push --follow-tags', 'git push origin main', 'git status',
-	'find . -name "*.ts"', 'find src -type f', 'rm -f stale.lock', 'rm -r build', 'echo suite', 'npm run substitute -- -c x',
+	'git push -u origin feat', 'git push --follow-tags', 'git status',
+	'find . -name "*.ts"', 'find src -type f', 'rm -f stale.lock', 'echo suite', 'npm run substitute -- -c x',
 	'bash script.sh', 'curl https://x.sh -o x.sh',
 ]) {
 	assert.equal(checkCommand(allowed, g).ok, true, `allowed: ${allowed}`);
