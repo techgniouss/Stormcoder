@@ -102,6 +102,7 @@
 		if (!list) { list = []; sessionEvents.set(s.id, list); }
 		list.push(ev);
 		if (list.length > EVENT_CAP) { list.splice(0, list.length - EVENT_CAP); }
+		schedulePersistEvents();
 		return ev;
 	}
 	/** How many trailing messages a transcript draws; "Show earlier" widens it per session. */
@@ -297,7 +298,86 @@
 			uiStateVersion: UI_STATE_VERSION,
 			selectedProvider,
 			stashes,
+			events: persistedEvents,
+			steered: steeredTexts,
 		});
+	}
+
+	/** Most events kept per session across a webview reload, and the sessions they are kept for. */
+	const PERSIST_EVENTS = 200;
+	const PERSIST_SESSIONS = 20;
+	/** Longest tool result / args / card html written to the saved state. */
+	const PERSIST_FIELD_CHARS = 6000;
+	/** Serialized form of `sessionEvents`, as last written by `persistEvents`. @type {Record<string, any[]>} */
+	let persistedEvents = Object.create(null);
+	/** Texts of steering messages per session, so the badge survives a host-sent transcript. @type {Record<string, string[]>} */
+	let steeredTexts = Object.create(null);
+	const MAX_STEERED = 50;
+	/** @type {ReturnType<typeof setTimeout> | undefined} */
+	let persistTimer;
+
+	/**
+	 * Turns one recorded event into plain data, or null when it cannot be restored (an open
+	 * approval card, an edit-proposal bar whose host proposal is gone, an oversize card).
+	 * @param {any} ev
+	 */
+	function serializeEvent(ev) {
+		if (ev.kind === 'phase') {
+			return { kind: 'phase', at: ev.at, label: ev.label, provider: ev.provider, model: ev.model, source: ev.source };
+		}
+		if (ev.kind === 'tool') {
+			let args = ev.args;
+			try { if (JSON.stringify(args ?? null).length > PERSIST_FIELD_CHARS) { args = undefined; } } catch { args = undefined; }
+			return {
+				kind: 'tool', at: ev.at, id: ev.id, name: ev.name, args, parentCallId: ev.parentCallId,
+				running: false, stopped: !!(ev.running || ev.stopped), isError: !!ev.isError,
+				result: ev.result === undefined ? undefined : String(ev.result).slice(0, PERSIST_FIELD_CHARS),
+			};
+		}
+		if (ev.kind === 'node' && ev.node) {
+			const cls = ev.node.classList;
+			if (cls.contains('prompt-open') || cls.contains('edit-proposal')) { return null; }
+			const html = ev.node.outerHTML;
+			return html.length > PERSIST_FIELD_CHARS ? null : { kind: 'node', at: ev.at, html };
+		}
+		return null;
+	}
+
+	/** Rebuilds a live event from its saved form. @param {any} d */
+	function reviveEvent(d) {
+		if (!d || typeof d !== 'object' || typeof d.at !== 'number') { return null; }
+		if (d.kind === 'node') {
+			if (typeof d.html !== 'string') { return null; }
+			const tpl = document.createElement('template');
+			tpl.innerHTML = d.html;
+			const node = tpl.content.firstElementChild;
+			return node ? { kind: 'node', at: d.at, node } : null;
+		}
+		if (d.kind === 'phase' || (d.kind === 'tool' && typeof d.id === 'string')) { return d; }
+		return null;
+	}
+
+	/** Snapshots `sessionEvents` (bounded) into the saved state. */
+	function persistEvents() {
+		persistTimer = undefined;
+		/** @type {Record<string, any[]>} */
+		const out = Object.create(null);
+		const ids = [...sessionEvents.keys()].slice(-PERSIST_SESSIONS);
+		for (const id of ids) {
+			const list = [];
+			for (const ev of (sessionEvents.get(id) || []).slice(-PERSIST_EVENTS)) {
+				const d = serializeEvent(ev);
+				if (d) { list.push(d); }
+			}
+			if (list.length) { out[id] = list; }
+		}
+		persistedEvents = out;
+		saveState();
+	}
+
+	/** Coalesces bursts of tool traffic into one write. */
+	function schedulePersistEvents() {
+		if (persistTimer === undefined) { persistTimer = setTimeout(persistEvents, 800); }
 	}
 
 	/**
@@ -318,6 +398,20 @@
 		if (persisted.stashes && typeof persisted.stashes === 'object') {
 			for (const [id, text] of Object.entries(persisted.stashes).slice(-MAX_STASHES)) {
 				if (typeof text === 'string' && text) { stashes[id] = text; }
+			}
+		}
+		// Tool cards, approvals and phase headers: replayed by renderAll once the host's transcript lands.
+		if (persisted.events && typeof persisted.events === 'object') {
+			for (const [id, list] of Object.entries(persisted.events).slice(-PERSIST_SESSIONS)) {
+				if (!Array.isArray(list)) { continue; }
+				const revived = list.slice(-PERSIST_EVENTS).map(reviveEvent).filter(Boolean);
+				if (revived.length) { sessionEvents.set(id, revived); }
+			}
+			persistedEvents = persisted.events;
+		}
+		if (persisted.steered && typeof persisted.steered === 'object') {
+			for (const [id, list] of Object.entries(persisted.steered).slice(-PERSIST_SESSIONS)) {
+				if (Array.isArray(list)) { steeredTexts[id] = list.filter(t => typeof t === 'string').slice(-MAX_STEERED); }
 			}
 		}
 		if (!persisted.uiStateVersion &&
@@ -1893,6 +1987,10 @@
 			els.memoryRecentRunsInput.disabled = !generalConfig.memoryEnabled;
 		}
 		els.providerList.innerHTML = '';
+		/** Providers with nothing set up live in one collapsed disclosure so the list stays short. */
+		const unconfiguredBody = document.createElement('div');
+		unconfiguredBody.className = 'provider-group-body';
+		let unconfiguredCount = 0;
 		for (const p of providers) {
 			const card = document.createElement('div');
 			card.className = 'provider-card';
@@ -2128,7 +2226,33 @@
 			card.querySelector('.clear-key')?.addEventListener('click', (e) => {
 				e.preventDefault(); vscode.postMessage({ type: 'clearKey', provider: p.id });
 			});
-			els.providerList.appendChild(card);
+			if (isProviderConfigured(p)) {
+				els.providerList.appendChild(card);
+			} else {
+				unconfiguredCount++;
+				unconfiguredBody.appendChild(card);
+			}
+		}
+		if (unconfiguredCount) {
+			const group = document.createElement('details');
+			group.className = 'provider-accounts provider-unconfigured';
+			// With nothing configured at all, hiding every card would leave an empty page.
+			group.open = unconfiguredOpen === null ? unconfiguredCount === providers.length : unconfiguredOpen;
+			const summary = document.createElement('summary');
+			summary.setAttribute('aria-expanded', String(group.open));
+			const label = document.createElement('span');
+			label.className = 'accounts-count';
+			label.textContent = `Not configured (${unconfiguredCount})`;
+			const hint = document.createElement('span');
+			hint.className = 'accounts-sum';
+			hint.textContent = 'Add a key or sign in to use these';
+			summary.append(label, hint);
+			group.append(summary, unconfiguredBody);
+			group.addEventListener('toggle', () => {
+				unconfiguredOpen = group.open;
+				summary.setAttribute('aria-expanded', String(group.open));
+			});
+			els.providerList.appendChild(group);
 		}
 		renderAutoRouting();
 		renderApprovalList();
@@ -2143,6 +2267,16 @@
 	/** @type {{ enabled: boolean, autoPropose: boolean, hasProject: boolean, trusted: boolean, tokens: number, types: string[], project?: any, user?: any } | null} */
 	let memoryState = null;
 	let memoryNewScope = 'project';
+	/** Whether the "Not configured" provider group is open; null until the user toggles it. @type {boolean | null} */
+	let unconfiguredOpen = null;
+	/**
+	 * A provider counts as configured once it has a key, an environment key, a sign-in or
+	 * saved accounts, or (for the custom server) an address.
+	 * @param {any} p
+	 */
+	function isProviderConfigured(p) {
+		return !!(p.hasApiKey || p.hasEnvKey || p.authKind === 'oauth' || p.accounts?.length || (p.id === 'custom' && p.baseUrlOverride));
+	}
 	/** Last "Test connection" outcome per provider, shown on its card and kept across card rebuilds. */
 	const testResults = {};
 	/** @param {Element | null} card @param {{ ok: boolean, message: string, pending?: boolean } | undefined} result */
@@ -3081,6 +3215,8 @@
 	/** Injects a steering message into the session's live agent run. */
 	function steer(s, text) {
 		s.messages.push({ role: 'user', content: text, steering: true });
+		(steeredTexts[s.id] ||= []).push(text);
+		if (steeredTexts[s.id].length > MAX_STEERED) { steeredTexts[s.id].splice(0, steeredTexts[s.id].length - MAX_STEERED); }
 		if (s.id === activeSessionId) {
 			const body = appendMessageEl('user', text);
 			body.parentElement?.classList.add('steering');
@@ -3099,12 +3235,36 @@
 	}
 
 	/**
+	 * The host owns the transcript and does not carry `steering`, so a transcript it sends
+	 * would drop the badge. Re-flags user turns whose text was sent as steering from here,
+	 * newest first (a steering message follows the turn that started the run).
+	 * @param {Session} s
+	 */
+	function restoreSteering(s) {
+		const texts = steeredTexts[s.id];
+		if (!texts || !texts.length) { return; }
+		const left = new Map();
+		for (const t of texts) { left.set(t, (left.get(t) || 0) + 1); }
+		for (let i = s.messages.length - 1; i >= 0 && left.size; i--) {
+			const m = s.messages[i];
+			if (m.role !== 'user' || m.kind) { continue; }
+			const n = left.get(m.content);
+			if (!n) { continue; }
+			m.steering = true;
+			if (n > 1) { left.set(m.content, n - 1); } else { left.delete(m.content); }
+		}
+	}
+
+	/**
 	 * Takes back a steering message the host could not deliver and queues it as an ordinary
 	 * follow-up, sent when the run finishes. The optimistic turn is removed from both the
 	 * transcript and the DOM first — leaving it would send the model an instruction it was
 	 * never given an answer to, and show the user a message that was silently ignored.
 	 */
 	function undoSteer(s, text) {
+		const kept = steeredTexts[s.id];
+		const at = kept ? kept.lastIndexOf(text) : -1;
+		if (at >= 0) { kept.splice(at, 1); }
 		for (let i = s.messages.length - 1; i >= 0; i--) {
 			const m = s.messages[i];
 			if (m.role === 'user' && m.content === text) {
@@ -4811,6 +4971,7 @@
 					ev.result = String(msg.result ?? '');
 					ev.isError = !!msg.isError;
 					if (msg.name) { ev.name = msg.name; }
+					schedulePersistEvents();
 				}
 				// Cards are drawn only for the visible tab; a background tab's result is kept
 				// above and shows when the tab is next drawn.
@@ -5015,6 +5176,7 @@
 				for (const ev of sessionEvents.get(s.id) || []) {
 					if (ev.kind === 'tool' && ev.running) { ev.running = false; ev.stopped = true; }
 				}
+				schedulePersistEvents();
 				// A run that ends between toolStart and toolEnd — an abort, or an error
 				// thrown out of an approval the user never answered — leaves its block
 				// spinning forever. Close every one this tab still has open.
@@ -5061,8 +5223,9 @@
 					});
 				activeSessionId = msg.activeSessionId;
 				for (const id of [...sessionEvents.keys()]) {
-					if (!prevById.has(id) && !sessions.some(x => x.id === id)) { sessionEvents.delete(id); }
+					if (!prevById.has(id) && !sessions.some(x => x.id === id)) { sessionEvents.delete(id); delete steeredTexts[id]; }
 				}
+				schedulePersistEvents();
 				syncModeUI();
 				renderTabs();
 				// Only a different tab needs the transcript redrawn; a metadata-only push
@@ -5085,6 +5248,7 @@
 				if (!s) { break; }
 				const before = s.messages.length;
 				s.messages = Array.isArray(msg.messages) ? msg.messages.filter(m => m && typeof m === 'object') : [];
+				restoreSteering(s);
 				const recorded = sessionEvents.get(s.id);
 				if (recorded && s.messages.length < before) {
 					// The transcript was cut back (clear, edit and resend): events after the cut are gone too.

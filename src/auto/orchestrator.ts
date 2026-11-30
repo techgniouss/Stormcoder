@@ -69,6 +69,34 @@ const QUESTION_START = /^(why|what|how|where|when|which|who|does|did|is|are|was|
 /** A polite request for a change, which is work even when phrased as a question. */
 const REQUEST_START = /^(please|can|could|would|will|should|do|go ahead|let's|lets)\b/i;
 
+/** A letter from any script other than Latin (CJK, Devanagari, Cyrillic, Arabic, ...). */
+const NON_LATIN_LETTER = /(?![\p{Script=Latin}])\p{L}/u;
+
+/**
+ * Common English function words and request verbs. At least one must appear in a message
+ * for the English-keyword triage (BIG_WORK, MULTI_ASK, QUESTION_START) to be trusted.
+ */
+const ENGLISH_HINT = /\b(the|this|that|these|those|to|is|are|be|my|your|it|its|of|for|with|at|from|into|and|or|not|fix|rename|change|remove|delete|update|show|move|why|what|how|where|when|which|who|yes|ok|okay|continue|go|please|can|could|would|should|you|we)\b/i;
+// Words shared with other languages are left out on purpose (a, an, no, me, in, on, was, do, i).
+
+/** Several sentences: terminator (Latin, CJK, Devanagari, Arabic, Armenian) followed by more text. */
+const SENTENCE_BREAK = /[.!?。！？।؟]+["')\]」]*(?:\s+\S|[。！？]\S)/u;
+
+/** Code fences, or two or more file-like paths: signs of a multi-file job in any language. */
+const CODE_OR_PATHS = /```|(?:[\w.-]+[\\/]){1,}[\w.-]+\.\w+[\s\S]*(?:[\w.-]+[\\/]){1,}[\w.-]+\.\w+/;
+
+/**
+ * Whether the message is plausibly English. The triage keyword lists are English only, so for
+ * any other language they prove nothing: no BIG_WORK hit does not mean the request is small.
+ * Language-independent heuristic, no model call: a letter from a non-Latin script means not
+ * English, and Latin-script text (Spanish, German, French, ...) is English only if it carries
+ * at least one common English word. Wrong in the safe direction: terse English with no such
+ * word ("fix typo") merely plans, whereas a foreign big job is never called simple.
+ */
+export function looksEnglish(text: string): boolean {
+	return !NON_LATIN_LETTER.test(text) && ENGLISH_HINT.test(text);
+}
+
 /** What {@link isSimpleRequest} needs to know beyond the message itself. */
 export interface TriageContext {
 	/** Editor or file context text was attached to the request. */
@@ -110,6 +138,16 @@ export function isSimpleRequest(text: string, ctx: TriageContext = {}): boolean 
 		return false;
 	}
 	if (ctx.hasContext || ctx.hasImages || looksLikePlan(ctx.previousAssistant)) {
+		return false;
+	}
+	// Language-independent signals first: they hold whatever language the request is in.
+	if (CODE_OR_PATHS.test(t) || SENTENCE_BREAK.test(t)) {
+		return false;
+	}
+	// The keyword checks below are English only. A message that does not look English cannot be
+	// vouched for by them, so it plans (the safe default: a plan costs a call, a misjudged big
+	// job costs an unplanned, unreviewed change).
+	if (!looksEnglish(t)) {
 		return false;
 	}
 	if (isQuestionOnly(t)) {

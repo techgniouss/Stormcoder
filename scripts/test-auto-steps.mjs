@@ -10,7 +10,7 @@ const vscodeStub = {
 const load = Module._load;
 Module._load = (request, parent, isMain) => request === 'vscode' ? vscodeStub : load(request, parent, isMain);
 
-const { extractSteps, recordChangeStart, recordChangeEnd, isSimpleRequest, isQuestionOnly, reviewVerdictIsIssues } = await import(new URL('../out/auto/orchestrator.js', import.meta.url));
+const { extractSteps, recordChangeStart, recordChangeEnd, isSimpleRequest, isQuestionOnly, looksEnglish, reviewVerdictIsIssues } = await import(new URL('../out/auto/orchestrator.js', import.meta.url));
 
 // Only top-level numbered items; indented sub-items and a Risks list are not steps.
 assert.deepStrictEqual(extractSteps([
@@ -57,6 +57,32 @@ assert.equal(isSimpleRequest('rename the foo button label to Save', { previousAs
 assert.equal(isQuestionOnly('why does the build fail?'), true);
 assert.equal(isQuestionOnly('can you fix the build?'), false);
 assert.equal(isSimpleRequest('why does the build fail?'), true);
+// Triage is language-robust without a model call: English keyword lists prove nothing for other
+// languages, so non-English text plans (never "simple") and multi-part signals are language-free.
+for (const foreign of [
+	'Crea una aplicación de inicio de sesión', // Spanish
+	'Cambia el nombre del botón a Guardar', // Spanish, small but not English
+	'Erstelle eine Datenbank für die Benutzer', // German
+	'Benenne die Schaltfläche in Speichern um', // German
+	'लॉगिन पेज बनाओ', // Hindi
+	'बटन का नाम बदलकर सेव करो', // Hindi
+	'创建一个登录页面', // Chinese
+	'把按钮重命名为保存', // Chinese
+	'ログインページを作成して', // Japanese
+	'Создай страницу входа', // Russian
+	'أنشئ صفحة تسجيل الدخول', // Arabic
+]) {
+	assert.equal(isSimpleRequest(foreign), false, foreign);
+}
+assert.equal(looksEnglish('rename the foo button label to Save'), true);
+assert.equal(looksEnglish('把按钮重命名为保存'), false);
+assert.equal(looksEnglish('Cambia el nombre del botón'), false);
+// Language-independent signals: several sentences, code fences, or several paths plan even in English.
+assert.equal(isSimpleRequest('rename the button. then fix the label'), false);
+assert.equal(isSimpleRequest('rename it to Save。再改标签'), false);
+assert.equal(isSimpleRequest('fix this: ```js\nx\n```'), false);
+assert.equal(isSimpleRequest('rename src/a/foo.ts to src/b/bar.ts'), false);
+assert.equal(isSimpleRequest('rename foo.ts to bar'), true);
 // Verdict parsing tolerates case and markup, and only reads the last lines.
 assert.equal(reviewVerdictIsIssues('x\n**Verdict: Issues**'), true);
 assert.equal(reviewVerdictIsIssues('x\nVERDICT - PASS'), false);

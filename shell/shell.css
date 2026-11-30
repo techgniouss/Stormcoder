@@ -191,7 +191,10 @@ kbd {
 .btn:active { transform: scale(.96); }
 .btn-primary { background: var(--accent-fill); color: var(--accent-ink); border-color: transparent; font-weight: 600; box-shadow: 0 4px 16px var(--glow); } /* taste-skill-ignore: accent glow on the primary action */
 .btn-primary:hover { color: var(--accent-ink); background: var(--accent-fill); filter: brightness(1.08); box-shadow: 0 6px 22px var(--accent-line); } /* taste-skill-ignore: accent glow on the primary action */
-.btn[disabled] { opacity: .45; cursor: default; }
+.btn[disabled], .btn:disabled { opacity: .45; cursor: default; }
+.btn[disabled]:hover, .btn:disabled:hover { color: var(--text-2); background: var(--panel); filter: none; }
+.btn[disabled]:active, .btn:disabled:active { transform: none; }
+.btn-primary[disabled]:hover, .btn-primary:disabled:hover { color: var(--accent-ink); background: var(--accent-fill); box-shadow: 0 4px 16px var(--glow); } /* taste-skill-ignore: accent glow on the primary action */
 
 .editor-card { width: min(940px, calc(100vw - 32px)); height: 76vh; margin-top: 6vh; display: flex; flex-direction: column; overflow: hidden; }
 .editor-head { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--rule); }
@@ -292,6 +295,8 @@ kbd {
 @media (pointer: coarse), (max-width: 520px) {
 	.progress-cancel, .update-pill, .usage-period { min-height: var(--touch); }
 	.toast .btn { height: var(--touch); }
+	.ch-tab, .ch-row, .ch-seg button, .ch-more, .ch-link, .ch-git .btn { min-height: var(--touch); }
+	.ch-check { width: 18px; height: 18px; }
 }
 @media (forced-colors: active) {
 	.rail-btn[aria-current="page"], #paletteList li[aria-selected="true"] { outline: 2px solid Highlight; outline-offset: -2px; forced-color-adjust: none; color: HighlightText; background: Highlight; }

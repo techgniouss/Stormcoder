@@ -25,6 +25,10 @@ const GREETINGS = new Set([
 	'who are you', 'what is your name', 'whats your name',
 	'what can you do', 'what do you do',
 	'are you there', 'you there', 'are you working', 'still there',
+	// Latin-script greetings in other languages. Non-Latin scripts normalize to nothing and
+	// so never match, which is the safe direction (the turn is simply treated as a request).
+	'hola', 'buenos dias', 'buenas tardes', 'buenas noches', 'adios', 'bonjour', 'bonsoir', 'salut', 'au revoir',
+	'hallo', 'guten tag', 'guten morgen', 'tschuss', 'ciao', 'buongiorno', 'ola', 'namaste', 'merhaba',
 ]);
 
 /** Thanks and approvals. Conversational, but one of them may be answering a question. */
@@ -34,6 +38,8 @@ const ACKNOWLEDGEMENTS = new Set([
 	'ok', 'okay', 'k', 'cool', 'nice', 'great', 'awesome', 'perfect', 'excellent',
 	'got it', 'understood', 'sounds good', 'makes sense', 'fair enough',
 	'no worries', 'no problem', 'np', 'never mind', 'nevermind', 'nvm',
+	'gracias', 'muchas gracias', 'merci', 'merci beaucoup', 'danke', 'danke schon', 'vielen dank',
+	'grazie', 'obrigado', 'obrigada', 'dhanyavad', 'shukriya', 'tesekkurler', 'vale', 'gut', 'bien', 'molto bene',
 ]);
 
 /** Vocatives and politeness that may trail any of the above without changing it. */
@@ -52,6 +58,8 @@ const MAX_LENGTH = 64;
 function normalize(text: string): string {
 	return text
 		.toLowerCase()
+		.normalize('NFD')
+		.replace(/[̀-ͯ]/g, '')
 		.replace(/[’‘'`]/g, '')
 		.replace(/[^a-z0-9\s]/g, ' ')
 		.replace(/\s+/g, ' ')

@@ -368,7 +368,14 @@
 
 	window.addEventListener('stormcoder-nav', e => {
 		const d = e.detail || {};
-		if (d.theme) { document.documentElement.dataset.theme = d.theme; }
+		if (d.theme && document.documentElement.dataset.theme !== d.theme) {
+			const root = document.documentElement;
+			// Suspend transitions for the switch so every surface changes in the same frame.
+			root.classList.add('theme-switching');
+			root.dataset.theme = d.theme;
+			requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('theme-switching')));
+			setTimeout(() => root.classList.remove('theme-switching'), 150);
+		}
 		if (settingsWindow && d.area) { showArea(d.area); }
 		if (!settingsWindow && d.to) {
 			const history = document.getElementById('historyPanel');

@@ -104,10 +104,15 @@
 
 	function setTheme(next) {
 		theme = next === 'light' ? 'light' : 'dark';
-		document.documentElement.dataset.theme = theme;
-		try { localStorage.setItem('sc-theme', theme); } catch (e) { /* storage unavailable */ }
-		if (api.setChrome) { api.setChrome(theme); }
+		const root = document.documentElement;
+		root.classList.add('theme-switching');
+		// Tell the frames first so they repaint in the same frame as the shell, then flip the shell.
 		for (const view of Object.keys(frames)) { navFrame(view, { theme: theme }); }
+		root.dataset.theme = theme;
+		if (api.setChrome) { api.setChrome(theme); }
+		try { localStorage.setItem('sc-theme', theme); } catch (e) { /* storage unavailable */ }
+		requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('theme-switching')));
+		setTimeout(() => root.classList.remove('theme-switching'), 150);
 	}
 	window.__setTheme = setTheme;
 	$('themeBtn').addEventListener('click', () => setTheme(theme === 'light' ? 'dark' : 'light'));

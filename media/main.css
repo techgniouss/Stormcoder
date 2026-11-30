@@ -895,6 +895,11 @@ body.settings-window #settingsPanel {
 	margin-bottom: 8px;
 }
 .provider-title { margin-bottom: 6px; }
+/* "Not configured (N)" disclosure: borrows the saved-accounts summary look from shell/theme.css. */
+.provider-unconfigured { margin-bottom: 8px; }
+.provider-unconfigured > summary { color: var(--text-2, inherit); }
+.provider-unconfigured > summary .accounts-sum { color: var(--muted, inherit); }
+.provider-unconfigured > .provider-group-body { padding-top: 8px; }
 .provider-title .ok { color: var(--vscode-testing-iconPassed, #3fb950); font-size: 0.85em; }
 .provider-title .warn { color: var(--vscode-editorWarning-foreground, #d29922); font-size: 0.85em; }
 .provider-title .tag {
