@@ -1713,12 +1713,29 @@
 		autoOpt.value = AUTO_PROVIDER;
 		autoOpt.textContent = 'Auto';
 		els.providerSelect.appendChild(autoOpt);
-		for (const p of providers) {
-			const opt = document.createElement('option');
-			opt.value = p.id;
-			opt.textContent = p.label + (p.requiresApiKey && !p.hasApiKey ? ' (no key)' : '');
-			els.providerSelect.appendChild(opt);
-		}
+		const needsKey = p => p.requiresApiKey && !p.hasApiKey;
+		const ready = providers.filter(p => !needsKey(p));
+		const locked = providers.filter(needsKey);
+		/** Ready providers first; ones missing a key sit in their own group, tagged with a badge. */
+		const addGroup = (label, list) => {
+			if (!list.length) { return; }
+			/** @type {HTMLElement} */
+			let parent = els.providerSelect;
+			if (ready.length && locked.length) {
+				const group = document.createElement('optgroup');
+				group.label = label;
+				els.providerSelect.appendChild(group);
+				parent = group;
+			}
+			for (const p of list) {
+				const opt = document.createElement('option');
+				opt.value = p.id;
+				opt.textContent = p.label + (needsKey(p) ? ' · needs key' : '');
+				parent.appendChild(opt);
+			}
+		};
+		addGroup('Ready', ready);
+		addGroup('Needs an API key', locked);
 		if (selectedProvider) { els.providerSelect.value = selectedProvider; }
 		applyProviderUiMode();
 		renderModelSelect();
@@ -2765,6 +2782,7 @@
 		els.settingsPanel.classList.add('hidden');
 		els.historyPanel.classList.remove('hidden');
 		renderHistoryPanel();
+		els.closeHistory?.focus();
 	}
 
 	function renderHistoryPanel() {
@@ -4165,6 +4183,23 @@
 		else { els.historyPanel.classList.add('hidden'); }
 	});
 	els.closeHistory?.addEventListener('click', () => els.historyPanel.classList.add('hidden'));
+	// The history panel is a modal dialog: Tab stays inside it, and a click elsewhere closes it.
+	els.historyPanel?.addEventListener('keydown', e => {
+		if (e.key !== 'Tab') { return; }
+		const items = /** @type {HTMLElement[]} */ (Array.from(els.historyPanel.querySelectorAll('button, [href], input, [tabindex]:not([tabindex="-1"])')))
+			.filter(el => !(/** @type {HTMLButtonElement} */ (el)).disabled && el.offsetParent !== null);
+		if (!items.length) { return; }
+		const first = items[0], last = items[items.length - 1];
+		if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+		else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+	});
+	document.addEventListener('mousedown', e => {
+		const panel = els.historyPanel;
+		if (!panel || panel.classList.contains('hidden')) { return; }
+		const t = /** @type {Node} */ (e.target);
+		if (panel.contains(t) || els.historyButton?.contains(t)) { return; }
+		panel.classList.add('hidden');
+	});
 	els.newSkill?.addEventListener('click', () => vscode.postMessage({ type: 'createSkill' }));
 	els.mcpAdd?.addEventListener('click', () => vscode.postMessage({ type: 'mcpAdd' }));
 	els.mcpReconnectBtn?.addEventListener('click', () => {

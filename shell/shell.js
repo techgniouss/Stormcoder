@@ -74,6 +74,7 @@
 	let wasBusy = false;
 	/** The folder the Changes view last read, so a switch clears it. */
 	let lastFolder = null;
+	let storageToastShown = false;
 	/** True while any chat tab has a run in flight; drives the run line and the rail dot. */
 	function setBusy(busy) {
 		// A run that just ended may have changed files: refresh the Changes badge and view.
@@ -930,8 +931,16 @@
 			if (state.folder) { StormChanges.refresh(); }
 		}
 		const note = $('storageNote');
-		note.classList.toggle('hidden', state.secureStorage !== false);
-		note.textContent = 'Keys use file encryption (no OS keychain found)';
+		// Not a permanent header notice: say it once, then it lives in the tooltip only.
+		const fileStorage = state.secureStorage === false;
+		note.classList.add('hidden');
+		note.title = 'Keys use file encryption (no OS keychain found)';
+		if (fileStorage && !storageToastShown) {
+			storageToastShown = true;
+			let seen = false;
+			try { seen = localStorage.getItem('storm.storageNoteSeen') === '1'; localStorage.setItem('storm.storageNoteSeen', '1'); } catch { /* storage unavailable */ }
+			if (!seen) { toast({ level: 'info', text: 'Keys use file encryption: no OS keychain was found on this machine.', actions: [] }); }
+		}
 		hostCommands = (state.commandList || []).filter(c => state.commands.includes(c.id));
 	});
 

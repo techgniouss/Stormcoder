@@ -190,7 +190,7 @@ export const CHAT_APP_HTML = `
 			</div>
 		</section>
 
-		<section id="historyPanel" class="hidden">
+		<section id="historyPanel" class="hidden" role="dialog" aria-modal="true" aria-label="Chat history">
 			<div class="settings-header panel-header">
 				<h2>Chat History</h2>
 				<button id="closeHistory" class="panel-close" title="Close history (Esc)"><svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 8.707l3.646 3.647.708-.707L8.707 8l3.647-3.646-.707-.708L8 7.293 4.354 3.646l-.707.708L7.293 8l-3.646 3.646.707.708L8 8.707z"/></svg>Close</button>
