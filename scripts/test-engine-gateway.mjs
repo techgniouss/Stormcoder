@@ -728,6 +728,16 @@ await test('toInternal drops URL images and notes why; keeps inline ones for a v
 	assert.ok(without.dropped.some(d => /does not accept images/.test(d)));
 });
 
+await test('toInternal notes an image inside a tool result when the model cannot see it', () => {
+	const req = { model: 'm', messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: [{ type: 'text', text: 'shot' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAA' } }] }] }] };
+	const blind = wire.toInternal(req, { allowImages: false });
+	assert.equal(blind.messages[0].images, undefined);
+	assert.ok(blind.dropped.some(d => /does not accept images/.test(d)));
+	const sighted = wire.toInternal(req, { allowImages: true });
+	assert.equal(sighted.messages[0].images.length, 1);
+	assert.deepEqual(sighted.dropped, []);
+});
+
 await test('toInternal marks a failed tool result and keeps its images', () => {
 	const req = { model: 'm', messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', is_error: true, content: 'boom' }] }] };
 	assert.equal(wire.toInternal(req, { allowImages: true }).messages[0].content, 'Error: boom');

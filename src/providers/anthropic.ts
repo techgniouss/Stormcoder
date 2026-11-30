@@ -559,19 +559,21 @@ function toAnthropicMessages(messages: ChatMessage[], replayAt = -1): AnthropicM
 					? { type: 'thinking', thinking: b.thinking, signature: b.signature }
 					: { type: 'redacted_thinking', data: b.data })
 				: [];
-			if (m.content) {
+			// Whitespace-only text is rejected by the API ("text content blocks must contain
+			// non-whitespace text"), and narration before a tool call is often just a newline.
+			if (m.content.trim()) {
 				blocks.push({ type: 'text', text: m.content });
 			}
 			for (const tc of m.toolCalls) {
 				blocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.args });
 			}
 			append('assistant', blocks);
-		} else if (m.content || m.images?.length) {
+		} else if (m.content.trim() || m.images?.length) {
 			const blocks: AnthropicBlock[] = (m.images ?? []).map(img => ({
 				type: 'image',
 				source: { type: 'base64', media_type: img.mimeType, data: img.data },
 			}));
-			if (m.content) {
+			if (m.content.trim()) {
 				blocks.push({ type: 'text', text: m.content });
 			}
 			append(m.role === 'assistant' ? 'assistant' : 'user', blocks);

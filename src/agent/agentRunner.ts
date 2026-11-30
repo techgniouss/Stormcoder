@@ -643,12 +643,21 @@ export class AgentRunner {
 	) {
 		// Time spent waiting on the user (approval cards, ask_user) is not the model's, so it
 		// is added back to the start time and never counts against the wall-clock ceiling.
+		// Overlapping waits (parallel delegates each asking for approval) are one stretch of
+		// wall clock, so only the outermost pair is measured; summing each would credit the run
+		// with more time than actually passed.
+		let waiting = 0;
+		let waitBegan = 0;
 		const waited = async <T>(start: () => Promise<T>): Promise<T> => {
-			const began = this.now();
+			if (waiting++ === 0) {
+				waitBegan = this.now();
+			}
 			try {
 				return await start();
 			} finally {
-				this.startedAt += this.now() - began;
+				if (--waiting === 0) {
+					this.startedAt += this.now() - waitBegan;
+				}
 			}
 		};
 		this.approver = {
@@ -939,7 +948,7 @@ export class AgentRunner {
 				// working key is progress, not a flaky-provider retry.
 				if (isKeyFailure(message) && this.onKeyFailure && !failedCredentials.has(params.apiKey)) {
 					failedCredentials.add(params.apiKey);
-					const nextKey = await this.onKeyFailure(message, params.apiKey);
+					const nextKey = await Promise.resolve(this.onKeyFailure(message, params.apiKey)).catch(() => undefined);
 					if (nextKey !== undefined && !stepOutputStarted && !failedCredentials.has(nextKey)) {
 						params.apiKey = nextKey;
 						callbacks.onNote(`${message} — retrying with a different stored account or API key…`);
@@ -1001,7 +1010,14 @@ export class AgentRunner {
 			// neither half alone, so without this the model re-writes the same call every
 			// continuation round, gets cut at the same place, and the run dies on the round
 			// cap having done nothing — the "kept hitting its output limit" dead end.
-			const result = carry ? this.recoverTextToolCalls({ ...raw, content: carry + raw.content }) : raw;
+			// Calls recovered from the joined text get synthesized ids (`text_call_<n>`) that `step`
+			// never saw, so they are made unique here; a step that already carried calls had its
+			// ids registered by `step` and must not be renamed a second time.
+			const result = carry
+				? (raw.toolCalls.length
+					? this.recoverTextToolCalls({ ...raw, content: carry + raw.content })
+					: this.withUniqueCallIds(this.recoverTextToolCalls({ ...raw, content: carry + raw.content })))
+				: raw;
 
 			// A provider-side block ends the run, but must never be mistaken for success.
 			if (result.finishReason === 'filtered' || result.finishReason === 'refused') {

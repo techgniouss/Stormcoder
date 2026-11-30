@@ -170,7 +170,17 @@ export function toInternal(request: AnthropicRequest, options: ToInternalOptions
 					break;
 				case 'tool_result': {
 					const inner = Array.isArray(block.content) ? block.content as AnthropicBlock[] : undefined;
-					const resultImages = (inner ?? []).filter(b => b.type === 'image').map(imageOf).filter((i): i is ChatImage => !!i && options.allowImages);
+					const resultImages: ChatImage[] = [];
+					for (const part of (inner ?? []).filter(b => b.type === 'image')) {
+						const image = imageOf(part);
+						if (!image) {
+							dropped.push('an image given by URL (only inline images are supported)');
+						} else if (!options.allowImages) {
+							dropped.push('an image (the selected model does not accept images)');
+						} else {
+							resultImages.push(image);
+						}
+					}
 					const body = typeof block.content === 'string' ? block.content : textOf(inner);
 					toolResults.push({
 						role: 'tool',

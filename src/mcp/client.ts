@@ -358,7 +358,11 @@ export class McpStdioClient {
 
 	private notify(method: string, params: unknown): void {
 		if (!this.closed && this.proc?.stdin) {
-			this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+			try {
+				this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+			} catch {
+				// a destroyed pipe: the next request reports the dead server
+			}
 		}
 	}
 

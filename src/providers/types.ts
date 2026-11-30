@@ -679,6 +679,11 @@ export async function readSSE(
 			buffer += decoder.decode(value, { stream: true });
 			drain();
 		}
+		// Stop cancelled the read, so what is left is a partial line nobody wants: delivering it
+		// would stream tokens into the transcript after the user pressed Stop.
+		if (signal.aborted) {
+			throw new DOMException('Aborted', 'AbortError');
+		}
 		// A final event can arrive without its trailing newline; it carries the
 		// `finish_reason`, so dropping it would lose the truncation signal.
 		buffer += decoder.decode();
@@ -980,7 +985,7 @@ export async function apiFetch(
 				await sleep(delayMs, signal);
 				continue;
 			}
-			if (response.status >= 500 && networkAttempts < retries) {
+			if ((response.status >= 500 || RETRYABLE_CLIENT_STATUSES.has(response.status)) && networkAttempts < retries) {
 				const delayMs = backoffMs(networkAttempts, response);
 				opts?.onRetry?.({ attempt: networkAttempts, delayMs, reason: 'server', status: response.status });
 				networkAttempts++;
@@ -1058,7 +1063,7 @@ const PERMANENT_PATTERNS: RegExp[] = [
 const TRANSIENT_PATTERNS: RegExp[] = [
 	/\bhttp 5\d\d\b/,
 	/\bhttp (408|409|425|429)\b/,
-	/rate limited/,
+	/rate limited|rate limit reached|rate_limit_exceeded|too many requests/,
 	/response stalled/,
 	/ended before it was complete/,
 	/did not start responding within/,
@@ -1084,6 +1089,17 @@ export function isTransientProviderError(message: string): boolean {
 	return TRANSIENT_PATTERNS.some(p => p.test(m));
 }
 
+/**
+ * Masks credential-shaped tokens (API keys, bearer tokens, JWTs) in text that is about to be
+ * shown to the user or logged, because some backends echo the rejected key in their error body.
+ */
+export function redactSecrets(text: string): string {
+	return text
+		.replace(/\b(sk|rk|gsk|xai|nvapi|ghp|gho|ghu|ghs|pk)[-_][A-Za-z0-9_-]{16,}/g, '$1-****')
+		.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/gi, 'Bearer ****')
+		.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*/g, 'eyJ****');
+}
+
 /** Builds a friendly error message from a failed (non-OK) HTTP response. */
 export async function describeHttpError(provider: string, response: Response): Promise<string> {
 	let detail = '';
@@ -1103,7 +1119,7 @@ export async function describeHttpError(provider: string, response: Response): P
 	} catch {
 		// ignore body read errors
 	}
-	detail = (detail || '').toString().slice(0, 500);
+	detail = redactSecrets((detail || '').toString().slice(0, 500));
 	if (response.status === 401 || response.status === 403) {
 		return `${provider}: authentication failed (HTTP ${response.status}). Check that your API key is valid. ${detail}`;
 	}

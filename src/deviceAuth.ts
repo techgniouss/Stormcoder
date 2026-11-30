@@ -116,7 +116,8 @@ export async function pollDeviceToken(
 					grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
 					...(config.extraTokenParams ?? {}),
 				}).toString(),
-				signal,
+				// Bounded: a poll that never answers would otherwise outlive the code's own expiry.
+				signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
 			});
 		} catch {
 			if (signal.aborted) {

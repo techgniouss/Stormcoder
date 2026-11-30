@@ -83,6 +83,21 @@ assert.equal(
 	assert.ok(controls.every(c => c.title.length <= 120));
 }
 
+// dispose() sends the flushed tail before it closes the socket (sealing is asynchronous).
+{
+	const events = [];
+	const socket = { onRtt() {}, send: e => events.push(`send:${e.seq}`), sendControl() {}, dispose: () => events.push('dispose') };
+	const e2e = { sealForAll: async () => { await new Promise(r => setTimeout(r, 50)); return ['frame']; }, handshakeFor: () => undefined };
+	const sink = new RemoteSink('r', socket, e2e);
+	sink.post({ type: 'token', sessionId: 's', delta: 'tail' });
+	sink.dispose();
+	assert.deepStrictEqual(events, [], 'dispose returns without blocking');
+	await new Promise(r => setTimeout(r, 200));
+	assert.equal(events.at(-1), 'dispose', 'the socket is closed after the frames');
+	assert.ok(events.some(e => e.startsWith('send:')), 'the final frame was sent');
+	assert.ok(events.findIndex(e => e.startsWith('send:')) < events.indexOf('dispose'), 'frames precede the close');
+}
+
 // Every message type is scrubbed, not just the ones that carry tool output: a credential must not
 // cross the relay inside a streamed reply, a replayed transcript, an MCP status line or a todo.
 {

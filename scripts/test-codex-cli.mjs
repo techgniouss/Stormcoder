@@ -10,6 +10,9 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import Module from 'node:module';
 
+// The provider spawns `codex.cmd` through a shell on Windows; these tests pin the direct-spawn contract.
+Object.defineProperty(process, 'platform', { value: 'linux' });
+
 const settings = {};
 const workspace = { folders: [{ uri: { fsPath: '/work/project' } }], trusted: true };
 let lastSpawn;

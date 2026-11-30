@@ -5,7 +5,7 @@
 
 import {
 	AgentRequest, AgentStep, ChatMessage, ChatProvider, ChatRequest, FinishReason, ModelEntry, ProviderInfo,
-	RetryInfo, STREAM_FETCH_OPTS, StreamChatResult, ToolCall, apiFetch, describeHttpError, retryNotice,
+	RetryInfo, STREAM_FETCH_OPTS, StreamChatResult, ToolCall, apiFetch, describeHttpError, isAbortError, retryNotice,
 } from './types';
 import { takesDefaultSamplingOnly } from './openaiCompatible';
 
@@ -225,6 +225,10 @@ async function resolveProjectId(accessToken: string, signal: AbortSignal): Promi
 			load = await response.json();
 			break;
 		} catch (err) {
+			// A Stop must stay a cancellation, not become "could not resolve a project".
+			if (signal.aborted || isAbortError(err)) {
+				throw err;
+			}
 			lastError = err instanceof Error ? err.message : String(err);
 		}
 	}

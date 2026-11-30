@@ -39,7 +39,9 @@ function cacheKey(): string {
 /** Runs git with the given args in `cwd`, resolving to stdout or '' on any failure. */
 function git(cwd: string, args: string[]): Promise<string> {
 	return new Promise(resolve => {
-		execFile('git', args, { cwd, timeout: 3_000, maxBuffer: 64_000 }, (err, stdout) => {
+		// --no-optional-locks: this refreshes every 30 seconds beside the user's own git commands, and a
+		// status that takes the index lock to refresh it can make their commit fail with "index.lock exists".
+		execFile('git', ['--no-optional-locks', ...args], { cwd, timeout: 3_000, maxBuffer: 64_000 }, (err, stdout) => {
 			resolve(err ? '' : stdout.trim());
 		});
 	});

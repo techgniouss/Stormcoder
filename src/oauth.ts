@@ -354,7 +354,18 @@ export class OAuthTokenStore {
 	}
 
 	/** A late refresh may neither resurrect a removed session nor overwrite a newer login. */
-	private async refreshRecord(id: string, slot: string, record: StoredOAuth): Promise<string | undefined> {
+	private async refreshRecord(id: string, slot: string, stale: StoredOAuth): Promise<string | undefined> {
+		// A caller that read the record just before a refresh finished arrives here after that
+		// refresh's in-flight entry was cleared. Spending the already-rotated refresh token again
+		// is rejected, and some issuers answer by revoking the whole token family, so re-read first.
+		let record = stale;
+		const latest = await this.get(id, slot);
+		if (!latest) { return undefined; }
+		if (latest.access !== stale.access || latest.refresh !== stale.refresh) {
+			cacheChatGptAccountId(latest.access, latest.accountId);
+			if (latest.expires - EXPIRY_SLACK_MS > Date.now()) { return latest.access; }
+			record = latest;
+		}
 		const refreshed = record.type === 'anthropic' ? await refreshAnthropic(record.refresh)
 			: record.type === 'openai' ? await refreshOpenAI(record.refresh, record.access)
 				: await refreshAntigravity(record.refresh);

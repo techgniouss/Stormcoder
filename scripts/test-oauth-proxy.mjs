@@ -144,4 +144,46 @@ class FakeProxy extends m.OAuthProxyChatProvider {
 	assert.deepStrictEqual(saved, [['rt1', 'rt1+'], ['rt1+', 'rt1++']]);
 }
 
+// After a 401 the retry forces a real refresh: a stored access token the backend just refused
+// must not be handed back as "still fresh".
+{
+	class StoredTokenProxy extends m.OAuthProxyChatProvider {
+		constructor() { super(); this.forced = []; }
+		get info() { return FAKE_INFO; }
+		async mintToken(cred, _signal, force) {
+			this.forced.push(!!force);
+			return { token: force ? 'refreshed' : 'revoked-but-unexpired', expiresAt: Date.now() + 30 * 60_000 };
+		}
+		run(cred, signal, fn) { return this.withWireSession(cred, signal, fn); }
+	}
+	const p = new StoredTokenProxy();
+	const used = [];
+	const result = await p.run('c', new AbortController().signal, async session => {
+		used.push(session.token);
+		if (session.token !== 'refreshed') { throw new Error('Fake: HTTP 401 unauthorized'); }
+		return 'ok';
+	});
+	assert.equal(result, 'ok');
+	assert.deepStrictEqual(used, ['revoked-but-unexpired', 'refreshed']);
+	assert.deepStrictEqual(p.forced, [false, true]);
+}
+
+// Copilot's exchange without an expiry gets a default lifetime rather than 0 (which re-minted every request).
+{
+	const { CopilotProvider } = await import(new URL('../out/providers/copilot.js', import.meta.url));
+	const realFetch = globalThis.fetch;
+	let calls = 0;
+	globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ token: 'tid=1', endpoints: { api: 'https://api.example.test' } }), { status: 200, headers: { 'content-type': 'application/json' } }); };
+	try {
+		const p = new CopilotProvider();
+		const signal = new AbortController().signal;
+		const first = await p.wireSession('gh-token', signal);
+		assert.ok(first.expiresAt - Date.now() > 10 * 60_000, 'a default lifetime was applied');
+		await p.wireSession('gh-token', signal);
+		assert.equal(calls, 1, 'the second request reused the cached token');
+	} finally {
+		globalThis.fetch = realFetch;
+	}
+}
+
 console.log('All oauth-proxy assertions passed.');

@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 const provider = fs.readFileSync(new URL('../src/chatViewProvider.ts', import.meta.url), 'utf8');
 
@@ -33,7 +34,7 @@ assert.match(persist, /\.then\(/);
 assert.match(persist, /if \(!this\.saveFailing\)/);
 
 // The cloud relay's suite.
-const relay = spawnSync(process.execPath, [new URL('../openvs-relay/scripts/test-room-relay.mjs', import.meta.url).pathname], { encoding: 'utf8' });
+const relay = spawnSync(process.execPath, [fileURLToPath(new URL('../openvs-relay/scripts/test-room-relay.mjs', import.meta.url))], { encoding: 'utf8' });
 if (fs.existsSync(new URL('../openvs-relay/scripts/test-room-relay.mjs', import.meta.url))) {
 	assert.equal(relay.status, 0, `${relay.stdout}${relay.stderr}`);
 }

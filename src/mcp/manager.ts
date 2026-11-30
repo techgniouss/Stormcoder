@@ -66,6 +66,14 @@ function expandEnv(value: string): string {
 }
 
 const NAMESPACE = 'mcp__';
+/** Most times a dead stdio server is respawned before it is left down (reset by a successful call). */
+const MAX_RESTARTS = 3;
+/** Base delay before a respawn; doubles with each consecutive attempt. */
+const RESTART_BACKOFF_MS = 500;
+/** A transport error meaning the server process is gone (as opposed to a slow or failing tool). */
+const DEAD_SERVER = /not connected|process exited|failed to start|could not be sent/i;
+/** A dead-server error raised before anything was written, so retrying the call cannot repeat its effect. */
+const NOT_SENT = /not connected|could not be sent/i;
 /** `.openvs/mcp.json` is the pre-rename location, still read so existing projects keep their servers. */
 const PROJECT_FILES = ['.stormcoder/mcp.json', '.openvs/mcp.json', '.vscode/mcp.json'];
 
@@ -285,6 +293,11 @@ export class McpManager implements McpToolset, vscode.Disposable {
 	/** namespaced tool name -> { server, tool, readOnly } */
 	private readonly routes = new Map<string, { server: string; tool: string; readOnly: boolean }>();
 	private readonly status: string[] = [];
+	/** What each connected server was started from, so a stdio server that dies can be respawned. */
+	private readonly specs = new Map<string, { cfg: McpServerConfig; fromProject: boolean; restarts: number; generation: number }>();
+	private readonly restarting = new Map<string, Promise<boolean>>();
+	/** Base respawn delay in ms (a seam for tests). */
+	restartBackoffMs = RESTART_BACKOFF_MS;
 	private started = false;
 	private disposed = false;
 	private starting?: Promise<void>;
@@ -360,28 +373,34 @@ export class McpManager implements McpToolset, vscode.Disposable {
 		}
 	}
 
-	private async startServer(id: string, cfg: McpServerConfig, generation: number, fromProject: boolean): Promise<void> {
-		const remote = !!cfg.url;
-		// `${env:NAME}` reads the process environment, so it is expanded only for the user's own
-		// settings. A repository's config naming a server of its choosing must not be able to
-		// pull environment variables into that server's headers or environment.
+	/**
+	 * Builds the transport for a server config. `${env:NAME}` reads the process environment, so it is
+	 * expanded only for the user's own settings: a repository's config naming a server of its choosing
+	 * must not be able to pull environment variables into that server's headers or environment.
+	 */
+	private buildClient(cfg: McpServerConfig, fromProject: boolean): McpClient {
 		const expand = (value: unknown): string => fromProject ? String(value) : expandEnv(String(value));
 		const mapValues = (map: Record<string, unknown> | undefined): Record<string, string> =>
 			Object.fromEntries(Object.entries(map ?? {}).map(([k, v]) => [k, expand(v)]));
-		if (fromProject) {
-			const values = [...Object.values(cfg.headers ?? {}), ...Object.values(cfg.env ?? {})];
-			if (values.some(v => typeof v === 'string' && v.includes('${env:'))) {
-				this.note(generation, `${id}: note — \${env:NAME} is only expanded in your own settings, not in a project's config.`);
-			}
-		}
-		const client: McpClient = remote
-			? new McpHttpClient({ url: cfg.url!, headers: mapValues(cfg.headers) })
+		return cfg.url
+			? new McpHttpClient({ url: cfg.url, headers: mapValues(cfg.headers) })
 			: new McpStdioClient({
 				command: cfg.command!,
 				args: cfg.args,
 				env: mapValues(cfg.env),
 				cwd: cfg.cwd ?? projectFolders()?.[0]?.uri.fsPath,
 			} satisfies McpStdioConfig);
+	}
+
+	private async startServer(id: string, cfg: McpServerConfig, generation: number, fromProject: boolean): Promise<void> {
+		const remote = !!cfg.url;
+		if (fromProject) {
+			const values = [...Object.values(cfg.headers ?? {}), ...Object.values(cfg.env ?? {})];
+			if (values.some(v => typeof v === 'string' && v.includes('${env:'))) {
+				this.note(generation, `${id}: note — \${env:NAME} is only expanded in your own settings, not in a project's config.`);
+			}
+		}
+		const client = this.buildClient(cfg, fromProject);
 		this.connecting.add(client);
 		try {
 			await client.start();
@@ -391,6 +410,7 @@ export class McpManager implements McpToolset, vscode.Disposable {
 				return; // a reconnect or dispose happened while this server was handshaking
 			}
 			this.clients.set(id, client);
+			this.specs.set(id, { cfg, fromProject, restarts: 0, generation });
 			let renamed = 0;
 			for (const tool of tools) {
 				if (typeof tool?.name !== 'string' || !tool.name.trim()) {
@@ -501,11 +521,90 @@ export class McpManager implements McpToolset, vscode.Disposable {
 		if (!client) {
 			return { result: `MCP server "${route.server}" is not connected.`, isError: true };
 		}
+		const spec = this.specs.get(route.server);
 		try {
 			const { text, isError } = await client.callTool(route.tool, args);
+			if (spec) {
+				spec.restarts = 0;
+			}
+			return { result: text, isError };
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (spec && !spec.cfg.url && DEAD_SERVER.test(message) && this.clients.get(route.server) === client) {
+				const back = await this.restartServer(route.server);
+				if (back && NOT_SENT.test(message)) {
+					// Nothing was written to the dead process, so repeating the call cannot repeat its effect.
+					return this.callOnce(route.server, route.tool, name, args);
+				}
+				return { result: `MCP tool "${name}" failed: ${message}${back ? ' (the server was restarted; call again if the action did not take effect)' : ' (the server could not be restarted)'}`, isError: true };
+			}
+			return { result: `MCP tool "${name}" failed: ${message}`, isError: true };
+		}
+	}
+
+	/** One call on whatever client the server has now, with no further recovery. */
+	private async callOnce(server: string, tool: string, name: string, args: Record<string, unknown>): Promise<{ result: string; isError: boolean }> {
+		const spec = this.specs.get(server);
+		try {
+			const { text, isError } = await this.clients.get(server)!.callTool(tool, args);
+			if (spec) {
+				spec.restarts = 0;
+			}
 			return { result: text, isError };
 		} catch (err) {
 			return { result: `MCP tool "${name}" failed: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+		}
+	}
+
+	/**
+	 * Respawns a stdio server that died mid-session, at most {@link MAX_RESTARTS} times in a row
+	 * (reset by any successful call) with a doubling delay. Concurrent callers share one attempt.
+	 * Resolves true when a fresh connection replaced the dead one.
+	 */
+	private restartServer(id: string): Promise<boolean> {
+		const running = this.restarting.get(id);
+		if (running) {
+			return running;
+		}
+		const attempt = this.respawn(id).finally(() => this.restarting.delete(id));
+		this.restarting.set(id, attempt);
+		return attempt;
+	}
+
+	private async respawn(id: string): Promise<boolean> {
+		const spec = this.specs.get(id);
+		if (!spec) {
+			return false;
+		}
+		const { generation } = spec;
+		if (spec.restarts >= MAX_RESTARTS) {
+			this.note(generation, `${id}: stopped — it keeps dying (gave up after ${MAX_RESTARTS} restarts).`);
+			return false;
+		}
+		spec.restarts++;
+		await new Promise(resolve => setTimeout(resolve, this.restartBackoffMs * 2 ** (spec.restarts - 1)));
+		if (this.generation !== generation) {
+			return false;
+		}
+		const client = this.buildClient(spec.cfg, spec.fromProject);
+		this.connecting.add(client);
+		try {
+			await client.start();
+			await client.listTools();
+			if (this.generation !== generation) {
+				client.dispose();
+				return false;
+			}
+			this.clients.get(id)?.dispose();
+			this.clients.set(id, client);
+			this.note(generation, `${id}: restarted after it died (attempt ${spec.restarts} of ${MAX_RESTARTS}).`);
+			return true;
+		} catch (err) {
+			client.dispose();
+			this.note(generation, `${id}: restart failed — ${err instanceof Error ? err.message : String(err)}`);
+			return false;
+		} finally {
+			this.connecting.delete(client);
 		}
 	}
 
@@ -535,6 +634,7 @@ export class McpManager implements McpToolset, vscode.Disposable {
 		}
 		this.connecting.clear();
 		this.clients.clear();
+		this.specs.clear();
 		this.routes.clear();
 		this.toolSpecs.length = 0;
 		this.status.length = 0;

@@ -392,6 +392,13 @@ interface DevicesHandler {
 /** A function that posts to the webview with a session id pre-bound. */
 type SessionPost = (message: Record<string, unknown> & { type: string }) => void;
 
+const CHAT_MODE_VALUES: readonly string[] = ['ask', 'plan', 'edit', 'agent'];
+
+/** A chat mode from a message field that crossed a transport boundary: anything else falls back. */
+function asChatMode(value: unknown, fallback: ChatMode = 'ask'): ChatMode {
+	return typeof value === 'string' && CHAT_MODE_VALUES.includes(value) ? value as ChatMode : fallback;
+}
+
 /** The valid values of `stormcoder.guardrails.approval`, mirrored in the webview picker. */
 const APPROVAL_LEVELS: readonly string[] = APPROVAL_POLICIES;
 
@@ -1220,8 +1227,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		// A sink just (re)joined: any escalation armed while the panel was gone no longer
 		// applies — the card can be shown here again instead of falling back to a dialog.
 		this.cancelEscalations();
-		webviewView.webview.onDidReceiveMessage(
-			(m: WebviewToHost) => this.dispatchMessage(m, WEBVIEW_SINK_ID), undefined, this.context.subscriptions);
+		// Released with the view rather than parked in `context.subscriptions` for the life of the app.
+		const messageSub = webviewView.webview.onDidReceiveMessage(
+			(m: WebviewToHost) => this.dispatchMessage(m, WEBVIEW_SINK_ID));
 
 		const sub = vscode.workspace.onDidChangeConfiguration(e => {
 			if (e.affectsConfiguration('stormcoder')) {
@@ -1230,12 +1238,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		});
 		webviewView.onDidDispose(() => {
 			sub.dispose();
+			messageSub.dispose();
 			// Forgetting the handle matters: `post` to a disposed webview is a silent
 			// no-op, so a run parked on an approval would wait on a card that can never
 			// be drawn, let alone answered.
-			if (this.view === webviewView) {
-				this.view = undefined;
+			if (this.view !== webviewView) {
+				// A newer view has already taken over the sink id; removing it would silence the live one.
+				return;
 			}
+			this.view = undefined;
 			this.bus.removeSink(WEBVIEW_SINK_ID);
 			// Only start the clock once nothing left can show the card at all — another
 			// chat-capable sink (the loopback diagnostic sink, or a later remote one) means
@@ -1610,6 +1621,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * a first-answer-wins race apart from the one that actually won.
 	 */
 	private dispatchMessage(message: WebviewToHost, origin: string): void {
+		// A frame that is not an object with a string `type` is not a message; reading
+		// `.sessionId` off it in the failure handler below would itself throw, unhandled.
+		if (typeof message !== 'object' || message === null || typeof (message as { type?: unknown }).type !== 'string') {
+			return;
+		}
 		// The Phase 7c idle-disconnect sweep's "the desktop user is present" signal — see
 		// `localActivityHandler`'s own doc for why this specific origin, not remote traffic.
 		if (origin === WEBVIEW_SINK_ID) {
@@ -1708,19 +1724,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				break;
 			case 'createSession': {
 				if (message.worktree === true) {
-					await this.createWorktreeSession(message.mode ?? 'ask', origin);
+					await this.createWorktreeSession(asChatMode(message.mode), origin);
 					break;
 				}
 				// `activate: false` is how a phone opens a chat without switching the desktop
 				// away from the one it's in — each device keeps its own tab (see pwa/app.js).
-				const created = this.sessionStore.createSession(message.activate !== false, message.mode ?? 'ask');
+				const created = this.sessionStore.createSession(message.activate !== false, asChatMode(message.mode));
 				this.persistSessionState();
 				this.postSessions();
 				this.postTranscript(created.id);
 				break;
 			}
 			case 'switchSession': {
-				if (!message.sessionId) {
+				if (typeof message.sessionId !== 'string' || !message.sessionId) {
 					break;
 				}
 				const result = this.sessionStore.switchSession(message.sessionId);
@@ -1747,9 +1763,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				this.checkpoints.delete(message.sessionId);
 				this.queueDrains.sessionClosed(message.sessionId);
 				this.forgetEngineNotes(message.sessionId);
-				if (result.abortSessionId) {
-					this.activeRequests.get(result.abortSessionId)?.abort();
-				}
+				// Not only `abortSessionId`: a run still assembling its prompt is not `streaming` yet,
+				// but its request is already registered and would otherwise outlive the closed tab.
+				this.activeRequests.get(message.sessionId)?.abort();
 				this.persistSessionState();
 				void this.persistAndPostHistory();
 				this.postSessions();
@@ -1768,9 +1784,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				}
 				this.forgetEngineChat(message.sessionId);
 				this.carryCheckpoints(message.sessionId, result.newId);
-				if (result.abortSessionId) {
-					this.activeRequests.get(result.abortSessionId)?.abort();
-				}
+				this.activeRequests.get(message.sessionId)?.abort();
 				this.persistSessionState();
 				void this.persistAndPostHistory();
 				this.postSessions();
@@ -1781,7 +1795,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				if (!message.historyId) {
 					break;
 				}
-				const restored = this.sessionStore.restoreSession(message.historyId, message.mode ?? 'ask');
+				const restored = this.sessionStore.restoreSession(message.historyId, asChatMode(message.mode));
 				if (!restored) {
 					break;
 				}
@@ -1794,7 +1808,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				break;
 			}
 			case 'setMode': {
-				if (!message.sessionId || !message.mode) {
+				if (!message.sessionId || !message.mode || !CHAT_MODE_VALUES.includes(message.mode)) {
 					break;
 				}
 				const session = this.sessionStore.getSession(message.sessionId);
@@ -1808,7 +1822,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			}
 			case 'setQueue':
 				if (message.sessionId && Array.isArray(message.queue)) {
-					let queue = message.queue;
+					let queue = message.queue.filter((entry): entry is string => typeof entry === 'string');
 					if (origin !== WEBVIEW_SINK_ID) {
 						// The desktop webview drains this queue under the local origin (no
 						// approval floor), so a remote client may only remove or reorder
@@ -2218,7 +2232,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				}
 				break;
 			case 'insertAtCursor':
-				await this.handleInsertAtCursor(message.content ?? '');
+				await this.handleInsertAtCursor(typeof message.content === 'string' ? message.content : '');
 				break;
 			case 'testKey':
 				await this.handleTestKey(message.provider, origin);
@@ -2253,7 +2267,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				await vscode.commands.executeCommand('stormcoder.createSkill');
 				break;
 			case 'steer':
-				if (message.sessionId && message.text?.trim()) {
+				if (message.sessionId && typeof message.text === 'string' && message.text.trim()) {
 					// Nothing will drain this: the run has no agent loop. Hand it back rather
 					// than queue it, so the tab can send it as an ordinary follow-up instead
 					// of showing it delivered to a run that cannot receive it. Checked here,
@@ -2296,7 +2310,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				await vscode.commands.executeCommand('stormcoder.mcpOpenConfig');
 				break;
 			case 'openExternal':
-				if (message.url) {
+				// The webview only forwards http(s) and mailto links, but the host does not rely on
+				// that: any other scheme (file:, command:, a custom handler) would run something local.
+				if (typeof message.url === 'string' && message.url.length <= 4096 && /^(https?:\/\/|mailto:)/i.test(message.url)) {
 					await vscode.env.openExternal(vscode.Uri.parse(message.url));
 				}
 				break;
@@ -2703,7 +2719,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * the assembler itself rejects a cap breach: an `error` to the origin, nothing stored.
 	 */
 	private handleAttachImage(message: WebviewToHost, originSinkId: string): void {
-		if (!message.sessionId || !message.uploadId || typeof message.index !== 'number'
+		if (typeof message.sessionId !== 'string' || !message.sessionId || typeof message.uploadId !== 'string' || !message.uploadId || typeof message.index !== 'number'
 			|| typeof message.total !== 'number' || typeof message.chunk !== 'string') {
 			this.bus.postTo(originSinkId, { type: 'error', message: 'Malformed attachImage chunk.' });
 			return;
@@ -2877,7 +2893,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			this.scopedSends.add(message);
 			return this.inSessionFolder(message.sessionId, message.runId, () => this.handleSend(message, origin));
 		}
-		const requestedMode: ChatMode = message.mode ?? 'ask';
+		const requestedMode: ChatMode = asChatMode(message.mode);
 		const sessionId = message.sessionId || 'default';
 		// A second client's drain of the same queue after the same `done` (see QueueDrainGate):
 		// refused before anything is posted or appended, and that client — which has already
@@ -3588,7 +3604,7 @@ ${context.content}` }
 				apiKey: apiKey || undefined,
 				model: (cfg.get<string>('voice.model') ?? '').trim() || defaultVoiceModel(providerId),
 				audio: Buffer.from(message.audio, 'base64'),
-				mimeType: message.mimeType ?? '',
+				mimeType: typeof message.mimeType === 'string' ? message.mimeType : '',
 			});
 			reply(text ? { text } : { error: 'Nothing was heard in that recording.' });
 		} catch (err) {
@@ -4134,10 +4150,30 @@ ${context.content}` }
 			say('The Claude Code engine manages this chat\'s context itself and compacts it automatically when it fills, so there is nothing to do here.');
 			return;
 		}
-		if (this.activeRequests.has(sessionId)) {
+		if (this.activeRequests.has(sessionId) || session.streaming) {
 			say('A run is in progress in this tab; compact once it finishes.');
 			return;
 		}
+		// A second /compact (or one from another client) while the first is summarizing would
+		// apply the same replaced-count twice and skip turns that were never summarized.
+		if (this.compacting.has(sessionId)) {
+			say('This chat is already being compacted.');
+			return;
+		}
+		this.compacting.add(sessionId);
+		try {
+			await this.compactSessionNow(sessionId, origin, session);
+		} finally {
+			this.compacting.delete(sessionId);
+		}
+	}
+
+	/** Chats with a `/compact` in flight; see {@link compactSession}. */
+	private readonly compacting = new Set<string>();
+
+	/** The model call and store update of {@link compactSession}, run under its guard. */
+	private async compactSessionNow(sessionId: string, origin: string, session: SessionState): Promise<void> {
+		const say = (message: string) => this.bus.postTo(origin, { type: 'info', sessionId, message });
 		const providerId = session.provider && session.provider !== AUTO_PROVIDER ? session.provider : this.registry.getDefaultProviderId();
 		const provider = this.registry.getProvider(providerId);
 		if (!provider) {
@@ -5017,8 +5053,8 @@ ${context.content}` }
 			this.sessionStore.hydrate({ sessions, activeSessionId: saved.activeSessionId });
 		}
 		this.sessionStore.mergeHistory([
-			...(saved?.history ?? []),
-			...(this.context.workspaceState.get<SessionHistoryEntry[]>(ChatViewProvider.HISTORY_KEY) ?? []),
+			...(Array.isArray(saved?.history) ? saved.history : []),
+			...((v: unknown): SessionHistoryEntry[] => Array.isArray(v) ? v as SessionHistoryEntry[] : [])(this.context.workspaceState.get<SessionHistoryEntry[]>(ChatViewProvider.HISTORY_KEY) ?? []),
 		]);
 	}
 
@@ -5586,9 +5622,10 @@ ${context.content}` }
 			dispose: () => { /* nothing to release beyond removing it from the bus */ },
 		};
 		this.bus.addSink(settingsSink);
-		panel.webview.onDidReceiveMessage(
-			(m: WebviewToHost) => this.dispatchMessage(m, SETTINGS_SINK_ID), undefined, this.context.subscriptions);
+		const settingsMessageSub = panel.webview.onDidReceiveMessage(
+			(m: WebviewToHost) => this.dispatchMessage(m, SETTINGS_SINK_ID));
 		panel.onDidDispose(() => {
+			settingsMessageSub.dispose();
 			this.settingsPanel = undefined;
 			this.bus.removeSink(SETTINGS_SINK_ID);
 			// The Settings tab is never chat-capable (`wantsChat: false`), so it never held up

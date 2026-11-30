@@ -212,6 +212,19 @@ export class RemoteSocket {
 			this.setStatus('unavailable');
 			return;
 		}
+		// A connect() while a socket is live or a retry is queued would leave the old socket open and
+		// unreferenced (its events are ignored once replaced), and the queued retry would dial a third.
+		if (this.reconnectTimer !== undefined) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = undefined;
+		}
+		this.clearConnectTimer();
+		if (this.ws) {
+			const stale = this.ws;
+			this.ws = undefined;
+			this.stopHeartbeat();
+			try { stale.close(); } catch { /* already closing */ }
+		}
 		this.setStatus('connecting');
 		const url = `${base}/ws/host?room=${encodeURIComponent(this.options.publicRoomId)}`;
 		const socket = openAuthenticated(url, this.options.hostToken);
@@ -314,8 +327,12 @@ export class RemoteSocket {
 		if (parsed.t === 'c' && isControlFrame(parsed.p) && parsed.p.c === 'pong') {
 			this.handlePong();
 		}
-		for (const handler of this.messageHandlers) {
-			handler(parsed);
+		for (const handler of [...this.messageHandlers]) {
+			// One subscriber throwing must not starve the others, and an exception escaping a socket
+			// event listener is reported as uncaught. (The copy lets a handler dispose itself mid-loop.)
+			try {
+				handler(parsed);
+			} catch { /* a faulty subscriber */ }
 		}
 	}
 

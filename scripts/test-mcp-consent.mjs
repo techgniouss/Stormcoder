@@ -200,4 +200,50 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
 	re.dispose();
 }
 
+// --- a stdio server that dies mid-session is respawned, boundedly ----------------------------
+{
+	const fs = await import('node:fs');
+	const os = await import('node:os');
+	const path = await import('node:path');
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-respawn-'));
+	const script = path.join(dir, 'server.cjs');
+	fs.writeFileSync(script, `
+const send = m => process.stdout.write(JSON.stringify(m) + '\\n');
+require('readline').createInterface({ input: process.stdin }).on('line', line => {
+	const m = JSON.parse(line);
+	if (m.method === 'initialize') {
+		send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2024-11-05', capabilities: {} } });
+	} else if (m.method === 'tools/list') {
+		send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'echo' }, { name: 'die' }] } });
+	} else if (m.method === 'tools/call') {
+		if (m.params.name === 'die') { process.exit(3); }
+		send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'pid ' + process.pid }] } });
+	}
+});
+`);
+	files['/repo/.vscode/mcp.json'] = '{}';
+	settingsServers = { flaky: { command: process.execPath, args: [script], cwd: dir } };
+	const manager = new McpManager(async () => true);
+	manager.restartBackoffMs = 10;
+	await manager.ensureStarted();
+	const first = await manager.call('mcp__flaky__echo', {});
+	assert.match(first.result, /^pid \d+$/);
+	// Dying mid-call is reported (the call may have run), and the server comes back for the next one.
+	const died = await manager.call('mcp__flaky__die', {});
+	assert.equal(died.isError, true);
+	assert.match(died.result, /was restarted/);
+	const second = await manager.call('mcp__flaky__echo', {});
+	assert.match(second.result, /^pid \d+$/);
+	assert.notEqual(second.result, first.result, 'a new process answered');
+	assert.match(manager.getStatus().join('\n'), /flaky: restarted after it died \(attempt 1 of 3\)/);
+	// A success resets the budget; a server that never stays up is given up on after three tries.
+	let gaveUp = false;
+	for (let i = 0; i < 6 && !gaveUp; i++) {
+		const r = await manager.call('mcp__flaky__die', {});
+		gaveUp = /could not be restarted/.test(r.result);
+	}
+	assert.equal(gaveUp, true, 'restarts are bounded');
+	manager.dispose();
+}
+
 console.log('test-mcp-consent: all assertions passed');

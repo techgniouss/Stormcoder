@@ -257,14 +257,38 @@ const BUILTIN_DENIED: readonly { readonly re: RegExp; readonly what: string }[] 
 ];
 
 /** Verbs whose every path argument is written, moved or removed. */
-const WRITE_VERBS = new Set(['cp', 'mv', 'tee', 'rm', 'rmdir', 'truncate', 'install', 'ln', 'touch', 'shred', 'unlink', 'rsync', 'chmod', 'chown']);
+const WRITE_VERBS = new Set([
+	'cp', 'mv', 'tee', 'rm', 'rmdir', 'truncate', 'install', 'ln', 'touch', 'shred', 'unlink', 'rsync', 'chmod', 'chown',
+	// Windows cmd and PowerShell spellings of the same operations.
+	'copy', 'move', 'xcopy', 'robocopy', 'ren', 'rename', 'del', 'erase', 'rd', 'mklink', 'copy-item', 'move-item', 'remove-item',
+	'rename-item', 'new-item', 'set-content', 'add-content', 'clear-content', 'out-file', 'set-itemproperty',
+]);
+
+/** Words that only run the next command, so the verb is the word after them. */
+const COMMAND_WRAPPERS = new Set(['sudo', 'env', 'command', 'nohup', 'time', 'nice', 'exec', 'builtin', 'stdbuf', 'ionice', 'setsid']);
 
 /** Interpreters that run inline code and so can write anywhere without a visible path argument. */
 const INLINE_INTERPRETERS = /\b(node|nodejs|python[0-9.]*|perl|ruby|php|deno|bun)\b[^;&|\n]*\s(-e|-c|-r|-E|--eval|--print|-p)\b/i;
 
+/**
+ * One path segment as Windows resolves it: an NTFS alternate data stream suffix (`name::$DATA`)
+ * and trailing dots or spaces name the same file as the bare segment, so a protected-name test
+ * must see them stripped. `.`, `..` and an all-dots name are left alone.
+ */
+function foldWindowsAliases(segment: string): string {
+	const colon = segment.indexOf(':');
+	const base = colon > 0 ? segment.slice(0, colon) : segment;
+	return base.replace(/[. ]+$/, '') || segment;
+}
+
+/** A `/`-separated path with every segment folded by {@link foldWindowsAliases}. */
+function foldPath(path: string): string {
+	return path.split('/').map(foldWindowsAliases).join('/');
+}
+
 /** Whether a path-like token matches a protected pattern or a memory file, as {@link checkPath} would on a write. */
 function protectedTokenMatch(token: string, g: Guardrails): string | undefined {
-	const clean = normalizeWorkspacePath(token).replace(/\/+$/, '');
+	const clean = foldPath(normalizeWorkspacePath(token).replace(/\/+$/, ''));
 	if (!clean) {
 		return undefined;
 	}
@@ -301,7 +325,10 @@ function checkCommandBuiltins(cmd: string, bare: string, g: Guardrails): Guardra
 		ok: false,
 		reason: `Command blocked: it writes to "${path}", which matches a protected path (${pattern}). Protected paths are off limits to shell commands too.`,
 	});
-	for (const segment of bare.split(/&&|\|\||[;&|\n]/)) {
+	// `bare` has its backslashes removed (so `r\m` reads as `rm`), which also turns the Windows path
+	// `.git\config` into `.gitconfig`; the scan therefore also runs on the command with only its
+	// quotes removed, where path separators survive.
+	for (const segment of [bare, cmd.replace(/["']/g, '')].flatMap(text => text.split(/&&|\|\||[;&|\n]/))) {
 		const tokens = segment.trim().split(/\s+/).filter(Boolean);
 		if (!tokens.length) {
 			continue;
@@ -317,7 +344,7 @@ function checkCommandBuiltins(cmd: string, bare: string, g: Guardrails): Guardra
 				}
 			}
 		}
-		const verbIndex = tokens.findIndex(t => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) && t !== 'sudo' && t !== 'env' && t !== 'command');
+		const verbIndex = tokens.findIndex(t => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) && !COMMAND_WRAPPERS.has(t.toLowerCase()) && !(t.length > 1 && t.startsWith('-')) && !/^\d+$/.test(t));
 		const verb = (tokens[verbIndex] ?? '').replace(/^.*\//, '').toLowerCase();
 		const args = tokens.slice(verbIndex + 1);
 		const isSedInPlace = verb === 'sed' && args.some(a => /^-[a-z]*i/i.test(a) || a.startsWith('--in-place'));
@@ -337,7 +364,7 @@ function checkCommandBuiltins(cmd: string, bare: string, g: Guardrails): Guardra
 	// Inline interpreter code (`node -e`, `python -c`) can write through an API call: any quoted or
 	// bare word in it that names a protected path blocks it when the code also mentions a write.
 	if (INLINE_INTERPRETERS.test(bare) && /(write|append|open|copy|rename|move|unlink|remove|truncate|symlink|>)/i.test(bare)) {
-		for (const word of bare.split(/[\s,()[\]{};=]+/)) {
+		for (const word of [...bare.split(/[\s,()[\]{};=]+/), ...cmd.replace(/["']/g, ' ').split(/[\s,()[\]{};=]+/)]) {
 			const hit = word.length > 1 ? protectedTokenMatch(word, g) : undefined;
 			if (hit) {
 				return blocked(word, hit);
@@ -474,7 +501,7 @@ export function resolveWorkspacePath(rawPath: string): WorkspacePath | undefined
 	if (/^([a-zA-Z]:\/|\/)/.test(raw)) {
 		const folder = folderContaining(raw, folders);
 		if (folder) {
-			return inFolder(folder, raw.slice(folder.uri.fsPath.replace(/\/+$/, '').length), multiRoot);
+			return inFolder(folder, raw.slice(folder.uri.fsPath.replace(/[\\/]+$/, '').length), multiRoot);
 		}
 	}
 
@@ -528,17 +555,18 @@ export function checkPath(root: vscode.Uri, relativePath: string, forWrite: bool
 		return { ok: false, reason: `Path "${relativePath}" escapes the workspace root and was blocked.` };
 	}
 	if (forWrite) {
-		if (MEMORY_FILES.test(clean.replace(/\\/g, '/'))) {
+		const folded = foldPath(clean.replace(/\\/g, '/'));
+		if (MEMORY_FILES.test(folded)) {
 			return { ok: false, reason: `Writing "${relativePath}" is blocked: it is project memory. Use the remember tool to save a fact (the user can edit the file in Settings > Memory).` };
 		}
-		if (g.protectedRegex?.some(re => re.test(clean.replace(/\\/g, '/')))) {
+		if (g.protectedRegex?.some(re => re.test(folded))) {
 			return { ok: false, reason: `Writing "${relativePath}" is blocked for runs started from a paired device: it holds instructions or process configuration that outlive the run. Do it on the desktop.` };
 		}
-		const segments = clean.split(/[/\\]+/).filter(Boolean);
+		const segments = folded.split('/').filter(Boolean);
 		const basename = segments[segments.length - 1] ?? '';
 		for (const pattern of g.protectedPaths) {
 			const re = globToRegExp(pattern);
-			if (segments.some(seg => re.test(seg)) || re.test(basename) || re.test(clean)) {
+			if (segments.some(seg => re.test(seg)) || re.test(basename) || re.test(folded)) {
 				return { ok: false, reason: `Writing "${relativePath}" is blocked: it matches a protected path (${pattern}).` };
 			}
 		}

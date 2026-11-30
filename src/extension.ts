@@ -685,6 +685,12 @@ async function remoteSetTunnel(context: vscode.ExtensionContext): Promise<void> 
 		placeHolder: 'remote.example.com',
 		value: cfg.get<string>('remote.tunnelHostname') ?? '',
 		ignoreFocusOut: true,
+		// A bare hostname: it is later spoken of as `https://<hostname>` and handed to the tunnel, so
+		// whitespace, a path or a leading dash must not get through.
+		validateInput: value => {
+			const host = value.trim().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+			return !host || /^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\d{1,5})?$/.test(host) ? undefined : 'Enter a hostname such as remote.example.com.';
+		},
 	});
 	if (hostname === undefined) {
 		return;

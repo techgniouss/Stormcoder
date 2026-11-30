@@ -42,7 +42,7 @@ export function messagesForState(
 			out.push(m);
 			continue;
 		}
-		const bytes = m.images.reduce((sum, img) => sum + img.data.length, 0);
+		const bytes = m.images.reduce((sum, img) => sum + (img?.data?.length ?? 0), 0);
 		if (bytes <= budget.left) {
 			budget.left -= bytes;
 			out.push(m);
@@ -143,11 +143,13 @@ export function saveState(memento: SessionMemento, state: PersistedState): Thena
  * compaction state intact.
  */
 export function restoredSessions(saved: PersistedState | undefined): SessionState[] {
-	return (saved?.sessions ?? []).map(s => ({
+	// The file is read back as data: a non-array payload or a null / id-less entry must be skipped, not thrown on.
+	const entries = Array.isArray(saved?.sessions) ? saved.sessions : [];
+	return entries.filter(s => s && typeof s === 'object' && typeof s.id === 'string' && s.id).map(s => ({
 		id: s.id,
-		title: s.title,
-		messages: [...(s.messages ?? [])],
-		queue: [...(s.queue ?? [])],
+		title: typeof s.title === 'string' ? s.title : '',
+		messages: Array.isArray(s.messages) ? s.messages.filter(m => m && typeof m === 'object') : [],
+		queue: Array.isArray(s.queue) ? s.queue.filter(q => typeof q === 'string') : [],
 		compactSummary: s.compactSummary,
 		compactedUpTo: s.compactedUpTo,
 		mode: s.mode,

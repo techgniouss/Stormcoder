@@ -307,6 +307,9 @@ export class EngineHost {
 
 	/** Stops the gateway. */
 	async dispose(): Promise<void> {
+		// A start still in flight would publish a listening gateway after this returned, so let it
+		// settle first and stop what it produced.
+		await this.starting?.catch(() => undefined);
 		await this.gateway?.stop();
 		this.gateway = undefined;
 	}

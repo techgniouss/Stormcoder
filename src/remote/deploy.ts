@@ -57,7 +57,8 @@ function killTree(child: ChildProcess): void {
 		// execFile with an argv array, not exec with an interpolated string — no shell involved,
 		// so there is nothing for `command`/`cwd` (already attacker-adjacent: `deployRelay`'s
 		// `relayDir` is a filesystem path) to inject into even in principle.
-		execFile('taskkill', ['/pid', String(child.pid), '/T', '/F']);
+		// The callback also keeps a missing `taskkill` from surfacing as an unhandled 'error' event.
+		execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], () => undefined);
 	} else if (child.pid) {
 		// The child leads its own process group (see `defaultRunProcess`), so the whole group
 		// goes. Killing only the shell would orphan the real command and leave its pipes open,
@@ -117,6 +118,9 @@ export function defaultRunProcess(
 			finish({ code, output: chunks.join('') + suffix });
 		});
 
+		// A process that exits before reading its input makes the write fail with EPIPE; with no
+		// listener that 'error' would be an uncaught exception. The exit code reports the failure.
+		child.stdin?.on('error', () => undefined);
 		if (input !== undefined) {
 			child.stdin?.write(input);
 		}

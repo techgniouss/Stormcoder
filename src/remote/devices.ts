@@ -58,7 +58,7 @@ export async function fetchDevices(relayUrl: string, publicRoomId: string, hostT
 		throw new Error('The relay URL must be https:// (the host token is sent to it).');
 	}
 	const url = `${base}/api/devices?room=${encodeURIComponent(publicRoomId)}`;
-	const response = await fetch(url, { headers: { Authorization: `Bearer ${hostToken}` } });
+	const response = await fetch(url, { headers: { Authorization: `Bearer ${hostToken}` }, signal: AbortSignal.timeout(15_000) });
 	if (!response.ok) {
 		throw new Error(`Failed to fetch the device list (HTTP ${response.status}).`);
 	}

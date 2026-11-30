@@ -200,9 +200,9 @@ const run = async (name, args) => tools.executeTool({ id: '1', name, args }, app
 {
 	const { AgentRunner } = require('../out/agent/agentRunner.js');
 	const hooks = [
-		{ event: 'PreToolUse', matcher: 'write_file', command: 'echo no writes here >&2; exit 2' },
-		{ event: 'PostToolUse', matcher: 'read_.*', command: 'echo mind the style guide; exit 2' },
-		{ event: 'PreToolUse', matcher: 'list_dir', command: 'echo broken >&2; exit 1' },
+		{ event: 'PreToolUse', matcher: 'write_file', command: process.platform === 'win32' ? 'echo no writes here 1>&2 & exit 2' : 'echo no writes here >&2; exit 2' },
+		{ event: 'PostToolUse', matcher: 'read_.*', command: process.platform === 'win32' ? 'echo mind the style guide & exit 2' : 'echo mind the style guide; exit 2' },
+		{ event: 'PreToolUse', matcher: 'list_dir', command: process.platform === 'win32' ? 'echo broken 1>&2 & exit 1' : 'echo broken >&2; exit 1' },
 	];
 	const g = { ...loadGuardrails(), approval: 'yolo', hooks };
 	const steps = [
@@ -385,7 +385,7 @@ if (fs.existsSync('/usr/bin/bwrap') && process.platform === 'linux') {
 	const xref = pdf.length;
 	pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map(o => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
 	fs.writeFileSync(path.join(ws, 'report.pdf'), pdf);
-	const hasPoppler = ['/usr/bin', '/usr/local/bin', '/opt/homebrew/bin'].some(d => fs.existsSync(path.join(d, 'pdftotext')));
+	const hasPoppler = require('node:child_process').spawnSync('pdftotext', ['-v']).error === undefined;
 	const read = await run('read_file', { path: 'report.pdf' });
 	if (hasPoppler) {
 		assert.strictEqual(read.isError, false, read.result);

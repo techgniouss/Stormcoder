@@ -129,6 +129,11 @@ function runOne(hook: HookSpec, input: Record<string, unknown>, cwd: string, sig
 		}, hook.timeoutMs ?? DEFAULT_TIMEOUT_MS);
 		const onAbort = () => { child.kill('SIGKILL'); finish({ code: null, output, failure: 'was cancelled' }); };
 		signal?.addEventListener('abort', onAbort, { once: true });
+		// An already-aborted signal never fires its listener, so the hook would run to completion.
+		if (signal?.aborted) {
+			onAbort();
+			return;
+		}
 		const add = (chunk: Buffer) => { if (output.length < 20_000) { output += chunk.toString(); } };
 		child.stdout?.on('data', add);
 		child.stderr?.on('data', add);

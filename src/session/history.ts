@@ -64,7 +64,8 @@ export function mergeHistory(
 ): HistoryEntry[] {
 	const byId = new Map<string, HistoryEntry>();
 	for (const h of [...incoming, ...current]) {
-		if (!h || !h.id) {
+		// A damaged saved entry (no id, or no transcript array) is dropped rather than breaking every later save.
+		if (!h || !h.id || !Array.isArray(h.messages)) {
 			continue;
 		}
 		const prev = byId.get(h.id);

@@ -344,4 +344,22 @@ assert.strictEqual(m.normalizeFinishReason(undefined), undefined);
 	assert.strictEqual(cancelled, true);
 }
 
+// Stop delivers no partial trailing line: an unterminated event left in the buffer is dropped.
+{
+	const ac = new AbortController();
+	const seen = [];
+	const run = m.readSSE(sse(['data: {"a":1}\n', 'data: {"b":2}'], { stallAfter: true }), d => { seen.push(d); if (seen.length === 1) { setTimeout(() => ac.abort(), 5); } }, ac.signal, { idleMs: 60_000 });
+	await assert.rejects(run, e => e.name === 'AbortError');
+	assert.deepStrictEqual(seen, ['{"a":1}']);
+}
+
+// Error text never echoes a credential-shaped token; rate-limit wording counts as transient.
+{
+	assert.ok(!m.redactSecrets('Incorrect API key: sk-proj-abcdefghijklmnop1234').includes('abcdefghijklmnop'));
+	assert.ok(!m.redactSecrets('Authorization: Bearer abcdefghijklmnopqrstuvwx').includes('abcdefghijklmnop'));
+	assert.strictEqual(m.redactSecrets('plain text'), 'plain text');
+	assert.ok(m.isTransientProviderError('ChatGPT: rate_limit_exceeded Rate limit reached for gpt'));
+	assert.ok(!m.isTransientProviderError('x: authentication failed (HTTP 401). Rate limit reached'));
+}
+
 console.log('test-sse: all assertions passed');

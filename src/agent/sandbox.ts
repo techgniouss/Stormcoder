@@ -5,7 +5,7 @@
 
 import { existsSync } from 'fs';
 import { homedir, tmpdir } from 'os';
-import { delimiter, join } from 'path';
+import { delimiter, join, posix } from 'path';
 
 /**
  * What `stormcoder.agent.sandbox` asks for.
@@ -77,7 +77,7 @@ export function sandboxedSpawn(req: SandboxRequest): SandboxLaunch {
 	const tmp = req.tmp ?? tmpdir();
 	const shell = req.shell || '/bin/sh';
 	const offline = req.mode === 'workspace-offline';
-	const caches = HOME_CACHES.map(c => join(home, c));
+	const caches = HOME_CACHES.map(c => posix.join(home, c));
 	const writable = [...req.writable, ...req.extraWritable, ...caches].filter(p => exists(p));
 
 	if (platform === 'linux') {
@@ -95,7 +95,7 @@ export function sandboxedSpawn(req: SandboxRequest): SandboxLaunch {
 		// Secrets inside a writable workspace stay read-only: a later mount shadows the bind above.
 		for (const root of req.writable) {
 			for (const name of req.protectedNames) {
-				const path = join(root, name);
+				const path = posix.join(root, name);
 				if (!name.includes('*') && name !== '.git' && exists(path)) {
 					args.push('--ro-bind', path, path);
 				}
@@ -119,7 +119,7 @@ export function sandboxedSpawn(req: SandboxRequest): SandboxLaunch {
 			`(allow file-write* ${['/dev', ...roots].map(p => `(subpath ${quote(p)})`).join(' ')})`,
 			...req.writable.flatMap(root => req.protectedNames
 				.filter(n => !n.includes('*') && n !== '.git')
-				.map(n => `(deny file-write* (literal ${quote(join(root, n))}))`)),
+				.map(n => `(deny file-write* (literal ${quote(posix.join(root, n))}))`)),
 			...(offline ? ['(deny network*)', '(allow network* (local ip "localhost:*"))'] : []),
 		].join('\n');
 		return { ok: true, file: exec, args: ['-p', profile, shell, '-c', req.command] };

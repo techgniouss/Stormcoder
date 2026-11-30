@@ -6,6 +6,9 @@
 import { OAuthProxyChatProvider, WireSession } from './oauthProxy';
 import { AgentRequest, AgentStep, ChatRequest, ModelEntry, ProviderInfo, StreamChatResult, apiFetch, describeHttpError } from './types';
 
+/** Lifetime assumed for a Copilot token whose exchange named no expiry (they last ~30 minutes). */
+const DEFAULT_TOKEN_TTL_MS = 25 * 60_000;
+
 /**
  * Provider for GitHub Copilot Chat's backend, called directly the way the VS Code Copilot
  * Chat extension itself does — NOT a documented public Copilot API (there isn't one for chat
@@ -82,7 +85,7 @@ export class CopilotProvider extends OAuthProxyChatProvider {
 		// to another's host (individual and business accounts are served from different ones).
 		return {
 			token: body.token,
-			expiresAt: (body.expires_at ?? 0) * 1000,
+			expiresAt: typeof body.expires_at === 'number' && body.expires_at > 0 ? body.expires_at * 1000 : Date.now() + DEFAULT_TOKEN_TTL_MS,
 			baseUrl: body.endpoints?.api ? body.endpoints.api.replace(/\/+$/, '') : undefined,
 		};
 	}

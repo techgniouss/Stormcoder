@@ -164,6 +164,15 @@ await test('the gateway starts once, on demand, and stops on dispose', async () 
 	await h.dispose();
 });
 
+await test('dispose during startup does not leave the gateway listening', async () => {
+	const h = new EngineHost({ ...options(), registry: { getProvider: id => providers[id] } });
+	const starting = h.ensureStarted();
+	await h.dispose();
+	const gateway = await starting;
+	assert.equal(gateway.listening, false);
+	assert.equal(h.gatewayRunning, false);
+});
+
 await test('preflight: ok when the SDK is on disk and the gateway can start, otherwise a one-line reason and nothing changed', async () => {
 	const fs = await import('node:fs');
 	const os = await import('node:os');

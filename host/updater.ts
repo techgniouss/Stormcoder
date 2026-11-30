@@ -63,7 +63,7 @@ export interface UpdaterOptions {
 /** Compares dotted versions ("1.10.0" > "1.9.2"); a pre-release suffix sorts below its release. */
 export function compareVersions(a: string, b: string): number {
 	const parse = (v: string) => {
-		const [core, pre] = v.trim().replace(/^v/i, '').split(/-(.+)/);
+		const [core, pre] = v.trim().replace(/^v/i, '').replace(/\+.*$/, '').split(/-(.+)/);
 		return { nums: core.split('.').map(n => parseInt(n, 10) || 0), pre: pre ?? '' };
 	};
 	const x = parse(a);
@@ -75,7 +75,31 @@ export function compareVersions(a: string, b: string): number {
 	if (x.pre === y.pre) { return 0; }
 	if (!x.pre) { return 1; }
 	if (!y.pre) { return -1; }
-	return x.pre < y.pre ? -1 : 1;
+	return comparePrerelease(x.pre, y.pre);
+}
+
+/**
+ * Semver precedence of two pre-release strings: dot-separated identifiers compare left to right,
+ * numeric ones numerically (rc.10 > rc.9) and below alphanumeric ones, and a longer list wins a tie.
+ */
+function comparePrerelease(a: string, b: string): number {
+	const x = a.split('.');
+	const y = b.split('.');
+	for (let i = 0; i < Math.max(x.length, y.length); i++) {
+		if (x[i] === undefined) { return -1; }
+		if (y[i] === undefined) { return 1; }
+		const xn = /^[0-9]+$/.test(x[i]);
+		const yn = /^[0-9]+$/.test(y[i]);
+		if (xn && yn) {
+			const d = Number(x[i]) - Number(y[i]);
+			if (d) { return d < 0 ? -1 : 1; }
+		} else if (xn !== yn) {
+			return xn ? -1 : 1;
+		} else if (x[i] !== y[i]) {
+			return x[i] < y[i] ? -1 : 1;
+		}
+	}
+	return 0;
 }
 
 async function githubLatest(repo: string): Promise<{ version: string; url: string } | undefined> {

@@ -238,7 +238,7 @@ write(repo, 'one.txt', 'staged version\n');
 await g.stage(repo, ['one.txt']);
 write(repo, 'one.txt', 'staged version\nplus scribble\n');
 await g.discard(repo, ['one.txt']);
-assert.equal(fs.readFileSync(path.join(repo, 'one.txt'), 'utf8'), 'staged version\n', 'discard goes back to the staged text');
+assert.equal(fs.readFileSync(path.join(repo, 'one.txt'), 'utf8').replaceAll('\r\n', '\n'), 'staged version\n', 'discard goes back to the staged text');
 assert.equal((await g.status(repo)).files.find(f => f.path === 'one.txt').staged, true);
 
 // Stash: named, listed, viewable, applied or popped, dropped; Stormcoder's own folder stays put.

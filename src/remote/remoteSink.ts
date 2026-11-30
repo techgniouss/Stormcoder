@@ -353,6 +353,9 @@ export function redactForRemote(message: Record<string, unknown> & { type: strin
 	return scrubDeep(clone) as Record<string, unknown> & { type: string };
 }
 
+/** Longest {@link RemoteSink.dispose} waits for the final frames to be sealed and sent before closing the socket. */
+const DISPOSE_FLUSH_MS = 2_000;
+
 /**
  * The {@link MessageSink} implementation wrapping one {@link RemoteSocket}. `id` is caller-
  * supplied (matching the constant-id convention `chatViewProvider.ts` uses for its own sinks)
@@ -409,7 +412,21 @@ export class RemoteSink implements MessageSink {
 		// Anything still buffered when the sink tears down is worth sending — a disconnect
 		// arriving mid-batch should not silently drop the tail of a streamed reply.
 		this.coalescer.flushAll();
-		this.socket.dispose();
+		// Sealing is asynchronous, so the flushed frames are not on the wire yet: closing the
+		// socket now would send `bye` first and drop them. Close once the send chain drains, or
+		// after a short bound if sealing hangs. The call itself still returns immediately.
+		const socket = this.socket;
+		let closed = false;
+		const close = (): void => {
+			if (!closed) {
+				closed = true;
+				clearTimeout(bound);
+				socket.dispose();
+			}
+		};
+		const bound = setTimeout(close, DISPOSE_FLUSH_MS);
+		bound.unref?.();
+		void this.sending.then(close, close);
 	}
 
 	/**

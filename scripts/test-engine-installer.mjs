@@ -253,7 +253,7 @@ async function registry(faults = {}) {
 					'0.3.5': { dist: { tarball: `${base}/old.tgz`, integrity: 'sha512-x' } },
 					'0.3.17': {
 						dist: { tarball: `${base}/sdk.tgz`, ...(faults.noChecksum ? {} : { integrity: faults.badChecksum ? sri(Buffer.from('other')) : sri(sdkTgz) }) },
-						optionalDependencies: { [platformName]: '0.3.17' },
+						optionalDependencies: { [platformName]: faults.range ? '^0.3.17' : '0.3.17' },
 					},
 					'0.3.18-beta.1': { dist: { tarball: `${base}/beta.tgz` } },
 				},
@@ -300,6 +300,17 @@ await test('a clean install: the newest 0.3.x, the right platform build, executa
 	// What a real run does next: find and load it.
 	const mod = await import(`file://${path.join(sdk, 'sdk.mjs')}`);
 	assert.equal(mod.query(), 'sdk 0.3.17');
+	reg.close();
+	fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await test('a range for the platform build and an unwritable install record do not fail an install that landed', async () => {
+	const reg = await registry({ range: true });
+	const dir = tmp('range-');
+	fs.mkdirSync(path.join(dir, 'install.json')); // the record cannot be written over a folder
+	const result = await installClaudeSdk({ dir, registry: reg.url, musl: false });
+	assert.equal(result.version, '0.3.17');
+	assert.ok(fs.existsSync(path.join(dir, 'node_modules', ...platformName.split('/'), 'claude')));
 	reg.close();
 	fs.rmSync(dir, { recursive: true, force: true });
 });

@@ -252,6 +252,64 @@ async function listen(handler) {
 	await site.stop();
 }
 
+// 8. A request issued while a 404 recovery is mid-handshake waits for the new session instead
+// of posting without one; and a custom header is not forwarded to another origin on a redirect.
+{
+	let sessions = new Set();
+	let counter = 0;
+	const site = await listen(async (req, res) => {
+		const request = JSON.parse(await body(req));
+		if (request.method === 'initialize') {
+			await new Promise(r => setTimeout(r, 150));
+			const id = `R${++counter}`;
+			sessions.add(id);
+			res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': id });
+			res.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: '2025-06-18', capabilities: {} } }));
+			return;
+		}
+		if (!sessions.has(req.headers['mcp-session-id'])) {
+			res.writeHead(404).end();
+			return;
+		}
+		if (request.method === 'notifications/initialized') {
+			res.writeHead(202).end();
+			return;
+		}
+		res.writeHead(200, { 'content-type': 'application/json' });
+		res.end(JSON.stringify(reply(request, req.headers['mcp-session-id'])));
+	});
+	const client = new McpHttpClient({ url: site.url });
+	await client.start();
+	sessions = new Set();
+	const first = client.callTool('search', { q: 'a' });
+	await new Promise(r => setTimeout(r, 60)); // the re-handshake is now in progress
+	const second = client.callTool('search', { q: 'b' });
+	const [a, b] = await Promise.all([first, second]);
+	assert.match(a.text, /q=a session=R2/);
+	assert.match(b.text, /q=b session=R2/, 'the late request waited for the new session');
+	client.dispose();
+	await site.stop();
+
+	const seen = [];
+	const target = await listen(async (req, res) => {
+		const request = JSON.parse(await body(req));
+		seen.push({ key: req.headers['x-api-key'], type: req.headers['content-type'] });
+		res.writeHead(200, { 'content-type': 'application/json' });
+		res.end(JSON.stringify(reply(request)));
+	});
+	const hop = await listen(async (req, res) => {
+		await body(req);
+		res.writeHead(307, { location: target.url }).end();
+	});
+	const redirected = new McpHttpClient({ url: hop.url, headers: { 'x-api-key': 'sekret' }, requestTimeoutMs: 2000 });
+	await redirected.start();
+	assert.ok(seen.length > 0, 'the redirect was followed');
+	assert.ok(seen.every(s => s.key === undefined), 'a custom credential header is not sent to the other origin');
+	redirected.dispose();
+	await hop.stop();
+	await target.stop();
+}
+
 // 4. Content flattening, which both transports share. A binary block is described, never
 // inlined: a screenshot's base64 is re-sent on every later agent step, and one of them
 // exceeds the whole per-request allowance on a small backend.

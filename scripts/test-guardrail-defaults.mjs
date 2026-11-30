@@ -68,6 +68,18 @@ for (const allowed of [
 	assert.equal(checkCommand(allowed, g).ok, true, `allowed: ${allowed}`);
 }
 
+// Windows path separators survive the scan (the quote/backslash-stripped copy turns `.git\config`
+// into `.gitconfig`), wrapper commands do not hide the verb, and cmd/PowerShell write verbs count.
+for (const blocked of [
+	'Copy-Item x .git\\config', 'copy x .git\\hooks\\pre-commit', 'Set-Content -Path .env -Value x', 'del .git\\index', 'move x .ssh\\authorized_keys',
+	'nohup cp x .env', 'nice -n 10 cp x .env', 'time mv x .git/config', 'sudo -u root cp x .env', 'cp x ".env "', 'cp x .env.', 'cp x .env::$DATA', 'Out-File -FilePath server.pem',
+]) {
+	assert.equal(checkCommand(blocked, g).ok, false, `blocked: ${blocked}`);
+}
+for (const allowed of ['Copy-Item x docs\\a.md', 'copy a.txt b.txt', 'nohup npm start', 'time npm test', 'Set-Content -Path notes.txt -Value x']) {
+	assert.equal(checkCommand(allowed, g).ok, true, `allowed: ${allowed}`);
+}
+
 // A timeout of 0, NaN or a negative number would kill every command at once; it falls back to the default.
 {
 	for (const bad of [0, NaN, -5, 'abc', undefined]) {

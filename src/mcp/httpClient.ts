@@ -28,6 +28,43 @@ export interface McpHttpConfig {
 	readonly requestTimeoutMs?: number;
 }
 
+/** Most redirects followed for one request. */
+const MAX_REDIRECTS = 5;
+/** The only request headers that survive a redirect to another origin; everything else may be a credential. */
+const CROSS_ORIGIN_HEADERS = new Set(['content-type', 'accept']);
+
+/**
+ * `fetch` that follows redirects itself. The platform's own redirect handling drops
+ * `Authorization` when the origin changes but forwards every other header, so a configured
+ * `x-api-key` would be sent to wherever a server (or anything in its path) redirected to.
+ * Here a hop to another origin keeps only {@link CROSS_ORIGIN_HEADERS}.
+ */
+async function fetchFollowing(url: string, init: { method: string; headers: Record<string, string>; body?: string; signal: AbortSignal }): Promise<Response> {
+	let current = url;
+	let { method, headers, body } = init;
+	for (let hop = 0; ; hop++) {
+		const response = await fetch(current, { method, headers, body, signal: init.signal, redirect: 'manual' });
+		const location = response.headers.get('location');
+		if (![301, 302, 303, 307, 308].includes(response.status) || !location) {
+			return response;
+		}
+		response.body?.cancel().catch(() => { /* not needed */ });
+		if (hop >= MAX_REDIRECTS) {
+			throw new Error(`MCP server redirected more than ${MAX_REDIRECTS} times.`);
+		}
+		const next = new URL(location, current);
+		if (next.origin !== new URL(current).origin) {
+			headers = Object.fromEntries(Object.entries(headers).filter(([name]) => CROSS_ORIGIN_HEADERS.has(name.toLowerCase())));
+		}
+		if (response.status !== 307 && response.status !== 308 && method === 'POST') {
+			method = 'GET';
+			body = undefined;
+			headers = Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'content-type'));
+		}
+		current = next.toString();
+	}
+}
+
 /** A non-2xx reply, carrying its status so the caller can react to a 404 specifically. */
 class HttpStatusError extends Error {
 	constructor(readonly status: number, statusText: string) {
@@ -209,12 +246,24 @@ export class McpHttpClient {
 	 * transport have no session to recover, so their 404s are reported as they are.
 	 */
 	private async postWithRecovery(body: string, timeoutMs: number, method: string): Promise<void> {
+		// A re-handshake in progress is about to replace the session id: posting now would go out
+		// without one (or with the dead one), so wait for it. Initialize itself IS that handshake.
+		if (method !== 'initialize' && this.reinitializing) {
+			await this.reinitializing;
+		}
+		const used = this.sessionId;
 		try {
 			await this.post(body, timeoutMs);
 		} catch (err) {
 			if (!(err instanceof HttpStatusError) || err.status !== 404 || !this.sessionId
 				|| method === 'initialize' || this.transport !== 'streamable' || !this.initParams || this.closed) {
 				throw err;
+			}
+			if (this.sessionId !== used) {
+				// A concurrent request already renewed the session while this one was in flight.
+				await this.reinitializing;
+				await this.post(body, timeoutMs);
+				return;
 			}
 			this.reinitializing ??= (async () => {
 				this.sessionId = undefined;
@@ -255,7 +304,7 @@ export class McpHttpClient {
 
 	/** One POST and the reading of its response, under `signal`. */
 	private async exchange(body: string, signal: AbortSignal): Promise<void> {
-		const response = await fetch(this.postUrl, {
+		const response = await fetchFollowing(this.postUrl, {
 			method: 'POST',
 			headers: this.headers('application/json, text/event-stream'),
 			body,
@@ -289,7 +338,7 @@ export class McpHttpClient {
 	 * that names where requests go. Every later reply arrives on this stream too.
 	 */
 	private async openLegacyStream(): Promise<void> {
-		const response = await fetch(this.config.url, {
+		const response = await fetchFollowing(this.config.url, {
 			method: 'GET',
 			headers: this.headers('text/event-stream'),
 			signal: this.streamAbort.signal,

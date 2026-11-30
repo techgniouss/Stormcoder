@@ -48,7 +48,11 @@ function segmentTest(glob: string): RegExp {
  * the same names the agent may not write (`.env`, keys, `.ssh`, `.git`, and the user's own list).
  */
 export function isSensitive(rel: string, protectedPaths: readonly string[]): boolean {
-	const segments = rel.replace(/\\/g, '/').split('/').filter(Boolean);
+	// Windows reads `.env::$DATA`, `.env.` and `.env ` as `.env`, so segments are compared without those suffixes.
+	const segments = rel.replace(/\\/g, '/').split('/').filter(Boolean).map(segment => {
+		const colon = segment.indexOf(':');
+		return (colon > 0 ? segment.slice(0, colon) : segment).replace(/[. ]+$/, '') || segment;
+	});
 	return [...ALWAYS_SENSITIVE, ...protectedPaths].some(glob => {
 		const test = segmentTest(glob.replace(/\/+$/, ''));
 		return segments.some(segment => test.test(segment));
@@ -131,11 +135,14 @@ export async function readMention(root: string, rawRel: string, protectedPaths: 
 	try {
 		const full = path.join(root, rel);
 		const [realRoot, realFile] = await Promise.all([fs.promises.realpath(root), fs.promises.realpath(full)]);
-		const inside = realFile === realRoot || realFile.startsWith(realRoot + path.sep);
+		// Compared through `path.relative`, not a string prefix: a root that ends in a separator (a drive
+		// root) or differs in case on Windows would otherwise reject, or confuse, every file.
+		const relative = path.relative(realRoot, realFile);
+		const inside = relative === '' || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative));
 		if (!inside) { return { ok: false, rel, reason: 'resolves to somewhere outside the project' }; }
 		// A link inside the project can point at a protected file that is also inside it (a harmless name
 		// resolving onto a key file, a folder link onto the ssh folder): the resolved path is checked too.
-		const resolvedRel = path.relative(realRoot, realFile).replace(/\\/g, '/');
+		const resolvedRel = relative.replace(/\\/g, '/');
 		if (isSensitive(resolvedRel, protectedPaths)) {
 			return { ok: false, rel, reason: 'resolves to a protected file (keys, credentials, .git), so it is never attached' };
 		}

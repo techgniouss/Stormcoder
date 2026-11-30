@@ -75,9 +75,21 @@ export class CancellationTokenSource {
 	readonly token: CancellationToken;
 	constructor() {
 		const state = this.state;
+		const emitter = this.emitter;
 		this.token = {
 			get isCancellationRequested() { return state.cancelled; },
-			onCancellationRequested: this.emitter.event,
+			// As in VS Code, a listener added after cancellation still hears about it (on the next tick).
+			onCancellationRequested: (listener, thisArgs, disposables) => {
+				if (!state.cancelled) {
+					return emitter.event(listener, thisArgs, disposables);
+				}
+				const timer = setTimeout(() => {
+					try { (thisArgs ? listener.bind(thisArgs) : listener)(undefined); } catch (err) { console.error('[host] event listener failed:', err); }
+				}, 0);
+				const d = new Disposable(() => clearTimeout(timer));
+				disposables?.push(d);
+				return d;
+			},
 		};
 	}
 	cancel(): void {
@@ -204,13 +216,22 @@ export class Range {
 	readonly start: Position;
 	readonly end: Position;
 	constructor(startLine: number | Position, startCharacter: number | Position, endLine?: number, endCharacter?: number) {
+		let start: Position;
+		let end: Position;
 		if (typeof startLine === 'number' && typeof startCharacter === 'number') {
-			this.start = new Position(startLine, startCharacter);
-			this.end = new Position(endLine ?? startLine, endCharacter ?? startCharacter);
+			start = new Position(startLine, startCharacter);
+			end = new Position(endLine ?? startLine, endCharacter ?? startCharacter);
 		} else {
-			this.start = startLine as Position;
-			this.end = startCharacter as Position;
+			start = startLine as Position;
+			end = startCharacter as Position;
 		}
+		// As in VS Code, a range given backwards is normalised so `start` is never after `end`
+		// (a reversed range would otherwise slice to an empty string in `getText`).
+		if (end.isBefore(start)) {
+			[start, end] = [end, start];
+		}
+		this.start = start;
+		this.end = end;
 	}
 	get isEmpty(): boolean { return this.start.isEqual(this.end); }
 }
@@ -340,7 +361,20 @@ function readObjectFile<V>(file: string): Record<string, V> {
 	if (!read.error && isPlainObject(read.value)) {
 		return read.value as Record<string, V>;
 	}
-	const moved = quarantineFile(file);
+	// A file that could not even be read (locked by a scanner, a permission error) may be perfectly
+	// good: keep a copy for recovery rather than moving the only one away.
+	const unreadable = !!read.error && /\b(EBUSY|EACCES|EPERM|EMFILE|ENFILE|EIO|EAGAIN|EISDIR)\b/.test(read.error);
+	let moved: string | undefined;
+	if (unreadable) {
+		try {
+			moved = `${file}.unreadable-${Date.now()}`;
+			fs.copyFileSync(file, moved);
+		} catch {
+			moved = undefined;
+		}
+	} else {
+		moved = quarantineFile(file);
+	}
 	logHost(`${file} could not be read (${read.error ?? 'not a JSON object'}); ${moved ? `moved to ${moved}` : 'left in place'} and starting empty.`);
 	return {};
 }
@@ -536,7 +570,12 @@ function makeConfiguration(section: string): WorkspaceConfiguration {
 	return {
 		get<T>(key: string, defaultValue?: T): T | undefined {
 			const v = lookup(full(key));
-			return (v === undefined || v === null ? defaultValue : v) as T | undefined;
+			if (v === undefined || v === null) {
+				return defaultValue;
+			}
+			// Callers get their own copy, as in VS Code: mutating an array or object read from a
+			// setting must not change the stored settings (or the shared defaults) behind its back.
+			return (typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v) as T | undefined;
 		},
 		has: key => full(key) in settings || full(key) in settingDefaults(),
 		inspect: <T>(key: string) => ({ key: full(key), defaultValue: settingDefaults()[full(key)] as T | undefined, globalValue: settings[full(key)] as T | undefined }),
@@ -545,12 +584,24 @@ function makeConfiguration(section: string): WorkspaceConfiguration {
 				throw new Error(`settings.json is not valid JSON (${settingsError}); fix it before changing settings.`);
 			}
 			const k = full(key);
+			const had = k in settings;
+			const previous = settings[k];
 			if (value === undefined) {
 				delete settings[k];
 			} else {
 				settings[k] = value;
 			}
-			writeJsonFile(settingsFile, settings);
+			try {
+				writeJsonFile(settingsFile, settings);
+			} catch (err) {
+				// Memory must not say what the disk does not: put the old value back before reporting.
+				if (had) {
+					settings[k] = previous;
+				} else {
+					delete settings[k];
+				}
+				throw err;
+			}
 			configEmitter.fire({ affectsConfiguration: s => k === s || k.startsWith(s + '.') });
 		},
 	};
@@ -1008,8 +1059,12 @@ const uriHandlers: UriHandler[] = [];
 
 /** Delivers an OS-routed `stormcoder://` link to the registered handler (OAuth callbacks). */
 export function deliverUri(uri: string): void {
-	for (const h of uriHandlers) {
-		h.handleUri(Uri.parse(uri));
+	for (const h of [...uriHandlers]) {
+		try {
+			h.handleUri(Uri.parse(uri));
+		} catch (err) {
+			console.error('[host] uri handler failed:', err);
+		}
 	}
 }
 
@@ -1072,6 +1127,14 @@ export const window = {
 	createOutputChannel(name: string): OutputChannel {
 		const file = path.join(host().userDataDir, 'logs', `${name.replace(/[^\w.-]+/g, '_')}.log`);
 		fs.mkdirSync(path.dirname(file), { recursive: true });
+		// The log is append-only; keep one previous generation so it cannot grow without bound.
+		try {
+			if (fs.statSync(file).size > 5 * 1024 * 1024) {
+				fs.renameSync(file, `${file}.1`);
+			}
+		} catch {
+			// no log yet, or it cannot be rotated; appending still works
+		}
 		const write = (line: string) => {
 			fs.appendFile(file, line, () => undefined);
 			host().notify({ kind: 'log', channel: name, line });
@@ -1167,8 +1230,11 @@ function createView(id: ViewId) {
 		onDidReceiveMessage: messages.event,
 		asWebviewUri: uri => {
 			// Files under the app root become asset URLs; anything else is passed through.
+			if (!isInside(host().appRoot, uri.fsPath)) {
+				return uri;
+			}
 			const rel = path.relative(host().appRoot, uri.fsPath).replace(/\\/g, '/');
-			return rel.startsWith('..') ? uri : Uri.parse(`${ASSET_ORIGIN}/${rel}`);
+			return Uri.parse(`${ASSET_ORIGIN}/${rel}`);
 		},
 		postMessage: async message => { host().postToView(id, message); return true; },
 		get html() { return html; },
@@ -1183,9 +1249,21 @@ function createView(id: ViewId) {
 		show: () => host().notify({ kind: 'focus', view: id }),
 		reveal: () => host().notify({ kind: 'focus', view: id }),
 		dispose: () => view.fireDispose(),
-		fireDispose: () => { liveViews.delete(id); disposed.fire(); },
+		// Once only, and never unregisters a newer view that has since taken this id over
+		// (a stale subscription disposed after a folder switch would otherwise silence it).
+		fireDispose: () => {
+			if (isDisposed) {
+				return;
+			}
+			isDisposed = true;
+			if (liveViews.get(id) === view) {
+				liveViews.delete(id);
+			}
+			disposed.fire();
+		},
 		receive: (message: unknown) => messages.fire(message),
 	};
+	let isDisposed = false;
 	liveViews.set(id, view);
 	return view;
 }

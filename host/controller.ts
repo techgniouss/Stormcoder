@@ -259,21 +259,29 @@ export class Controller {
 		return this.chain;
 	}
 
-	private startNow(): void {
-		if (this.context) {
+	/** Deactivates the engine and disposes everything it registered (MCP servers, the remote relay, the gateway), once. */
+	private teardownEngine(): void {
+		const context = this.context;
+		this.context = undefined;
+		if (!context) {
+			return;
+		}
+		try {
+			this.engine.deactivate();
+		} catch (err) {
+			console.error('deactivate failed', err);
+		}
+		for (const d of context.subscriptions) {
 			try {
-				this.engine.deactivate();
+				d.dispose();
 			} catch (err) {
-				console.error('deactivate failed', err);
-			}
-			for (const d of this.context.subscriptions) {
-				try {
-					d.dispose();
-				} catch (err) {
-					console.error('dispose failed', err);
-				}
+				console.error('dispose failed', err);
 			}
 		}
+	}
+
+	private startNow(): void {
+		this.teardownEngine();
 		// Prompts the old engine was waiting on can never be answered meaningfully now.
 		this.resolvePending();
 		resetHost();
@@ -292,11 +300,9 @@ export class Controller {
 
 	async shutdown(): Promise<void> {
 		await this.chain;
-		try {
-			this.engine.deactivate();
-		} catch {
-			// quitting; nothing useful to do with it
-		}
+		// Disposing the subscriptions too: without it, stdio MCP servers and the remote relay's child
+		// processes outlived the app (they were only ever stopped when the folder changed).
+		this.teardownEngine();
 	}
 
 	async openFolder(folder?: string): Promise<void> {

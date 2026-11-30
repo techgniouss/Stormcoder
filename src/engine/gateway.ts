@@ -603,6 +603,10 @@ function readBody(req: http.IncomingMessage, limit: number, drainMs: number): Pr
 		if (declared > limit) {
 			reject(new BodyError(413, `The request is larger than the ${limit} byte limit.`));
 			req.resume();
+			// Same bounded drain as an upload that turns out too big mid-stream: an endless body must not hold a slot.
+			const cut = setTimeout(() => req.destroy(), drainMs);
+			cut.unref();
+			req.once('close', () => clearTimeout(cut));
 			return;
 		}
 		const chunks: Buffer[] = [];

@@ -327,5 +327,52 @@ if (process.platform !== 'win32') {
 	env.configureHost(baseEnv);
 }
 
+// A backwards range is normalised, as in VS Code.
+{
+	const r = new vs.Range(new vs.Position(3, 4), new vs.Position(1, 2));
+	assert.deepEqual([r.start.line, r.start.character, r.end.line, r.end.character], [1, 2, 3, 4]);
+	assert.equal(new vs.Range(0, 5, 0, 1).start.character, 1);
+}
+
+// A listener added after cancellation still hears about it.
+{
+	const src = new vs.CancellationTokenSource();
+	src.cancel();
+	let heard = 0;
+	src.token.onCancellationRequested(() => { heard++; });
+	await new Promise(resolve => setTimeout(resolve, 20));
+	assert.equal(heard, 1, 'late listener is called once');
+	const live = new vs.CancellationTokenSource();
+	let liveHeard = 0;
+	live.token.onCancellationRequested(() => { liveHeard++; });
+	live.cancel();
+	live.cancel();
+	assert.equal(liveHeard, 1);
+}
+
+// A configuration value is a copy: mutating it never changes the stored setting.
+{
+	await vs.workspace.getConfiguration('stormcoder').update('test.list', ['a']);
+	const got = vs.workspace.getConfiguration('stormcoder').get('test.list');
+	got.push('b');
+	assert.deepEqual(vs.workspace.getConfiguration('stormcoder').get('test.list'), ['a']);
+	await vs.workspace.getConfiguration('stormcoder').update('test.list', undefined);
+}
+
+// A webview view disposed twice, or after a newer one took its id, does not unregister the newer one.
+{
+	let delivered = 0;
+	const providerFor = () => ({ resolveWebviewView: view => { view.webview.onDidReceiveMessage(() => { delivered++; }); } });
+	const first = vs.window.registerWebviewViewProvider('x', providerFor());
+	const second = vs.window.registerWebviewViewProvider('x', providerFor());
+	first.dispose();
+	first.dispose();
+	vs.deliverToView('chat', { type: 'ping' });
+	assert.equal(delivered, 1, 'the newer view still receives messages');
+	second.dispose();
+	vs.deliverToView('chat', { type: 'ping' });
+	assert.equal(delivered, 1, 'a disposed view no longer does');
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('test-host: all assertions passed');

@@ -401,7 +401,12 @@ export class HostE2E {
 			} catch {
 				return false;
 			}
-			const accepted = await acceptClaim(p.ps, deviceId, phonePub);
+			let accepted: AcceptedClaim;
+			try {
+				accepted = await acceptClaim(p.ps, deviceId, phonePub);
+			} catch {
+				return false; // a public key that is not a point on the curve
+			}
 			await this.keys.store(KEY_PREFIX + deviceId, b64u(join([accepted.c2h, accepted.h2c], false)));
 			this.devices[deviceId] = {
 				name, createdAt: t, confirmed: false, hk: b64u(accepted.hostPub), hm: b64u(accepted.hostMac), lastOutS: 0, lastInS: 0,

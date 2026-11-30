@@ -40,6 +40,12 @@ try {
 	assert.equal(compareVersions('v1.3.6', '1.3.6'), 0);
 	assert.equal(compareVersions('1.3.6-beta.1', '1.3.6'), -1);
 	assert.equal(compareVersions('1.3', '1.3.1'), -1);
+	assert.equal(compareVersions('1.0.0-rc.10', '1.0.0-rc.9'), 1, 'numeric identifiers compare numerically');
+	assert.equal(compareVersions('1.0.0-rc.1', '1.0.0'), -1);
+	assert.equal(compareVersions('1.0.0', '1.0.0-rc.1'), 1);
+	assert.equal(compareVersions('1.0.0-alpha', '1.0.0-alpha.1'), -1, 'a longer list wins a tie');
+	assert.equal(compareVersions('1.0.0-1', '1.0.0-alpha'), -1, 'numeric sorts below alphanumeric');
+	assert.equal(compareVersions('1.0.0+build5', '1.0.0'), 0, 'build metadata is ignored');
 
 	// An updater that will not load (autoUpdater missing) does not end in a bare error: the release is still reported.
 	{

@@ -76,7 +76,7 @@ const file = rel => path.join(ws, rel);
 	const realRead = vs.workspace.fs.readFile.bind(vs.workspace.fs);
 	let busy = 0;
 	vs.workspace.fs.readFile = async uri => {
-		if (busy > 0 && String(uri.fsPath).endsWith('.stormcoder/memory.md')) { busy--; throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' }); }
+		if (busy > 0 && String(uri.fsPath).replaceAll('\\', '/').endsWith('.stormcoder/memory.md')) { busy--; throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' }); }
 		return realRead(uri);
 	};
 	try {
@@ -289,6 +289,7 @@ const file = rel => path.join(ws, rel);
 	assert.doesNotMatch(hit, /login/);
 	assert.match(mem.recallMemory(entries, records, 'login'), /Fix the login redirect\. Changed: src\/login\.ts\. Not verified\./);
 	assert.match(mem.recallMemory(entries, records, 'src/cache.ts'), /Add sqlite cache layer/, 'a changed path is searchable');
+	assert.match(mem.recallMemory(entries, records, 'the linter.'), /Run the linter/, 'a sentence-final full stop is not part of the word');
 	assert.match(mem.recallMemory(entries, records, 'kubernetes'), /Nothing in project memory matches "kubernetes"/);
 	assert.equal(mem.recallMemory(entries, records, '', 2).split('\n').length, 3, 'an empty query lists the newest, limited');
 	assert.match(mem.recallMemory(entries, records, '').split('\n')[1], /Fix the login redirect/, 'newest first');

@@ -16,7 +16,7 @@ Module._load = function (request, parent, isMain) {
 	if (request === 'vscode') {
 		const Uri = {
 			file: p => ({ fsPath: p, toString: () => `file://${p}` }),
-			joinPath: (base, ...parts) => ({ fsPath: path.posix.join(base.fsPath.replace(/\\/g, '/'), ...parts), toString: () => '' }),
+			joinPath: (base, ...parts) => ({ fsPath: path.join(base.fsPath, ...parts), toString: () => '' }),
 		};
 		return {
 			Uri,

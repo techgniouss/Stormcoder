@@ -38,6 +38,8 @@ const MAX_READ_CHARS = 24_000;
 const IMAGE_TYPES: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
 /** Largest image attached; providers reject bigger ones (Anthropic: 5 MB). */
 const MAX_IMAGE_BYTES = 4 * 1_048_576;
+/** Largest file `read_file` loads into memory at all, whatever page of it is asked for. */
+const MAX_READ_BYTES = 64 * 1_048_576;
 /** Budget charge for one viewed image: a typical screenshot after the provider scales it. */
 const IMAGE_TOKENS = 1_600;
 
@@ -899,6 +901,16 @@ async function rememberFact(root: vscode.Uri, type: string, text: string, scope:
 
 async function readFile(target: WorkspacePath, offset?: number, limit?: number, maxChars = MAX_READ_CHARS): Promise<ToolResult> {
 	const path = target.display;
+	// Looked at before the read, which loads the whole file: a multi-gigabyte log or database
+	// would otherwise be pulled into memory just to show its first page.
+	try {
+		const info = await vscode.workspace.fs.stat(target.uri);
+		if (typeof info.size === 'number' && info.size > MAX_READ_BYTES) {
+			return { result: `${path} is ${Math.round(info.size / 1_048_576)} MB, too large for read_file (limit ${MAX_READ_BYTES / 1_048_576} MB). Look at part of it with run_command (head, tail, grep) or search_files.`, isError: true };
+		}
+	} catch {
+		// A file that cannot be stat'ed reports its own error from the read below.
+	}
 	let bytes: Uint8Array;
 	try {
 		bytes = await vscode.workspace.fs.readFile(target.uri);
@@ -1204,7 +1216,8 @@ async function searchFilesByScan(query: string, isRegex: boolean, glob: string, 
 			if (file.bytes.byteLength > SEARCH_SKIP_FILE_BYTES || file.bytes.slice(0, 1024).includes(0)) {
 				continue; // too big or binary
 			}
-			const lines = decoder.decode(file.bytes).split('\n');
+			// CRLF files split on the line ending, or a `foo$` pattern could never match their lines.
+			const lines = decoder.decode(file.bytes).split(/\r?\n/);
 			let lastShown = -1;
 			for (let i = 0; i < lines.length && matches.length < SEARCH_MAX_MATCHES; i++) {
 				if (!re.test(lines[i])) {
@@ -1304,8 +1317,16 @@ async function readIfExists(uri: vscode.Uri): Promise<string | undefined> {
 	let bytes: Uint8Array;
 	try {
 		bytes = await vscode.workspace.fs.readFile(uri);
-	} catch {
-		return undefined;
+	} catch (err) {
+		// Only "not there" means a file can be created. A permission error, a directory or a
+		// file another process holds is not absence, and treating it as such turned an edit
+		// into an unguarded "create" that skipped the diff and the shrink check.
+		const code = (err as { code?: string } | undefined)?.code ?? '';
+		const message = err instanceof Error ? err.message : String(err);
+		if (code === 'FileNotFound' || code === 'ENOENT' || code === 'ENOTDIR' || /ENOENT|not found|no such file/i.test(message)) {
+			return undefined;
+		}
+		throw err;
 	}
 	try {
 		// `ignoreBOM` keeps a leading U+FEFF in the text instead of silently dropping it, so an
@@ -1338,7 +1359,7 @@ const CLOBBER_MIN_CHARS = 200;
  * workspace has no local path to resolve, and the error path is "allow", matching how an
  * unresolvable root is treated.
  */
-async function linkEscape(target: WorkspacePath): Promise<string | undefined> {
+async function linkEscape(target: WorkspacePath, g: Guardrails): Promise<string | undefined> {
 	if (target.uri.scheme !== 'file') {
 		return undefined;
 	}
@@ -1349,14 +1370,25 @@ async function linkEscape(target: WorkspacePath): Promise<string | undefined> {
 		return undefined;
 	}
 	const blocked = (real: string): string => `Writing ${target.display} is blocked: it resolves through a link to ${real}, outside the workspace.`;
+	const outside = (rel: string): boolean => rel === '..' || rel.startsWith(`..${nodePath.sep}`) || nodePath.isAbsolute(rel);
+	// A link that stays inside the workspace can still point at a protected file (a harmless name
+	// resolving onto a key file, or onto `.git`), so the resolved path gets the protected-path check
+	// that the link's own name skipped.
+	const protectedHit = (resolved: string): string | undefined => {
+		const rel = nodePath.relative(root, resolved).replace(/\\/g, '/');
+		if (!rel) {
+			return undefined;
+		}
+		const guard = checkPath(target.root, rel, true, g);
+		return guard.ok ? undefined : `Writing ${target.display} is blocked: it resolves through a link to ${rel}. ${guard.reason ?? ''}`.trim();
+	};
 	let hops = 0;
+	// What was climbed off the end while looking for something that exists: a new file's own name.
+	let tail = '';
 	for (let probe = target.uri.fsPath; ;) {
 		try {
 			const real = await fsp.realpath(probe);
-			const rel = nodePath.relative(root, real);
-			return rel === '..' || rel.startsWith(`..${nodePath.sep}`) || nodePath.isAbsolute(rel)
-				? blocked(real)
-				: undefined;
+			return outside(nodePath.relative(root, real)) ? blocked(real) : protectedHit(nodePath.join(real, tail));
 		} catch {
 			// realpath fails for a dangling link too, and climbing to the parent would then
 			// approve a write that creates the link's target. Look at the probe itself.
@@ -1371,8 +1403,7 @@ async function linkEscape(target: WorkspacePath): Promise<string | undefined> {
 					return `Writing ${target.display} is blocked: ${probe} could not be resolved safely.`;
 				}
 				const dest = nodePath.resolve(nodePath.dirname(probe), await fsp.readlink(probe));
-				const rel = nodePath.relative(root, dest);
-				if (rel === '..' || rel.startsWith(`..${nodePath.sep}`) || nodePath.isAbsolute(rel)) {
+				if (outside(nodePath.relative(root, dest))) {
 					return blocked(dest);
 				}
 				probe = dest;
@@ -1382,6 +1413,7 @@ async function linkEscape(target: WorkspacePath): Promise<string | undefined> {
 			if (parent === probe) {
 				return undefined;
 			}
+			tail = tail ? nodePath.join(nodePath.basename(probe), tail) : nodePath.basename(probe);
 			probe = parent;
 		}
 	}
@@ -1389,7 +1421,7 @@ async function linkEscape(target: WorkspacePath): Promise<string | undefined> {
 
 async function writeFile(target: WorkspacePath, content: string, approver: ToolApprover, g: Guardrails): Promise<ToolResult> {
 	const path = target.display;
-	const escape = await linkEscape(target);
+	const escape = await linkEscape(target, g);
 	if (escape) {
 		return { result: escape, isError: true };
 	}
@@ -1756,7 +1788,7 @@ function applyEdit(current: string, edit: FileEdit, path: string, label: string)
 
 async function editFile(target: WorkspacePath, edits: FileEdit[], approver: ToolApprover, g: Guardrails): Promise<ToolResult> {
 	const path = target.display;
-	const escape = await linkEscape(target);
+	const escape = await linkEscape(target, g);
 	if (escape) {
 		return { result: escape, isError: true };
 	}
@@ -1937,7 +1969,7 @@ const FRONT_ENDS: Record<string, keyof typeof VERIFY_SUBCOMMANDS> = {
 export function isVerificationCommand(command: string): boolean {
 	const segments = splitShellSegments(command);
 	// `npm test || true` swallows the failure, so a red run would read as a pass.
-	if (segments.some(seg => seg.op === '||' && /^\s*(true|:|exit\s+0)\s*$/.test(seg.next))) {
+	if (segments.some(seg => (seg.op === '||' || seg.op === ';' || seg.op === '\n') && /^\s*(true|:|exit\s+0)\s*$/.test(seg.next))) {
 		return false;
 	}
 	return segments.some(seg => isVerificationSegment(seg.text));
@@ -2143,11 +2175,15 @@ function htmlToText(html: string): string {
 		.replace(/<li[^>]*>/gi, '- ')
 		.replace(/<[^>]+>/g, ' ')
 		.replace(/&nbsp;/gi, ' ')
-		.replace(/&amp;/gi, '&')
 		.replace(/&lt;/gi, '<')
 		.replace(/&gt;/gi, '>')
 		.replace(/&quot;/gi, '"')
-		.replace(/&#(\d+);/g, (_m, code) => String.fromCharCode(Number(code)))
+		.replace(/&#(\d+);/g, (_m, code) => {
+			const point = Number(code);
+			return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : ' ';
+		})
+		// Last, so `&amp;lt;` stays the literal text `&lt;` instead of decoding twice into `<`.
+		.replace(/&amp;/gi, '&')
 		.replace(/[ \t]+/g, ' ')
 		.replace(/ *\n */g, '\n')
 		.replace(/\n{3,}/g, '\n\n')
@@ -2325,6 +2361,13 @@ export function isPrivateHost(hostname: string): boolean {
 	if (groups.slice(0, 5).every(x => x === 0) && (groups[5] === 0xffff || groups[5] === 0)) {
 		return isPrivateIPv4([groups[6] >> 8, groups[6] & 255, groups[7] >> 8, groups[7] & 255]);
 	}
+	// 64:ff9b::/96 (NAT64) carries an IPv4 address in its last 32 bits, as does 2002::/16 (6to4) in bits 16-47.
+	if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every(x => x === 0)) {
+		return isPrivateIPv4([groups[6] >> 8, groups[6] & 255, groups[7] >> 8, groups[7] & 255]);
+	}
+	if (groups[0] === 0x2002) {
+		return isPrivateIPv4([groups[1] >> 8, groups[1] & 255, groups[2] >> 8, groups[2] & 255]);
+	}
 	return (groups[0] & 0xfe00) === 0xfc00 || (groups[0] & 0xffc0) === 0xfe80 || (groups[0] & 0xffc0) === 0xfec0;
 }
 
@@ -2389,7 +2432,8 @@ async function readCapped(response: Response, maxBytes: number): Promise<string>
 	} finally {
 		reader.cancel().catch(() => { /* already going away */ });
 	}
-	return text;
+	// Flushes a multi-byte sequence the last chunk (or the byte cap) left half-read.
+	return text + decoder.decode();
 }
 
 /** How long Stop waits for a killed command to exit before returning anyway. */
@@ -2528,8 +2572,12 @@ async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, ap
 			});
 		};
 
-		child.stdout?.on('data', (chunk: Buffer) => collector.add(chunk.toString()));
-		child.stderr?.on('data', (chunk: Buffer) => collector.add(chunk.toString()));
+		// Decoded by the stream, which carries a multi-byte character split across two chunks over
+		// to the next one; `chunk.toString()` per chunk turned each such split into U+FFFD.
+		child.stdout?.setEncoding('utf8');
+		child.stderr?.setEncoding('utf8');
+		child.stdout?.on('data', (chunk: string) => collector.add(chunk));
+		child.stderr?.on('data', (chunk: string) => collector.add(chunk));
 		child.on('error', err => finish({ result: `Command failed to run: ${err.message}`, isError: true }));
 		child.on('close', (code, exitSignal) => {
 			if (stopped) {
@@ -2589,14 +2637,16 @@ function startBackgroundCommand(dir: vscode.Uri, command: string, shell: string 
 	const id = `bg${nextBackgroundId++}`;
 	const entry: BackgroundCommand = { child, command, pending: '', dropped: 0, waiters: [] };
 	const wake = () => entry.waiters.splice(0).forEach(w => w());
-	const add = (chunk: Buffer) => {
-		entry.pending += chunk.toString();
+	const add = (chunk: string) => {
+		entry.pending += chunk;
 		if (entry.pending.length > MAX_BACKGROUND_BUFFER) {
 			entry.dropped += entry.pending.length - MAX_BACKGROUND_BUFFER;
 			entry.pending = entry.pending.slice(-MAX_BACKGROUND_BUFFER);
 		}
 		wake();
 	};
+	child.stdout?.setEncoding('utf8');
+	child.stderr?.setEncoding('utf8');
 	child.stdout?.on('data', add);
 	child.stderr?.on('data', add);
 	child.on('error', err => { entry.exit = `failed to run: ${err.message}`; wake(); });
@@ -2772,7 +2822,7 @@ async function editNotebook(target: WorkspacePath, args: Record<string, unknown>
 	if (!/\.ipynb$/i.test(path)) {
 		return { result: `${path} is not a .ipynb file. Use edit_file for other files.`, isError: true };
 	}
-	const escape = await linkEscape(target);
+	const escape = await linkEscape(target, g);
 	if (escape) {
 		return { result: escape, isError: true };
 	}

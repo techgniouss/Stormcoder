@@ -134,9 +134,9 @@ export class GrokProvider extends OAuthProxyChatProvider {
 		};
 	}
 
-	protected async mintToken(storedCredential: string, signal: AbortSignal): Promise<WireSession> {
+	protected async mintToken(storedCredential: string, signal: AbortSignal, force = false): Promise<WireSession> {
 		const cred = parseCredential(storedCredential);
-		if (cred.accessToken && cred.expiresAt - Date.now() > 5 * 60_000) {
+		if (!force && cred.accessToken && cred.expiresAt - Date.now() > 5 * 60_000) {
 			return { token: cred.accessToken, expiresAt: cred.expiresAt };
 		}
 		if (!cred.refreshToken) {

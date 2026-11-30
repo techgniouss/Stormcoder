@@ -172,6 +172,9 @@ async function download(
 	onProgress: ((message: string) => void) | undefined, label: string,
 ): Promise<void> {
 	const expected = expectedHash(dist);
+	// The checksum came over the (https) registry connection; a tarball URL that downgrades to plain
+	// http would still be hash-checked, but is refused anyway rather than fetched in the clear.
+	assertSecureRegistry(url);
 	let response: Response;
 	try {
 		response = await doFetch(url, { signal });
@@ -503,8 +506,11 @@ async function doInstall(options: InstallOptions): Promise<InstallResult> {
 	if (!platformName) {
 		throw new Error(`The Claude Agent SDK has no build for ${platform} on ${arch}.`);
 	}
-	const platformVersion = meta.optionalDependencies![platformName];
-	const platformMeta = await getJson<{ dist?: Dist }>(`${registry}/${scoped(platformName)}/${platformVersion}`, doFetch, options.signal, 'application/json');
+	// The registry endpoint takes an exact version. The platform builds are published in lockstep with
+	// the SDK, so a range or tag in `optionalDependencies` (which would 404 here) falls back to its version.
+	const declared = meta.optionalDependencies![platformName];
+	const platformVersion = /^[0-9]+[.][0-9]+[.][0-9]+(?:[-+][0-9A-Za-z.+-]+)?$/.test(declared) ? declared : version;
+	const platformMeta = await getJson<{ dist?: Dist }>(`${registry}/${scoped(platformName)}/${encodeURIComponent(platformVersion)}`, doFetch, options.signal, 'application/json');
 	if (!meta.dist?.tarball || !platformMeta.dist?.tarball) {
 		throw new Error('The registry did not say where to download the package from.');
 	}
@@ -545,7 +551,12 @@ async function doInstall(options: InstallOptions): Promise<InstallResult> {
 			throw err;
 		}
 		fs.rmSync(backup, { recursive: true, force: true });
-		fs.writeFileSync(path.join(options.dir, 'install.json'), JSON.stringify({ version, platformPackage: platformName, installedAt: new Date().toISOString() }, null, 2));
+		try {
+			fs.writeFileSync(path.join(options.dir, 'install.json'), JSON.stringify({ version, platformPackage: platformName, installedAt: new Date().toISOString() }, null, 2));
+		} catch {
+			// The install itself landed; the record is bookkeeping, and reporting a failure now would
+			// tell the person to retry something that already worked.
+		}
 		report(`Installed Claude Agent SDK ${version}.`);
 		return { version, platformPackage: platformName, dir: options.dir };
 	} finally {

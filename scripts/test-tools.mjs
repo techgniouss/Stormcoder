@@ -738,7 +738,7 @@ function reset(initial = {}, options = {}) {
 }
 
 // 27. A dangling symlink pointing outside the workspace cannot be written through.
-{
+dangling: {
 	const fsMod = await import('node:fs');
 	const osMod = await import('node:os');
 	const pathMod = await import('node:path');
@@ -747,10 +747,16 @@ function reset(initial = {}, options = {}) {
 	const outside = pathMod.join(base, 'outside');
 	fsMod.mkdirSync(ws);
 	fsMod.mkdirSync(outside);
-	fsMod.symlinkSync(pathMod.join(outside, 'new.txt'), pathMod.join(ws, 'dangling'));
-	fsMod.symlinkSync(pathMod.join(outside, 'nodir'), pathMod.join(ws, 'dir'));
-	fsMod.symlinkSync(pathMod.join(ws, 'inner.txt'), pathMod.join(ws, 'inside'));
+	let canLink = true;
 	try {
+		fsMod.symlinkSync(pathMod.join(outside, 'new.txt'), pathMod.join(ws, 'dangling'));
+		fsMod.symlinkSync(pathMod.join(outside, 'nodir'), pathMod.join(ws, 'dir'));
+		fsMod.symlinkSync(pathMod.join(ws, 'inner.txt'), pathMod.join(ws, 'inside'));
+	} catch {
+		canLink = false; // creating symlinks needs elevation on Windows: nothing to assert here
+	}
+	try {
+		if (!canLink) { break dangling; }
 		reset({});
 		setFolders([[ws, 'ws']]);
 		for (const p of ['dangling', 'dir/f.txt']) {
@@ -767,6 +773,70 @@ function reset(initial = {}, options = {}) {
 		fsMod.rmSync(base, { recursive: true, force: true });
 		setFolders([[ROOT, 'repo']]);
 	}
+}
+
+// 28. A link that stays inside the workspace but points at a protected file is a protected write,
+// and so is a Windows alias of a protected name (trailing dot or space, alternate data stream).
+{
+	const fsMod = await import('node:fs');
+	const pathMod = await import('node:path');
+	const osMod = await import('node:os');
+	const base = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), 'storm-prot-'));
+	const ws = pathMod.join(base, 'ws');
+	fsMod.mkdirSync(pathMod.join(ws, '.git'), { recursive: true });
+	fsMod.writeFileSync(pathMod.join(ws, 'secret.pem'), 'k');
+	let linked = true;
+	try {
+		fsMod.symlinkSync(pathMod.join(ws, 'secret.pem'), pathMod.join(ws, 'harmless.txt'));
+		fsMod.symlinkSync(pathMod.join(ws, '.git'), pathMod.join(ws, 'docs'), 'junction');
+	} catch {
+		linked = false; // no permission to create links on this machine
+	}
+	try {
+		reset({}, { 'guardrails.protectedPaths': ['.git', '*.pem'] });
+		setFolders([[ws, 'ws']]);
+		if (linked && pathMod.sep === '/') {
+			for (const p of ['harmless.txt', 'docs/hooks/pre-commit']) {
+				const got = await run('write_file', { path: p, content: 'x' });
+				assert.strictEqual(got.isError, true, `blocked through a link: ${p}`);
+				assert.match(got.result, /protected path/);
+			}
+			assert.strictEqual(files.size, 0, 'nothing was written');
+		}
+	} finally {
+		fsMod.rmSync(base, { recursive: true, force: true });
+		setFolders([[ROOT, 'repo']]);
+	}
+	reset({}, { 'guardrails.protectedPaths': ['.git', '*.pem'] });
+	for (const p of ['a.pem.', 'a.pem ', '.git.', 'a.pem::$DATA', 'src/.git /config']) {
+		const got = await run('write_file', { path: p, content: 'x' });
+		assert.strictEqual(got.isError, true, `blocked alias: ${p}`);
+		assert.match(got.result, /protected path/);
+	}
+}
+
+// 29. An unreadable file is not an absent one: edit_file must not turn it into "create".
+{
+	reset({ '/repo/a.txt': 'x' });
+	const read = vscodeStub.workspace.fs.readFile;
+	vscodeStub.workspace.fs.readFile = async () => { const err = new Error('EACCES: permission denied'); err.code = 'NoPermissions'; throw err; };
+	try {
+		const got = await run('write_file', { path: 'a.txt', content: 'y' });
+		assert.strictEqual(got.isError, true);
+		assert.match(got.result, /permission denied/);
+		assert.strictEqual(files.get('/repo/a.txt'), 'x', 'the file was not overwritten as a "new" one');
+	} finally {
+		vscodeStub.workspace.fs.readFile = read;
+	}
+}
+
+// 30. A swallowed failure after `;` does not count as a verification, and NAT64 hides no private host.
+{
+	const { isVerificationCommand, isPrivateHost } = await import(new URL('../out/agent/tools.js', import.meta.url));
+	assert.strictEqual(isVerificationCommand('npm test; true'), false);
+	assert.strictEqual(isVerificationCommand('npm test; echo done'), true);
+	assert.strictEqual(isPrivateHost('64:ff9b::7f00:1'), true, 'NAT64 loopback');
+	assert.strictEqual(isPrivateHost('64:ff9b::808:808'), false, 'NAT64 public');
 }
 
 console.log('test-tools: all assertions passed');

@@ -10,8 +10,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const root = path.resolve(new URL('..', import.meta.url).pathname);
+const root = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const pwa = path.join(root, 'openvs-relay', 'pwa');
 const out = fs.mkdtempSync(path.join(os.tmpdir(), 'android-www-'));
 const run = spawnSync(process.execPath, [path.join(root, 'android', 'scripts', 'build-web.mjs'), '--out', out], { encoding: 'utf8' });
@@ -58,7 +59,7 @@ for (const dir of ['src', 'host', 'electron', 'shell', 'media']) {
 	}(path.join(root, dir)));
 	assert.deepEqual(hits, [], `${dir}/ does not reference android/`);
 }
-assert.match(fs.readFileSync(path.join(root, 'electron-builder.yml'), 'utf8'), /files:\n {2}- dist\/\*\*/, 'the desktop package is a whitelist that excludes android/');
+assert.match(fs.readFileSync(path.join(root, 'electron-builder.yml'), 'utf8'), /files:\r?\n {2}- dist\/\*\*/, 'the desktop package is a whitelist that excludes android/');
 const manifest = fs.readFileSync(path.join(root, 'android', 'android', 'app', 'src', 'main', 'AndroidManifest.xml'), 'utf8');
 assert.match(manifest, /android:allowBackup="false"/, 'device keys and tokens are not backed up');
 assert.match(manifest, /android:usesCleartextTraffic="false"/);

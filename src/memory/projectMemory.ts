@@ -501,7 +501,8 @@ const MAX_RECALL_LIMIT = 20;
 
 /** Query words worth matching on: lowercase, two characters or more. */
 function queryWords(query: string): string[] {
-	return [...new Set(query.toLowerCase().split(/[^a-z0-9_./-]+/).filter(w => w.length >= 2))];
+	// A sentence's own full stop or a trailing slash is punctuation, not part of a path: "the tests." must find "tests".
+	return [...new Set(query.toLowerCase().split(/[^a-z0-9_./-]+/).map(w => w.replace(/^[./-]+|[./-]+$/g, '')).filter(w => w.length >= 2))];
 }
 
 /** A word with its common English ending removed, so "testing" and "tests" meet at "test". */

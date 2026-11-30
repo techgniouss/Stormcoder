@@ -528,7 +528,8 @@ function throwStreamError(label: string, json: unknown): void {
 			? (error as { message: string }).message
 			// vLLM-style: `{ object: 'error', message: '...' }` with no nested error object.
 			: payload.object === 'error' && typeof payload.message === 'string' ? payload.message : undefined;
-	if (error !== undefined || payload.object === 'error') {
+	// `"error": null` rides along on every chunk of some gateways; only a real value is an error.
+	if ((error !== undefined && error !== null && error !== false && error !== '') || payload.object === 'error') {
 		throw new Error(`${label}: ${message || 'the provider reported an error mid-stream.'}`);
 	}
 }

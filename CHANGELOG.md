@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 1.4.5
+
+- **Audit pass.** About 60 fixes across the engine, with tests.
+  - **Guardrails and tools.** A link inside the project can no longer reach a protected file. Windows name tricks (`.env::$DATA`, trailing dots) and the cmd and PowerShell write verbs are caught. Read errors are no longer mistaken for a missing file, and `read_file` refuses files over 64 MB.
+  - **Providers.** A null `error` field on a stream chunk no longer fails the request. Nothing reaches the transcript after Stop. 408, 409 and 425 are retried, secrets are redacted from error text, and an OAuth refresh no longer races itself or reuses a revoked token.
+  - **Engine, MCP and remote.** Quitting disposes MCP servers, the relay and the gateway. A stdio MCP server that dies is restarted, up to 3 times. HTTP sessions recover from a 404 without racing, and custom auth headers are not sent to another origin. The last frames are sent before the remote socket closes.
+  - **Chat and sessions.** Damaged saved state no longer crashes startup, and a read error no longer moves a good state file aside. Close and clear stop a run that has not started streaming, `/compact` cannot run twice at once, and the host checks the fields of webview messages.
+  - **Smaller.** The updater orders `rc.10` after `rc.9`, memory search ignores trailing punctuation, and the git status probe takes no optional locks.
+
 ## 1.4.4
 
 - **@ mentions.** A link inside the project that points at a protected file (a key, credentials, the ssh folder) is now refused by what it resolves to, not what it is called.

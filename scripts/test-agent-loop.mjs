@@ -2766,4 +2766,24 @@ const provInfo = { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatt
 	assert.equal(result.reason, 'done', 'prompt wait is excluded from the ceiling');
 }
 
+// 16. A text tool call split across a max-token cutoff is recovered with a run-unique id, so two
+// such calls in one run never share `text_call_0`.
+{
+	const half = (name) => [
+		{ content: `<tool_call>{"name":"${name}","arguments":{"path":"."`, toolCalls: [], truncated: true },
+		{ content: '}}</tool_call>', toolCalls: [] },
+	];
+	const provider = fakeProvider([...half('list_dir'), ...half('list_dir'), { content: 'All finished.', toolCalls: [] }]);
+	const ids = [];
+	const runAgentStep = provider.runAgentStep;
+	provider.runAgentStep = async request => {
+		ids.push(request.messages.flatMap(m => (m.toolCalls ?? []).map(c => c.id)));
+		return runAgentStep.call(provider, request);
+	};
+	await new AgentRunner(provider, approver, 10).run([{ role: 'user', content: 'go' }], params, noopCallbacks());
+	const last = ids.at(-1);
+	assert.equal(last.length, 2, 'both recovered calls are in the history');
+	assert.equal(new Set(last).size, 2, `recovered call ids are unique: ${last}`);
+}
+
 console.log('test-agent-loop: all assertions passed');

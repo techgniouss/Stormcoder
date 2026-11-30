@@ -28,7 +28,8 @@ fs.writeFileSync(path.join(data, 'settings.json'), '{}');
 
 let activations = 0;
 let failNext = false;
-const engine = { activate: () => { hostEnv = hostEnvOf(); activations++; if (failNext) { failNext = false; throw new Error('boom'); } }, deactivate: () => undefined };
+let lastContext;
+const engine = { activate: ctx => { lastContext = ctx; hostEnv = hostEnvOf(); activations++; if (failNext) { failNext = false; throw new Error('boom'); } }, deactivate: () => undefined };
 const fatals = [];
 const attention = [];
 const attentionChats = [];
@@ -68,6 +69,15 @@ await c.start();
 const before = activations;
 await c.start();
 assert.equal(activations, before + 1);
+// Quitting disposes what the engine registered (MCP servers, the relay's child processes), once.
+{
+	let disposed = 0;
+	lastContext.subscriptions.push({ dispose: () => { disposed++; } });
+	await c.shutdown();
+	assert.equal(disposed, 1, 'shutdown disposes the engine subscriptions');
+	await c.shutdown();
+	assert.equal(disposed, 1, 'and only once');
+}
 
 // Desktop notifications: only chat messages that block a run reach the embedder at the default
 // level, only the kind is passed on, and a burst is throttled to one.
@@ -124,6 +134,7 @@ c.openChat('x'.repeat(201));
 	assert.equal(asked, 1);
 	assert.equal(hostEnvOf().workspaceFolder, second, 'and declining leaves the scratch folder open');
 }
+
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('test-controller: all assertions passed');

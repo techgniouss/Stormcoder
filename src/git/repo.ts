@@ -683,7 +683,14 @@ export async function listFiles(cwd: string): Promise<{ files: string[]; truncat
 			if (files.length > TREE_CAP) {
 				return;
 			}
-			for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+			let entries: fs.Dirent[];
+			try {
+				entries = fs.readdirSync(dir, { withFileTypes: true });
+			} catch {
+				// An unreadable folder is left out; it must not fail the listing of the rest.
+				return;
+			}
+			for (const e of entries) {
 				if (e.isDirectory() && !SKIP_DIRS.has(e.name)) {
 					walk(path.join(dir, e.name), `${prefix}${e.name}/`);
 				} else if (e.isFile()) {

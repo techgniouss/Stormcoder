@@ -81,7 +81,9 @@ export abstract class OAuthProxyChatProvider extends OpenAICompatibleProvider {
 	/** Exchanges/validates `storedCredential`, returning the token to send on the wire and
 	 * when it expires (epoch ms). Called at most once per credential per mint window — see
 	 * {@link wireSession}. */
-	protected abstract mintToken(storedCredential: string, signal: AbortSignal): Promise<WireSession>;
+	protected abstract mintToken(storedCredential: string, signal: AbortSignal, force?: boolean): Promise<WireSession>;
+	// `force` is set when the backend just rejected the current token (HTTP 401): a provider whose
+	// stored credential already carries an access token must refresh instead of returning it again.
 
 	/**
 	 * The session to actually send with for `storedCredential`. Serves the cached value while
@@ -92,26 +94,29 @@ export abstract class OAuthProxyChatProvider extends OpenAICompatibleProvider {
 	 * Stop in the tab that happened to start it used to fail the same request in every other
 	 * tab waiting on it. Each caller still stops waiting the moment its own signal aborts.
 	 */
-	protected async wireSession(storedCredential: string, signal: AbortSignal): Promise<WireSession> {
+	protected async wireSession(storedCredential: string, signal: AbortSignal, force = false): Promise<WireSession> {
 		const stored = this.current(storedCredential);
 		const cached = this.cache.get(stored);
-		if (cached && cached.expiresAt - Date.now() > MINT_MARGIN_MS) {
+		if (!force && cached && cached.expiresAt - Date.now() > MINT_MARGIN_MS) {
 			notePooledCredentialAlias(storedCredential, cached.token);
 			notePooledCredentialAlias(stored, cached.token);
 			return cached;
 		}
-		let pending = this.inflight.get(stored);
+		// A forced mint is shared only with other forced ones: joining a plain mint in flight could
+		// hand back the very token the backend just refused.
+		const flightKey = force ? `${stored}\0force` : stored;
+		let pending = this.inflight.get(flightKey);
 		if (!pending) {
 			const own = new AbortController();
 			const timer = setTimeout(() => own.abort(), MINT_TIMEOUT_MS);
-			pending = this.mintToken(stored, own.signal).then(async minted => {
+			pending = this.mintToken(stored, own.signal, force).then(async minted => {
 				await this.adopt(stored, minted);
 				return minted;
 			}).finally(() => {
 				clearTimeout(timer);
-				this.inflight.delete(stored);
+				this.inflight.delete(flightKey);
 			});
-			this.inflight.set(stored, pending);
+			this.inflight.set(flightKey, pending);
 		}
 		const minted = await untilAborted(pending, signal);
 		notePooledCredentialAlias(storedCredential, minted.token);
@@ -145,7 +150,7 @@ export abstract class OAuthProxyChatProvider extends OpenAICompatibleProvider {
 			if (this.cache.get(stored) === session) {
 				this.cache.delete(stored);
 			}
-			return request(await this.wireSession(stored, signal));
+			return request(await this.wireSession(stored, signal, true));
 		}
 	}
 
