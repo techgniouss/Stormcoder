@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 1.4.6
+
+- **Chat.** Tool-only turns no longer leave blank gaps. Tool cards, phase headers and settled approvals come back after a window reload, and steering badges survive a transcript refresh. Copy gives the source markdown, errors carry Retry and Open settings buttons, and the message queue persists and pauses on Stop.
+- **Auto.** Small requests skip the plan and review steps, questions are answered without a must-do-work nudge, and a failed review no longer discards finished work. Requests in other languages plan instead of being judged by English keywords. A queued or rate-limited provider fails fast when another one is ready.
+- **Slow runs.** No duplicate final summaries, a 429 backs off instead of ending the run, repeated truncated or failing tool calls stop, and time spent waiting on an approval card no longer counts toward the 30 minute limit.
+- **Commit messages.** Reasoning text no longer leaks into the box, protected files are left out of the prompt, and large diffs are capped.
+- **Git safety.** File names with glob characters (`app/[id]/page.tsx`) are treated literally, stash drops verify the stash, and a 2000 file cap keeps the Changes list responsive.
+- **Guardrails.** "Always allow" matches the exact command, and new checks cover `rm -r` without `-f`, `git branch -D`, forced pushes, pushes to main and protected-file writes through the shell.
+- **App.** Provider menu groups ready and needs-key providers, unconfigured providers collapse in Settings, the keychain notice shows once, and the history panel is a proper modal. Theme switches no longer fade at different speeds, contrast meets AA, and focus, landmarks and touch targets are fixed throughout. Electron quits cleanly, validates IPC senders, and starts with the saved theme.
+
 ## 1.4.5
 
 - **Audit pass.** About 60 fixes across the engine, with tests.
