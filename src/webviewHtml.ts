@@ -51,17 +51,25 @@ export const CHAT_APP_HTML = `
 					<button id="saveMaxSteps" class="mini-button">Save</button>
 				</div>
 				<label class="field-label" for="maxRunMinutesInput">Max agent run time (minutes)</label>
+				<p class="hint">0 means no limit.</p>
 				<div class="settings-row">
-					<input id="maxRunMinutesInput" type="number" min="1" step="1" class="settings-number" />
+					<input id="maxRunMinutesInput" type="number" min="0" step="1" class="settings-number" />
 					<button id="saveMaxRunMinutes" class="mini-button">Save</button>
+				</div>
+				<label class="field-label" for="keepAwakeSelect">Sleep during a run</label>
+				<div class="settings-row">
+					<select id="keepAwakeSelect" class="settings-select" title="Whether the computer may sleep while a chat is running">
+						<option value="whileRunning">Keep the computer awake while a chat is running</option>
+						<option value="off">Let the computer sleep, which stops the run</option>
+					</select>
 				</div>
 				<label class="field-label" for="notificationsSelect">Desktop notifications</label>
 				<p class="hint">Shown when a chat needs you and the window is not in front. A notification never includes commands, file names or message text.</p>
 				<div class="settings-row">
 					<select id="notificationsSelect" class="settings-select" title="When to show a desktop notification">
 						<option value="off">Never</option>
-						<option value="attention">When a run waits for an approval or an answer</option>
-						<option value="all">Also when a run finishes</option>
+						<option value="attention">When a run waits for you, or a long one ends</option>
+						<option value="all">When a run waits for you, or any run ends</option>
 					</select>
 				</div>
 				<label class="field-label" for="toolCallsSelect">Tool calls in chat</label>

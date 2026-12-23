@@ -672,16 +672,6 @@
           "maximum": 10000000,
           "description": "%config.agent.maxContextTokens%"
         },
-        "stormcoder.ask.autoContext": {
-          "type": "string",
-          "enum": [
-            "active",
-            "tabs",
-            "off"
-          ],
-          "default": "active",
-          "description": "%config.ask.autoContext%"
-        },
         "stormcoder.stream.idleTimeoutMs": {
           "type": "number",
           "default": 120000,
@@ -732,10 +722,23 @@
           "default": true,
           "description": "%config.agent.parallelReads%"
         },
+        "stormcoder.agent.keepAwake": {
+          "type": "string",
+          "default": "whileRunning",
+          "enum": [
+            "whileRunning",
+            "off"
+          ],
+          "enumDescriptions": [
+            "%config.agent.keepAwake.whileRunning%",
+            "%config.agent.keepAwake.off%"
+          ],
+          "description": "%config.agent.keepAwake%"
+        },
         "stormcoder.agent.maxRunMinutes": {
           "type": "number",
           "default": 30,
-          "minimum": 1,
+          "minimum": 0,
           "maximum": 1440,
           "description": "%config.agent.maxRunMinutes%"
         },

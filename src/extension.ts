@@ -106,6 +106,8 @@ export function activate(context: vscode.ExtensionContext): void {
 		vscode.commands.registerCommand('stormcoder.pageHtml', (id: unknown) => viewProvider.pageHtml(id)),
 		// Internal: the folder the Changes view should show (the active chat's worktree, if any).
 		vscode.commands.registerCommand('stormcoder.activeFolder', () => viewProvider.activeWorktreeFolder()),
+		// Internal: how many chats have a run going, so the host can ask before it ends them.
+		vscode.commands.registerCommand('stormcoder.runningChats', () => viewProvider.runningChats()),
 		vscode.commands.registerCommand('stormcoder.openSettings', () => viewProvider.openSettingsWindow()),
 		vscode.commands.registerCommand('stormcoder.selectProvider', () => selectProvider(registry, viewProvider)),
 		vscode.commands.registerCommand('stormcoder.engine.choose', () => chooseEngine(viewProvider).catch(reportEngineCommandFailure)),
