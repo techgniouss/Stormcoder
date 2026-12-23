@@ -46,6 +46,28 @@ try {
 	await page.locator('#palette:not(.hidden)').waitFor();
 	await page.keyboard.press('Escape');
 
+	// Ctrl+W closes a chat, not the app: from the page, and from the native menu that Windows and
+	// Linux would otherwise give a Close item bound to it.
+	await page.click('[data-view=chat]');
+	const tabs = () => chat.locator('.chat-tab').count();
+	const tabsBecome = async n => { for (let i = 0; i < 50 && await tabs() !== n; i++) { await page.waitForTimeout(100); } assert.equal(await tabs(), n); };
+	await chat.locator('.tab-add').click();
+	await tabsBecome(2);
+	await chat.locator('#input').focus();
+	await page.keyboard.press('Control+w');
+	await tabsBecome(1);
+	const menu = await app.evaluate(({ Menu }) => {
+		const all = items => items.flatMap(i => [{ label: i.label, role: i.role, accelerator: i.accelerator ? String(i.accelerator) : '' }, ...(i.submenu ? all(i.submenu.items) : [])]);
+		return all(Menu.getApplicationMenu().items);
+	});
+	if (process.platform !== 'darwin') { assert.ok(!menu.some(i => i.role === 'close'), 'no menu item closes the window from the keyboard'); }
+	assert.deepEqual(menu.filter(i => /\+W$/i.test(i.accelerator) && !/Shift/.test(i.accelerator)).map(i => i.label), ['Close Chat']);
+	await chat.locator('.tab-add').click();
+	await tabsBecome(2);
+	await app.evaluate(({ Menu }) => { Menu.getApplicationMenu().items.find(i => i.label === 'File').submenu.items.find(i => i.label === 'Close Chat').click(); });
+	await tabsBecome(1);
+	assert.equal(app.windows().length, 1, 'the window is still open');
+
 	// Permissions, in the real app. A synthetic microphone is present (the launch flag), but
 	// nothing answers the permission question for us: the app's own handler does. Only the chat
 	// view may have the microphone, audio only; the camera, the settings view and the shell

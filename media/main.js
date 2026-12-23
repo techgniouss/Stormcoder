@@ -202,15 +202,10 @@
 		providerList: $('providerList'),
 		autoRoutingList: $('autoRoutingList'),
 		systemPromptInput: /** @type {HTMLTextAreaElement} */ ($('systemPromptInput')),
-		saveSystemPrompt: $('saveSystemPrompt'),
 		maxTokensInput: /** @type {HTMLInputElement} */ ($('maxTokensInput')),
-		saveMaxTokens: $('saveMaxTokens'),
 		rulesInput: /** @type {HTMLTextAreaElement} */ ($('rulesInput')),
-		saveRules: $('saveRules'),
 		maxStepsInput: /** @type {HTMLInputElement} */ ($('maxStepsInput')),
-		saveMaxSteps: $('saveMaxSteps'),
 		maxRunMinutesInput: /** @type {HTMLInputElement} */ ($('maxRunMinutesInput')),
-		saveMaxRunMinutes: $('saveMaxRunMinutes'),
 		enableMemory: /** @type {HTMLInputElement} */ ($('enableMemory')),
 		keepAwakeSelect: /** @type {HTMLSelectElement} */ ($('keepAwakeSelect')),
 		notificationsSelect: /** @type {HTMLSelectElement} */ ($('notificationsSelect')),
@@ -218,7 +213,15 @@
 		voiceProviderSelect: /** @type {HTMLSelectElement} */ ($('voiceProviderSelect')),
 		voiceModelSelect: /** @type {HTMLSelectElement} */ ($('voiceModelSelect')),
 		memoryRecentRunsInput: /** @type {HTMLInputElement} */ ($('memoryRecentRunsInput')),
-		saveMemoryRecentRuns: $('saveMemoryRecentRuns'),
+		settingsNotice: $('settingsNotice'),
+		settingsNoticeText: $('settingsNoticeText'),
+		settingsNoticeClose: $('settingsNoticeClose'),
+		systemPromptState: $('systemPromptState'),
+		rulesState: $('rulesState'),
+		maxTokensState: $('maxTokensState'),
+		maxStepsState: $('maxStepsState'),
+		maxRunMinutesState: $('maxRunMinutesState'),
+		memoryRecentRunsState: $('memoryRecentRunsState'),
 		memoryAutoPropose: /** @type {HTMLInputElement} */ ($('memoryAutoPropose')),
 		memoryStatus: $('memoryStatus'),
 		memoryNotice: $('memoryNotice'),
@@ -596,6 +599,68 @@
 		{ icon: 'slash', label: 'See all commands', hint: 'Slash commands and tips', mode: '', prompt: '/help' },
 	]);
 
+	/** Name of the open project folder, '' when none is open. */
+	let workspaceName = '';
+
+	/**
+	 * Puts the first steps on the home screen, above the starter cards, or takes them away once they
+	 * are done: a model that can answer, a folder to work in, and a first message. Someone who has
+	 * chatted before and has a model is past this, folder or not.
+	 * @param {HTMLElement} empty
+	 */
+	function placeFirstRun(empty) {
+		// A provider that signs in outside the app (Codex CLI and the like) counts once it is the one chosen.
+		const chosen = currentProvider();
+		const model = providers.some(isProviderConfigured) || !!(chosen && !chosen.requiresApiKey && chosen.id !== 'custom');
+		const talked = history.length > 0 || sessions.some(s => s.messages.length > 0);
+		const show = providers.length > 0 && !(model && talked);
+		// Every config push comes through here; redrawing the same steps would replay their entrance.
+		const now = JSON.stringify([show, model, workspaceName, talked]);
+		if (empty.dataset.firstRun === now) { return; }
+		empty.dataset.firstRun = now;
+		empty.querySelector('.first-run')?.remove();
+		empty.classList.toggle('starting', show);
+		if (!show) { return; }
+		/** @type {{ done: boolean, title: string, hint: string, actions: [string, string][] }[]} */
+		const steps = [
+			{ done: model, title: 'Connect a model', hint: model ? 'Ready' : 'A Claude or ChatGPT plan, an API key, or a local server', actions: [['Connect', 'providers']] },
+			{ done: !!workspaceName, title: 'Open a folder', hint: workspaceName || 'The project the agent reads and changes', actions: [['Open', 'openFolder'], ['Use an empty one', 'newScratch']] },
+			{ done: talked, title: 'Give it a first task', hint: 'Pick a card below or type your own', actions: [] },
+		];
+		const next = steps.findIndex(s => !s.done);
+		const list = document.createElement('ol');
+		list.className = 'first-run';
+		list.setAttribute('aria-label', 'First steps');
+		steps.forEach((step, n) => {
+			const li = document.createElement('li');
+			li.className = step.done ? 'done' : n === next ? 'next' : '';
+			const mark = document.createElement('span');
+			mark.className = 'first-mark';
+			mark.textContent = step.done ? '✓' : String(n + 1);
+			mark.setAttribute('aria-label', step.done ? 'Done' : 'To do');
+			const text = document.createElement('span');
+			text.className = 'first-text';
+			const title = document.createElement('strong');
+			title.textContent = step.title;
+			const hint = document.createElement('span');
+			hint.textContent = step.hint;
+			text.append(title, hint);
+			li.append(mark, text);
+			if (!step.done) {
+				step.actions.forEach(([label, to], i) => {
+					const b = document.createElement('button');
+					b.type = 'button';
+					b.className = 'mini-button' + (n === next && i === 0 ? ' first-go' : '');
+					b.textContent = label;
+					b.addEventListener('click', () => goTo(to));
+					li.appendChild(b);
+				});
+			}
+			list.appendChild(li);
+		});
+		empty.insertBefore(list, empty.querySelector('.empty-chips'));
+	}
+
 	/** Set around a `renderAll` that must leave the scroll position alone ("Show earlier"). */
 	let renderKeepScroll = false;
 	function renderAll() {
@@ -638,11 +703,8 @@
 				<div class="empty-sub">Ask about your code, plan a change, or hand the whole task to the agent — powered by the provider and model you choose.</div>
 				<div class="empty-chips"></div>
 				<div class="empty-keys"><span><kbd>Enter</kbd> send</span><span><kbd>Shift</kbd><kbd>Enter</kbd> new line</span><span><kbd>/</kbd> commands</span></div>
-				<button type="button" class="empty-footnote${hasCredential() ? ' hidden' : ''}">Add a provider key or sign in under Settings.</button>`;
-			empty.querySelector('.empty-footnote')?.addEventListener('click', () => {
-				if (SETTINGS_ONLY) { els.settingsPanel.classList.remove('hidden'); renderSettings(); }
-				else { vscode.postMessage({ type: 'requestOpenSettings' }); }
-			});
+`;
+			placeFirstRun(empty);
 			const chips = /** @type {HTMLElement} */ (empty.querySelector('.empty-chips'));
 			for (const s of EMPTY_SUGGESTIONS) {
 				const chip = document.createElement('button');
@@ -680,8 +742,7 @@
 					more.addEventListener('click', () => openHistoryPanel());
 					recent.appendChild(more);
 				}
-				const footnote = empty.querySelector('.empty-footnote');
-				empty.insertBefore(recent, footnote);
+				empty.appendChild(recent);
 			}
 			els.messages.appendChild(empty);
 			return;
@@ -1444,10 +1505,22 @@
 		jumpEl.classList.add('hidden');
 	}
 
-	/** Renders a notice bubble in the active session (no host round-trip). */
+	/** Renders a notice bubble in the active session (no host round-trip); Settings has no chat, so there it is a line at the foot of the page. */
 	function showNotice(message, isError) {
+		if (SETTINGS_ONLY) { settingsNotice(message, isError); return; }
 		addNotice(cur(), message, isError);
 	}
+
+	let settingsNoticeTimer = 0;
+	/** The Settings page's own notice line. An error stays until it is closed or replaced. @param {string} message @param {boolean} [isError] */
+	function settingsNotice(message, isError) {
+		clearTimeout(settingsNoticeTimer);
+		els.settingsNoticeText.textContent = message;
+		els.settingsNotice.classList.toggle('bad', !!isError);
+		els.settingsNotice.classList.toggle('hidden', !message);
+		if (message && !isError) { settingsNoticeTimer = window.setTimeout(() => settingsNotice('', false), 8000); }
+	}
+	els.settingsNoticeClose.addEventListener('click', () => settingsNotice('', false));
 
 	// ---- Approval & question cards -----------------------------------------------
 	// The agent's blocking channels to the user. Built in media/prompts.js so they can be
@@ -1789,13 +1862,6 @@
 	function currentProvider() { return providers.find(p => p.id === selectedProvider); }
 
 	/**
-	 * Whether any provider has a key (saved, from the environment, or a sign-in). The welcome
-	 * screen's "Add a provider key" prompt shows only until one does — it used to show forever,
-	 * telling someone with three working providers to go and add one.
-	 */
-	function hasCredential() { return providers.some(p => p.hasApiKey || p.hasEnvKey); }
-
-	/**
 	 * Mirrors entrySupportsTools() in src/providers/types.ts — keep them in sync.
 	 * Prefers the provider catalog's own capability report (fetched model metadata)
 	 * over the heuristic patterns.
@@ -2003,39 +2069,160 @@
 	}
 
 	function renderSettings() {
-		// Skip the field the user is actively typing in — a config refresh triggered by an
-		// unrelated action (saving a key, signing in) would otherwise clobber it mid-edit,
-		// same hazard the Auto-Routing role inputs have.
-		if (els.systemPromptInput && document.activeElement !== els.systemPromptInput) {
-			els.systemPromptInput.value = generalConfig.systemPrompt;
-		}
-		if (els.maxTokensInput && document.activeElement !== els.maxTokensInput) {
-			els.maxTokensInput.value = String(generalConfig.maxTokens);
-		}
-		if (els.rulesInput && document.activeElement !== els.rulesInput) {
-			els.rulesInput.value = generalConfig.rules;
-		}
-		if (els.maxStepsInput && document.activeElement !== els.maxStepsInput) {
-			els.maxStepsInput.value = String(generalConfig.maxSteps);
-		}
-		if (els.maxRunMinutesInput && document.activeElement !== els.maxRunMinutesInput) {
-			els.maxRunMinutesInput.value = String(generalConfig.maxRunMinutes);
-		}
+		// A field with something typed in it keeps it: a refresh caused by saving anything else
+		// (a key, another setting, a change made on a phone) must not take that text away.
+		for (const f of autoSaved) { f.refresh(); }
 		if (els.enableMemory) { els.enableMemory.checked = !!generalConfig.memoryEnabled; }
 		if (els.keepAwakeSelect) { els.keepAwakeSelect.value = generalConfig.keepAwake; }
 		if (els.notificationsSelect) { els.notificationsSelect.value = generalConfig.notifications; }
 		if (els.toolCallsSelect) { els.toolCallsSelect.value = generalConfig.toolCalls; }
 		fillVoiceSelects();
-		if (els.memoryRecentRunsInput && document.activeElement !== els.memoryRecentRunsInput) {
-			els.memoryRecentRunsInput.value = String(generalConfig.memoryRecentRuns);
-			els.memoryRecentRunsInput.disabled = !generalConfig.memoryEnabled;
+		if (els.memoryRecentRunsInput) { els.memoryRecentRunsInput.disabled = !generalConfig.memoryEnabled; }
+		keepEdits(els.providerList, '.provider-card', card => card.dataset.provider || '', renderProviderCards);
+		keepEdits(els.autoRoutingList, '.role-row', row => row.dataset.role || '', renderAutoRouting);
+		renderApprovalList();
+		renderEngine();
+		fillVoiceSelects();
+		renderSkillList();
+		vscode.postMessage({ type: 'listMcp' });
+		memoryPost({ type: 'memoryList' });
+	}
+
+	/** Sends the person to another part of the app (see `stormcoder-go` in shell/frame.js). @param {string} to */
+	function goTo(to) { window.dispatchEvent(new CustomEvent('stormcoder-go', { detail: to })); }
+
+	/**
+	 * Rebuilds a list of cards without losing what is being typed in them, nor the keyboard's place.
+	 * A text counts as typed when it differs from what the card was drawn with (`defaultValue`).
+	 * @param {HTMLElement} root @param {string} itemSelector
+	 * @param {(item: HTMLElement) => string} keyOf a name for the card that survives the rebuild
+	 * @param {() => void} rebuild
+	 */
+	function keepEdits(root, itemSelector, keyOf, rebuild) {
+		const items = () => /** @type {HTMLElement[]} */ ([...root.querySelectorAll(itemSelector)]);
+		/** Where an element sits in its card: its own class and its place among the others with it. */
+		const placeOf = (item, el) => { const cls = '.' + CSS.escape(el.classList[0] || ''); return { cls, at: [...item.querySelectorAll(cls)].indexOf(el) }; };
+		const typed = [];
+		/** @type {{ key: string, cls: string, at: number, start: number | null, end: number | null } | null} */
+		let focus = null;
+		const opened = [];
+		for (const item of items()) {
+			const key = keyOf(item);
+			for (const el of /** @type {NodeListOf<HTMLInputElement | HTMLTextAreaElement>} */ (item.querySelectorAll('input, textarea'))) {
+				if (el.value !== el.defaultValue) { typed.push({ key, ...placeOf(item, el), value: el.value, shown: !el.classList.contains('hidden') }); }
+			}
+			for (const el of /** @type {NodeListOf<HTMLDetailsElement>} */ (item.querySelectorAll('details.provider-advanced[open]'))) { opened.push({ key, ...placeOf(item, el) }); }
+			const active = document.activeElement;
+			if (active instanceof HTMLElement && item.contains(active) && active.classList.length) {
+				const text = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement ? active : null;
+				focus = { key, ...placeOf(item, active), start: text && text.selectionStart, end: text && text.selectionEnd };
+			}
 		}
+		rebuild();
+		const find = p => { const item = items().find(i => keyOf(i) === p.key); return item ? /** @type {any} */ (item.querySelectorAll(p.cls)[p.at]) : undefined; };
+		for (const p of opened) { const el = find(p); if (el) { el.open = true; } }
+		for (const p of typed) { const el = find(p); if (el) { el.value = p.value; if (p.shown) { el.classList.remove('hidden'); } } }
+		if (focus) {
+			const el = find(focus);
+			if (el) {
+				el.focus({ preventScroll: true });
+				if (focus.start !== null) { try { el.setSelectionRange(focus.start, focus.end); } catch { /* not a text field */ } }
+			}
+		}
+	}
+
+	/** Text and number settings that save themselves; see {@link autoSave}. @type {{ refresh: () => void }[]} */
+	const autoSaved = [];
+
+	/**
+	 * Makes a field save itself when it is left or Enter is pressed (Ctrl+Enter in a text area), and
+	 * say so beside it. "Saved" is shown only once the host reports the value it now has; Esc puts
+	 * the saved value back.
+	 * @param {HTMLInputElement | HTMLTextAreaElement} input
+	 * @param {HTMLElement} state where the outcome is shown
+	 * @param {{ get: () => string, parse: (text: string) => { value?: any, problem?: string }, send: (value: any) => void }} field
+	 */
+	function autoSave(input, state, field) {
+		if (!input) { return; }
+		let dirty = false;
+		/** The text sent and not yet confirmed. @type {string | null} */
+		let waiting = null;
+		let timer = 0;
+		const say = (text, kind) => {
+			clearTimeout(timer);
+			state.textContent = text;
+			state.className = 'save-state' + (kind ? ' ' + kind : '');
+			input.toggleAttribute('aria-invalid', kind === 'bad');
+		};
+		const commit = () => {
+			if (!dirty) { return; }
+			const { value, problem } = field.parse(input.value);
+			if (problem) { say(problem, 'bad'); return; }
+			dirty = false;
+			const text = String(value);
+			input.value = text;
+			if (text === field.get()) { say('', ''); return; }
+			waiting = text;
+			say('Saving…', '');
+			timer = window.setTimeout(() => { if (waiting !== null) { waiting = null; dirty = true; say('Not saved. Press Enter to try again.', 'bad'); } }, 5000);
+			field.send(value);
+		};
+		input.addEventListener('input', () => { dirty = true; waiting = null; say('', ''); });
+		input.addEventListener('blur', commit);
+		input.addEventListener('keydown', ev => {
+			const e = /** @type {KeyboardEvent} */ (ev);
+			if (e.key === 'Enter' && (input instanceof HTMLInputElement || e.ctrlKey || e.metaKey)) { e.preventDefault(); commit(); }
+			else if (e.key === 'Escape' && dirty) { e.preventDefault(); e.stopPropagation(); dirty = false; input.value = field.get(); say('', ''); }
+		});
+		autoSaved.push({ refresh: () => {
+			if (waiting !== null && field.get() === waiting) {
+				waiting = null;
+				say('Saved', 'ok');
+				timer = window.setTimeout(() => say('', ''), 1800);
+			}
+			if (!dirty && waiting === null) { input.value = field.get(); }
+		} });
+	}
+
+	/** Reads a whole number from `min` to `max`. @param {number} min @param {number} [max] */
+	function wholeNumber(min, max) {
+		return text => {
+			const n = Number(text.trim());
+			const ok = text.trim() !== '' && Number.isInteger(n) && n >= min && (max === undefined || n <= max);
+			return ok ? { value: n } : { problem: max === undefined ? `Enter a whole number, ${min} or more.` : `Enter a whole number from ${min} to ${max}.` };
+		};
+	}
+
+	/** How often each provider is the one people start with; the rest follow in the host's order. */
+	const PROVIDER_ORDER = ['anthropic', 'openai', 'openrouter', 'copilot', 'nvidia', 'gemini', 'custom', 'groq', 'grok', 'antigravity'];
+	/** What it takes to use a provider, for its one-line row. */
+	const PROVIDER_OFFER = {
+		anthropic: 'Claude plan or API key', openai: 'ChatGPT plan or API key', openrouter: 'One sign-in, many models', copilot: 'GitHub Copilot plan',
+		nvidia: 'Free API key', custom: 'Ollama, LM Studio and similar', grok: 'Grok account', antigravity: 'Google account', kiro: 'Kiro account',
+		'claude-code-cli': 'Uses its own sign-in', 'codex-cli': 'Uses its own sign-in',
+	};
+	/** Providers not set up yet whose row the user has opened. @type {Set<string>} */
+	const openRows = new Set();
+	/** What to say on a card once the host reports that it took what was sent. @type {Record<string, { done: (p: any) => boolean, message: string }>} */
+	const cardSaves = {};
+
+	/** Says something on a provider's card, beside its buttons. @param {HTMLElement} card @param {string} id @param {string} message @param {boolean} ok */
+	function cardSays(card, id, message, ok) {
+		testResults[id] = { ok, message };
+		showTestResult(card, testResults[id]);
+	}
+
+	/** Draws every provider: the ones in use as full cards, the others as rows that open. */
+	function renderProviderCards() {
 		els.providerList.innerHTML = '';
 		/** Providers with nothing set up live in one collapsed disclosure so the list stays short. */
 		const unconfiguredBody = document.createElement('div');
 		unconfiguredBody.className = 'provider-group-body';
 		let unconfiguredCount = 0;
-		for (const p of providers) {
+		const place = p => { const at = PROVIDER_ORDER.indexOf(p.id); return at < 0 ? PROVIDER_ORDER.length : at; };
+		for (const p of [...providers].sort((a, b) => place(a) - place(b))) {
+			const save = cardSaves[p.id];
+			if (save && save.done(p)) { delete cardSaves[p.id]; testResults[p.id] = { ok: true, message: save.message }; }
 			const card = document.createElement('div');
 			card.className = 'provider-card';
 			card.dataset.provider = p.id;
@@ -2109,10 +2296,10 @@
 				<div class="provider-actions">
 					${isCustom ? '' : `<button class="sign-in" aria-label="${signInTitle}">${signInLabel}</button>`}
 					${p.id === 'anthropic' && !p.authUrl ? '<button class="sign-in-code">Use authorization code</button>' : ''}
-					${p.apiKeyUrl ? '<a class="get-key" href="#">Get API key</a>' : ''}
-					${(p.hasApiKey || isCustom) ? '<a class="test-key" href="#">Test connection</a><span class="test-result" role="status"></span>' : ''}
-					${(p.hasApiKey && !p.hasEnvKey) ? `<a class="clear-key" href="#">Remove all saved accounts</a>` : ''}
+					${p.apiKeyUrl ? '<button type="button" class="link-button get-key">Get API key</button>' : ''}
+					${(p.hasApiKey || isCustom) ? '<button type="button" class="link-button test-key">Test connection</button>' : ''}
 					${p.hasEnvKey ? '<span class="muted" title="Set via environment variable; unset it (and restart) to remove.">Environment key configured</span>' : ''}
+					<span class="test-result" role="status"></span>
 				</div>
 				<details class="provider-accounts"></details>
 				${hasBaseUrl && !isCustom ? `
@@ -2197,30 +2384,44 @@
 				refresh.addEventListener('click', () => vscode.postMessage({ type: 'refreshAccounts' }));
 				foot.append(hint, refresh);
 				accountList.appendChild(foot);
+				if (p.hasApiKey && !p.hasEnvKey) {
+					// Asks first, in the host (`clearKey`): keys are never shown again, so this cannot be put back.
+					const clear = document.createElement('button');
+					clear.type = 'button';
+					clear.className = 'clear-key';
+					clear.textContent = 'Remove all saved accounts…';
+					clear.addEventListener('click', () => vscode.postMessage({ type: 'clearKey', provider: p.id }));
+					accountList.appendChild(clear);
+				}
 			}
 			const keyInput = /** @type {HTMLInputElement} */ (card.querySelector('.key-input'));
 			if (hasAccountId) {
 				const accountIdInput = /** @type {HTMLInputElement} */ (card.querySelector('.account-id-input'));
 				card.querySelector('.save-credentials')?.addEventListener('click', () => {
 					// The key is optional here (an env var or an already-saved key may cover it),
-					// so an empty box is left alone rather than clearing a stored key — "Clear key"
-					// below already does that explicitly.
+					// so an empty box is left alone rather than clearing a stored key: "Remove" in the
+					// accounts list does that explicitly.
 					if (keyInput.value.trim()) {
 						vscode.postMessage({ type: 'saveKey', provider: p.id, key: keyInput.value });
 						keyInput.value = '';
 					}
-					vscode.postMessage({ type: 'setCloudflareAccountId', text: accountIdInput.value.trim() });
+					const accountId = accountIdInput.value.trim();
+					accountIdInput.defaultValue = accountIdInput.value;
+					cardSaves[p.id] = { done: x => (x.cloudflareAccountId || '') === accountId, message: 'Saved.' };
+					vscode.postMessage({ type: 'setCloudflareAccountId', text: accountId });
 				});
 			} else {
 				card.querySelector('.save-key')?.addEventListener('click', () => {
 					// The box is always blank after a refresh (keys never leave SecretStorage), and
-					// the host treats an empty key as "clear" — so Save on an empty box silently
-					// deleted a working key. "Clear key" is the explicit way to do that.
+					// the host treats an empty key as "clear", so an empty box must not be sent.
 					if (!keyInput.value.trim()) {
-						showNotice(`Paste a key for ${p.label} first — use "Clear key" to remove the saved one.`, true);
+						cardSays(card, p.id, 'Paste a key first.', false);
+						keyInput.focus();
 						return;
 					}
 					delete testResults[p.id];
+					const before = p.accounts?.length || 0;
+					cardSaves[p.id] = { done: x => (x.accounts?.length || 0) > before, message: 'Key added.' };
 					vscode.postMessage({ type: 'saveKey', provider: p.id, key: keyInput.value });
 					keyInput.value = '';
 				});
@@ -2228,14 +2429,22 @@
 			if (isCustom) {
 				const modelInput = /** @type {HTMLInputElement} */ (card.querySelector('.custom-model-input'));
 				card.querySelector('.save-custom-model')?.addEventListener('click', () => {
-					if (modelInput.value.trim()) { vscode.postMessage({ type: 'setModel', provider: p.id, model: modelInput.value.trim() }); }
+					const model = modelInput.value.trim();
+					if (!model) { cardSays(card, p.id, 'Type the model name first.', false); modelInput.focus(); return; }
+					modelInput.defaultValue = modelInput.value;
+					cardSaves[p.id] = { done: x => x.model === model, message: 'Model saved.' };
+					vscode.postMessage({ type: 'setModel', provider: p.id, model });
 				});
 			}
 			if (hasBaseUrl) {
 				const baseUrlInput = /** @type {HTMLInputElement} */ (card.querySelector('.base-url-input'));
 				card.querySelector('.save-base-url')?.addEventListener('click', () => {
 					delete testResults[p.id];
-					vscode.postMessage({ type: 'setBaseUrl', provider: p.id, text: baseUrlInput.value.trim() });
+					const address = baseUrlInput.value.trim();
+					baseUrlInput.defaultValue = baseUrlInput.value;
+					// The host may tidy the address (a trailing slash, a missing /v1), so any answer in kind counts.
+					cardSaves[p.id] = { done: x => !!x.baseUrlOverride === !!address, message: address ? 'Address saved.' : 'Back to the default address.' };
+					vscode.postMessage({ type: 'setBaseUrl', provider: p.id, text: address });
 				});
 			}
 			if (p.requiresApiKey || p.id === 'web_gemini') {
@@ -2245,7 +2454,8 @@
 				const extraKeysInput = /** @type {HTMLTextAreaElement} */ (card.querySelector('.extra-keys-input'));
 				card.querySelector('.save-extra-keys')?.addEventListener('click', () => {
 					const keys = extraKeysInput.value.split('\n').map(k => k.trim()).filter(Boolean);
-					if (!keys.length) { showNotice('Paste backup keys first. Use Remove beside an account to delete it.', true); return; }
+					if (!keys.length) { cardSays(card, p.id, 'Paste backup keys first. Use Remove beside an account to delete it.', false); extraKeysInput.focus(); return; }
+					cardSaves[p.id] = { done: x => (x.extraApiKeyCount || 0) >= 1, message: 'Backup keys replaced.' };
 					vscode.postMessage({ type: 'saveExtraKeys', provider: p.id, keys });
 					// Like the primary key box: saved keys are not left sitting on screen.
 					extraKeysInput.value = '';
@@ -2267,13 +2477,12 @@
 				showTestResult(card, testResults[p.id]);
 				vscode.postMessage({ type: 'testKey', provider: p.id });
 			});
-			card.querySelector('.clear-key')?.addEventListener('click', (e) => {
-				e.preventDefault(); vscode.postMessage({ type: 'clearKey', provider: p.id });
-			});
 			if (isProviderConfigured(p)) {
+				openRows.delete(p.id);
 				els.providerList.appendChild(card);
 			} else {
 				unconfiguredCount++;
+				foldCard(card, p);
 				unconfiguredBody.appendChild(card);
 			}
 		}
@@ -2289,7 +2498,7 @@
 			label.textContent = `Not configured (${unconfiguredCount})`;
 			const hint = document.createElement('span');
 			hint.className = 'accounts-sum';
-			hint.textContent = 'Add a key or sign in to use these';
+			hint.textContent = unconfiguredCount === providers.length ? 'Open one to sign in or add a key' : 'Add a key or sign in to use these';
 			summary.append(label, hint);
 			group.append(summary, unconfiguredBody);
 			group.addEventListener('toggle', () => {
@@ -2298,13 +2507,39 @@
 			});
 			els.providerList.appendChild(group);
 		}
-		renderAutoRouting();
-		renderApprovalList();
-		renderEngine();
-		fillVoiceSelects();
-		renderSkillList();
-		vscode.postMessage({ type: 'listMcp' });
-		memoryPost({ type: 'memoryList' });
+	}
+
+	/**
+	 * Turns the card of a provider that is not set up into one row, its name and what it takes, that
+	 * opens to the full card. The choice survives the rebuild every save causes.
+	 * @param {HTMLElement} card @param {any} p
+	 */
+	function foldCard(card, p) {
+		const title = /** @type {HTMLElement} */ (card.querySelector('.provider-title'));
+		const body = document.createElement('div');
+		body.className = 'provider-body';
+		body.id = 'provider-body-' + p.id;
+		while (title.nextSibling) { body.appendChild(title.nextSibling); }
+		const head = document.createElement('button');
+		head.type = 'button';
+		head.className = 'provider-head';
+		head.setAttribute('aria-controls', body.id);
+		title.querySelectorAll('.ok, .warn, .tag, :scope > span:not(.provider-avatar)').forEach(el => el.remove());
+		const offer = document.createElement('span');
+		offer.className = 'provider-offer';
+		offer.textContent = PROVIDER_OFFER[p.id] || (p.requiresApiKey ? 'API key' : 'No key needed');
+		title.appendChild(offer);
+		head.appendChild(title);
+		card.classList.add('folded');
+		card.append(head, body);
+		const show = open => {
+			head.setAttribute('aria-expanded', String(open));
+			body.classList.toggle('hidden', !open);
+			card.classList.toggle('open', open);
+			if (open) { openRows.add(p.id); } else { openRows.delete(p.id); }
+		};
+		show(openRows.has(p.id));
+		head.addEventListener('click', () => show(!openRows.has(p.id)));
 	}
 
 	// ---- Memory panel ----------------------------------------------------------
@@ -2389,7 +2624,7 @@
 			cancel.className = 'mini-button';
 			cancel.textContent = 'Cancel';
 			cancel.addEventListener('click', () => { memoryEditing = ''; renderMemory(); });
-			input.addEventListener('keydown', ev => { if (ev.key === 'Enter') { save.click(); } else if (ev.key === 'Escape') { cancel.click(); } });
+			input.addEventListener('keydown', ev => { if (ev.key === 'Enter') { save.click(); } else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancel.click(); } });
 			info.append(input);
 			const actions = document.createElement('div');
 			actions.className = 'mem-actions';
@@ -2736,6 +2971,7 @@
 
 	function renderEngine() {
 		if (!els.engineList) { return; }
+		const held = focusedCard(els.engineList);
 		els.engineList.innerHTML = '';
 		for (const opt of ENGINE_OPTIONS) {
 			const selected = engineConfig.selected === opt.value;
@@ -2743,7 +2979,8 @@
 			card.className = 'approval-card' + (selected ? ' active' : '');
 			card.setAttribute('role', 'radio');
 			card.setAttribute('aria-checked', selected ? 'true' : 'false');
-			card.tabIndex = 0;
+			card.dataset.value = opt.value;
+			card.tabIndex = selected ? 0 : -1;
 			const tag = engineConfig.running === opt.value ? 'running' : selected ? 'after restart' : '';
 			card.innerHTML = `
 				<div class="approval-head"><strong>${escapeHtml(opt.label)}</strong>
@@ -2753,9 +2990,10 @@
 			const needsSdk = opt.value === 'claude-code' && !engineConfig.installed;
 			const choose = () => { if (!engineConfig.installing && (!selected || needsSdk)) { vscode.postMessage({ type: 'setEngine', engine: opt.value }); } };
 			card.addEventListener('click', choose);
-			card.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(); } });
+			card.addEventListener('keydown', (e) => cardKeys(e, card, choose));
 			els.engineList.appendChild(card);
 		}
+		focusCard(els.engineList, held);
 		const pending = engineConfig.selected !== engineConfig.running;
 		const sdk = engineConfig.installed
 			? `Claude Agent SDK ${engineConfig.installed} is installed.${engineConfig.loaded && engineConfig.loaded !== engineConfig.installed ? ' Restart to use this version.' : ''}`
@@ -2794,20 +3032,55 @@
 	/** Renders the Agent-permissions cards in the settings panel (radio-style, one active). */
 	function renderApprovalList() {
 		if (!els.approvalList) { return; }
+		const held = focusedCard(els.approvalList);
 		els.approvalList.innerHTML = '';
+		els.approvalList.setAttribute('role', 'radiogroup');
+		els.approvalList.setAttribute('aria-label', 'Agent permissions');
 		for (const opt of APPROVAL_OPTIONS) {
+			const active = approval === opt.value;
 			const card = document.createElement('div');
-			card.className = 'approval-card' + (approval === opt.value ? ' active' : '');
+			card.className = 'approval-card' + (active ? ' active' : '');
+			card.dataset.value = opt.value;
+			card.setAttribute('role', 'radio');
+			card.setAttribute('aria-checked', String(active));
+			card.tabIndex = active ? 0 : -1;
 			card.innerHTML = `
 				<div class="approval-head"><strong>${escapeHtml(opt.label)}</strong>
-					${approval === opt.value ? '<span class="tag">active</span>' : ''}</div>
+					${active ? '<span class="tag">active</span>' : ''}</div>
 				<div class="approval-desc">${escapeHtml(opt.desc)}</div>`;
-			card.addEventListener('click', () => {
-				setApproval(opt.value);
-				renderApprovalList();
-			});
+			const choose = () => { setApproval(opt.value); renderApprovalList(); };
+			card.addEventListener('click', choose);
+			card.addEventListener('keydown', e => cardKeys(e, card, choose));
 			els.approvalList.appendChild(card);
 		}
+		focusCard(els.approvalList, held);
+	}
+
+	/**
+	 * Keys on a card that is one choice of a group: arrows move between the cards, Enter or Space
+	 * chooses. Moving does not choose, because these choices matter (Full Auto, a download).
+	 * @param {KeyboardEvent} e @param {HTMLElement} card @param {() => void} choose
+	 */
+	function cardKeys(e, card, choose) {
+		if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(); return; }
+		const step = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 0;
+		if (!step || !card.parentElement) { return; }
+		e.preventDefault();
+		const cards = /** @type {HTMLElement[]} */ ([...card.parentElement.children]);
+		cards[(cards.indexOf(card) + step + cards.length) % cards.length].focus();
+	}
+
+	/** The value of the card that has the keyboard, so a redraw can give it back. @param {HTMLElement} list */
+	function focusedCard(list) {
+		const el = document.activeElement;
+		return el instanceof HTMLElement && list.contains(el) ? el.dataset.value : undefined;
+	}
+
+	/** @param {HTMLElement} list @param {string | undefined} value */
+	function focusCard(list, value) {
+		if (value === undefined) { return; }
+		const card = [...list.children].find(c => c instanceof HTMLElement && c.dataset.value === value);
+		if (card instanceof HTMLElement) { card.focus({ preventScroll: true }); }
 	}
 
 	/** Applies an approval level locally and persists it via the host. */
@@ -2824,6 +3097,7 @@
 			const pinned = r.source === 'configured';
 			const row = document.createElement('div');
 			row.className = 'role-row' + (r.ready ? '' : ' not-ready');
+			row.dataset.role = r.role;
 			const provOpts = ['<option value="">Auto-select</option>']
 				.concat(providers.map(p =>
 					`<option value="${escapeHtml(p.id)}"${pinned && p.id === r.providerId ? ' selected' : ''}>${escapeHtml(p.label)}</option>`))
@@ -2835,8 +3109,8 @@
 				<div class="role-head"><strong>${escapeHtml(r.roleLabel)}</strong>
 					<span class="role-source">${sourceText}</span></div>
 				<div class="role-controls">
-					<select class="role-provider">${provOpts}</select>
-					<select class="role-model"></select>
+					<select class="role-provider" aria-label="${escapeHtml(r.roleLabel)} provider">${provOpts}</select>
+					<select class="role-model" aria-label="${escapeHtml(r.roleLabel)} model"></select>
 				</div>
 				<input class="role-model-custom hidden" type="text" placeholder="Exact model id, e.g. vendor/model-name" />
 				${r.problem ? `<div class="role-problem">${escapeHtml(r.problem)}</div>` : ''}`;
@@ -2932,7 +3206,8 @@
 				if (modelSel.value === CUSTOM_MODEL) {
 					customInput.classList.remove('hidden');
 					customInput.value = pinnedModel;
-					customInput.focus();
+					// Later than the menu, which hands the keyboard back to its button as it closes.
+					setTimeout(() => customInput.focus(), 0);
 					fill();
 					return;
 				}
@@ -2949,6 +3224,9 @@
 				save();
 			});
 			els.autoRoutingList.appendChild(row);
+			// The searchable menu every other picker has (shell/frame.js); without it these stay native selects.
+			const picker = /** @type {any} */ (window).StormPicker;
+			if (picker) { picker.build(provSel); picker.build(modelSel); }
 		}
 		if (els.enableReview) { els.enableReview.checked = !!autoConfig.reviewEnabled; }
 		if (els.enableDecompose) { els.enableDecompose.checked = !!autoConfig.decompose; }
@@ -2982,7 +3260,20 @@
 		historySearchTimer = window.setTimeout(() => vscode.postMessage({ type: 'searchHistory', query }), 200);
 	}
 
+	/** How long a deleted conversation can still be brought back. */
+	const HISTORY_UNDO_MS = 6000;
+	/** Conversations being deleted, with the timer that does it. @type {Map<string, number>} */
+	const historyDeleting = new Map();
+
 	function renderHistoryPanel() {
+		const held = document.activeElement instanceof HTMLElement && els.historyList.contains(document.activeElement) ? document.activeElement : null;
+		const heldAt = held ? `.${held.classList.contains('history-undo') ? 'history-undo' : 'history-info'}[data-id="${CSS.escape(held.dataset.id || '')}"]` : '';
+		drawHistory();
+		if (heldAt) { /** @type {HTMLElement | null} */ (els.historyList.querySelector(heldAt))?.focus({ preventScroll: true }); }
+	}
+
+	/** Fills the History panel from the archive. */
+	function drawHistory() {
 		els.historyList.innerHTML = '';
 		els.historySearch.classList.toggle('hidden', !history.length);
 		if (!history.length) {
@@ -3012,6 +3303,25 @@
 		const title = h.title || 'Untitled chat';
 		const row = document.createElement('div');
 		row.className = 'history-row' + (h.pinned ? ' pinned' : '');
+		if (historyDeleting.has(h.id)) {
+			row.classList.add('deleted');
+			const said = document.createElement('span');
+			said.setAttribute('role', 'status');
+			said.textContent = `Deleted "${title}".`;
+			const undo = document.createElement('button');
+			undo.type = 'button';
+			undo.className = 'mini-button history-undo';
+			undo.dataset.id = h.id;
+			undo.textContent = 'Undo';
+			undo.addEventListener('click', () => {
+				clearTimeout(historyDeleting.get(h.id));
+				historyDeleting.delete(h.id);
+				renderHistoryPanel();
+				/** @type {HTMLElement | null} */ (els.historyList.querySelector(`.history-info[data-id="${CSS.escape(h.id)}"]`))?.focus();
+			});
+			row.append(said, undo);
+			return row;
+		}
 		if (renamingHistory === h.id) {
 			const input = document.createElement('input');
 			input.className = 'history-rename';
@@ -3040,6 +3350,7 @@
 		const open = document.createElement('button');
 		open.type = 'button';
 		open.className = 'history-info';
+		open.dataset.id = h.id;
 		open.title = 'Reopen this conversation';
 		const name = document.createElement('strong');
 		name.textContent = title;
@@ -3072,10 +3383,16 @@
 			renderHistoryPanel();
 		});
 		act('history-edit', 'Rename', icon('pencil'), () => { renamingHistory = h.id; renderHistoryPanel(); });
-		act('history-delete', 'Delete permanently', icon('trash'), () => {
-			history = history.filter(x => x.id !== h.id);
-			deleteHistory(h.id);
+		act('history-delete', 'Delete', icon('trash'), () => {
+			// Gone for good only after a few seconds in which Undo is offered; closing the app before that keeps it.
+			historyDeleting.set(h.id, window.setTimeout(() => {
+				historyDeleting.delete(h.id);
+				history = history.filter(x => x.id !== h.id);
+				deleteHistory(h.id);
+				if (!els.historyPanel.classList.contains('hidden')) { renderHistoryPanel(); }
+			}, HISTORY_UNDO_MS));
 			renderHistoryPanel();
+			/** @type {HTMLElement | null} */ (els.historyList.querySelector(`.history-undo[data-id="${CSS.escape(h.id)}"]`))?.focus();
 		});
 		return row;
 	}
@@ -4448,41 +4765,13 @@
 	els.enableDecompose?.addEventListener('change', () => {
 		vscode.postMessage({ type: 'setDecompose', decompose: els.enableDecompose.checked });
 	});
-	els.saveSystemPrompt?.addEventListener('click', () => {
-		generalConfig.systemPrompt = els.systemPromptInput.value;
-		vscode.postMessage({ type: 'setSystemPrompt', text: els.systemPromptInput.value });
-	});
-	els.saveMaxTokens?.addEventListener('click', () => {
-		const n = parseInt(els.maxTokensInput.value, 10);
-		if (!Number.isFinite(n) || n <= 0) {
-			showNotice('Max reply tokens must be a positive number.', true);
-			return;
-		}
-		generalConfig.maxTokens = n;
-		vscode.postMessage({ type: 'setMaxTokens', maxTokens: n });
-	});
-	els.saveRules?.addEventListener('click', () => {
-		generalConfig.rules = els.rulesInput.value;
-		vscode.postMessage({ type: 'setRules', text: els.rulesInput.value });
-	});
-	els.saveMaxSteps?.addEventListener('click', () => {
-		const n = parseInt(els.maxStepsInput.value, 10);
-		if (!Number.isFinite(n) || n <= 0) {
-			showNotice('Max agent steps must be a positive number.', true);
-			return;
-		}
-		generalConfig.maxSteps = n;
-		vscode.postMessage({ type: 'setMaxSteps', maxSteps: n });
-	});
-	els.saveMaxRunMinutes?.addEventListener('click', () => {
-		const n = parseInt(els.maxRunMinutesInput.value, 10);
-		if (!Number.isFinite(n) || n < 0) {
-			showNotice('Max agent run time must be a number of minutes, or 0 for no limit.', true);
-			return;
-		}
-		generalConfig.maxRunMinutes = n;
-		vscode.postMessage({ type: 'setMaxRunMinutes', maxRunMinutes: n });
-	});
+	const anyText = text => ({ value: text });
+	autoSave(els.systemPromptInput, els.systemPromptState, { get: () => generalConfig.systemPrompt, parse: anyText, send: text => vscode.postMessage({ type: 'setSystemPrompt', text }) });
+	autoSave(els.rulesInput, els.rulesState, { get: () => generalConfig.rules, parse: anyText, send: text => vscode.postMessage({ type: 'setRules', text }) });
+	autoSave(els.maxTokensInput, els.maxTokensState, { get: () => String(generalConfig.maxTokens), parse: wholeNumber(1), send: n => vscode.postMessage({ type: 'setMaxTokens', maxTokens: n }) });
+	autoSave(els.maxStepsInput, els.maxStepsState, { get: () => String(generalConfig.maxSteps), parse: wholeNumber(1), send: n => vscode.postMessage({ type: 'setMaxSteps', maxSteps: n }) });
+	autoSave(els.maxRunMinutesInput, els.maxRunMinutesState, { get: () => String(generalConfig.maxRunMinutes), parse: wholeNumber(0), send: n => vscode.postMessage({ type: 'setMaxRunMinutes', maxRunMinutes: n }) });
+	autoSave(els.memoryRecentRunsInput, els.memoryRecentRunsState, { get: () => String(generalConfig.memoryRecentRuns), parse: wholeNumber(0, 20), send: n => vscode.postMessage({ type: 'setMemoryRecentRuns', memoryRecentRuns: n }) });
 	// Opening the Memory tab reloads it: the agent may have saved a fact, or a run queued a
 	// suggestion, since the list was last drawn.
 	document.addEventListener('click', ev => {
@@ -4526,15 +4815,6 @@
 		generalConfig.memoryEnabled = els.enableMemory.checked;
 		els.memoryRecentRunsInput.disabled = !generalConfig.memoryEnabled;
 		vscode.postMessage({ type: 'setMemoryEnabled', memoryEnabled: els.enableMemory.checked });
-	});
-	els.saveMemoryRecentRuns?.addEventListener('click', () => {
-		const n = parseInt(els.memoryRecentRunsInput.value, 10);
-		if (!Number.isFinite(n) || n < 0 || n > 20) {
-			showNotice('Recent runs must be a number from 0 to 20.', true);
-			return;
-		}
-		generalConfig.memoryRecentRuns = n;
-		vscode.postMessage({ type: 'setMemoryRecentRuns', memoryRecentRuns: n });
 	});
 	els.modelSelect.addEventListener('change', () => {
 		updateModeAvailability();
@@ -4887,7 +5167,8 @@
 
 	document.addEventListener('keydown', (e) => {
 		// Escape closes the settings / history panels from anywhere in the view.
-		if (e.key === 'Escape' && !els.settingsPanel.classList.contains('hidden')) {
+		// (The Settings page is always open: hiding it there would only stop it from updating.)
+		if (e.key === 'Escape' && !SETTINGS_ONLY && !els.settingsPanel.classList.contains('hidden')) {
 			e.preventDefault();
 			els.settingsPanel.classList.add('hidden');
 			els.input.focus();
@@ -5078,7 +5359,8 @@
 				}
 				applyPicker();
 				// The welcome screen may already be up from before this config arrived.
-				els.messages.querySelector('.empty-footnote')?.classList.toggle('hidden', hasCredential());
+				workspaceName = typeof msg.workspaceName === 'string' ? msg.workspaceName : '';
+				{ const empty = els.messages.querySelector('.empty'); if (empty instanceof HTMLElement) { placeFirstRun(empty); } }
 				if (!els.settingsPanel.classList.contains('hidden')) { renderSettings(); }
 				break;
 			}
@@ -5435,20 +5717,25 @@
 				break;
 			}
 			case 'info':
+				// What a chat was told belongs to that chat; Settings shows only what is about the app.
+				if (SETTINGS_ONLY) { if (!msg.sessionId) { settingsNotice(msg.message, false); } break; }
 				addNotice(sessionFor(msg), msg.message, false, msg);
 				break;
 			case 'testKeyResult':
 				testResults[msg.provider] = { ok: !!msg.ok, message: String(msg.message || '') };
 				showTestResult(document.querySelector(`.provider-card[data-provider="${CSS.escape(msg.provider)}"]`), testResults[msg.provider]);
+				// The card says it, next to the button; the host's general notice about the same test is not needed too.
+				if (SETTINGS_ONLY) { settingsNotice('', false); }
 				break;
 			case 'error': {
-				addNotice(sessionFor(msg), msg.message, true, msg);
+				if (SETTINGS_ONLY) { if (!msg.sessionId) { settingsNotice(msg.message, true); } }
+				else { addNotice(sessionFor(msg), msg.message, true, msg); }
 				// A missing key needs Settings, but not stuffed into the cramped sidebar
 				// overlay over top of the chat — open it the same way the settings button does,
 				// as its own roomy editor tab. (Already the case if this webview IS that tab.)
 				if (msg.needsKey) {
 					if (SETTINGS_ONLY) { els.settingsPanel.classList.remove('hidden'); renderSettings(); }
-					else { vscode.postMessage({ type: 'requestOpenSettings' }); }
+					else { vscode.postMessage({ type: 'requestOpenSettings' }); goTo('providers'); }
 				}
 				break;
 			}

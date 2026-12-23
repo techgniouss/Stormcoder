@@ -1,5 +1,6 @@
 /* Popover menus and tooltips, shared by the shell and both chat frames (see menu-kit.js). */
 .sc-menu {
+	-webkit-app-region: no-drag; /* it can open over the header, which drags the window */
 	position: fixed; z-index: 1000; display: flex; flex-direction: column; min-width: 200px; max-width: 380px;
 	padding: 6px; background: var(--raised); border: 1px solid var(--border-strong); border-radius: 14px;
 	box-shadow: var(--shadow-float); /* taste-skill-ignore: floating menu */
@@ -32,9 +33,9 @@
 .sc-item.active::before { content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 2px; border-radius: 2px; background: var(--accent-fill); } /* taste-skill-ignore: accent line */
 .sc-item.checked { color: var(--text); }
 .sc-item.checked .sc-label { font-weight: 600; }
-.sc-item.disabled { opacity: .4 !important; cursor: default; }
-.sc-item.danger { color: var(--negative); }
-.sc-item.danger.active { background: var(--pill-negative-bg); color: var(--negative); }
+.sc-item.disabled { color: var(--muted); cursor: default; }
+.sc-item.danger { color: var(--pill-negative-ink); }
+.sc-item.danger.active { background: var(--pill-negative-bg); color: var(--pill-negative-ink); }
 .sc-ico { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; color: var(--muted); }
 .sc-item.active .sc-ico { color: var(--text-2); }
 .sc-ico-gap { width: 0; flex: none; }
@@ -42,6 +43,7 @@
 .sc-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sc-label mark { background: none; color: var(--accent); }
 .sc-detail { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sc-item.active .sc-detail { color: var(--text-2); }
 .sc-badge { flex: none; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 500; background: var(--accent-soft); color: var(--accent); }
 .sc-keys { display: inline-flex; gap: 3px; flex: none; margin-left: 8px; }
 .sc-check { width: 16px; height: 16px; flex: none; fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 20; stroke-dashoffset: 20; animation: scCheck 320ms var(--ease-out) 80ms forwards; }
@@ -50,6 +52,7 @@
 
 /* Tooltips */
 .sc-tip {
+	-webkit-app-region: no-drag;
 	position: fixed; z-index: 1100; max-width: 280px; padding: 6px 10px; border-radius: 8px; pointer-events: none;
 	font: 500 12px/1.4 var(--font); color: var(--text); background: var(--raised); border: 1px solid var(--border-strong);
 	box-shadow: var(--shadow-soft); /* taste-skill-ignore: floating tooltip */

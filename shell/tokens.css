@@ -40,6 +40,8 @@
 	--accent-ink: #04121f;
 	--accent-soft: rgba(82, 183, 255, .14);
 	--accent-line: rgba(82, 183, 255, .55);
+	--focus: var(--accent); /* focus rings and the border of a focused field */
+	--field-border: rgba(255, 255, 255, .36); /* the edge of anything you type in or tick: 3:1 on its surface */
 	--glow: rgba(82, 183, 255, .16);
 	--accent-fill: linear-gradient(135deg, #6cc8ff 0%, #3d92f0 100%); /* taste-skill-ignore: accent fill token */
 
@@ -126,13 +128,14 @@
 	--text: #15151a;
 	--text-2: #44464e;
 	--muted: #5c5e68;
-	--faint: #7b7d87; /* decoration only (dots, rules, disabled); never body text */
+	--faint: #6c6e78; /* line numbers and disabled rows; body text uses --muted */
 
 	--accent: #0f67c2;
 	--accent-strong: #0a559e;
 	--accent-ink: #ffffff;
 	--accent-soft: rgba(15, 103, 194, .1);
 	--accent-line: rgba(15, 103, 194, .6);
+	--field-border: rgba(20, 20, 30, .5);
 	--glow: rgba(15, 103, 194, .12);
 	--accent-fill: linear-gradient(135deg, #1672cc 0%, #0c5fb4 100%); /* taste-skill-ignore: accent fill token */
 

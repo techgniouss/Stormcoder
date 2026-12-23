@@ -21,8 +21,8 @@ export interface PickEntry {
 /** A request the host makes of the desktop shell (toast, prompt, picker, progress, file dialog). */
 export type UiRequest =
 	| { kind: 'message'; level: 'info' | 'warn' | 'error'; text: string; detail?: string; modal: boolean; actions: string[] }
-	| { kind: 'input'; title?: string; prompt?: string; placeholder?: string; value?: string; password?: boolean }
-	| { kind: 'pick'; title?: string; placeholder?: string; many: boolean; items: PickEntry[] }
+	| { kind: 'input'; title?: string; prompt?: string; placeholder?: string; value?: string; password?: boolean; sticky?: boolean }
+	| { kind: 'pick'; title?: string; placeholder?: string; many: boolean; items: PickEntry[]; sticky?: boolean }
 	| { kind: 'openDialog'; title?: string; folders: boolean; files: boolean; many: boolean; defaultPath?: string }
 	| { kind: 'edit'; path: string };
 

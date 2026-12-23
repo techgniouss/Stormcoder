@@ -21,8 +21,18 @@
 		remote: '<rect x="5" y="1.8" width="6" height="12.4" rx="1.4"/><path d="M7.2 12h1.6"/>',
 	};
 
+	/** Tells the shell something this frame did, or was asked to do, by itself. @param {Record<string, unknown>} message */
+	function tellShell(message) { parent.postMessage(message, location.origin); }
+
+	/** The settings area on screen last time, or the first one. */
+	function lastArea() {
+		try { return localStorage.getItem('sc-area') || 'providers'; } catch (e) { return 'providers'; }
+	}
+
+	/** Shows one settings area. @param {string} id an area id, or 'last' for the one shown before */
 	function showArea(id) {
-		const known = AREAS.some(a => a[0] === id) ? id : 'providers';
+		const wanted = id === 'last' ? lastArea() : id;
+		const known = AREAS.some(a => a[0] === wanted) ? wanted : 'providers';
 		for (const el of document.querySelectorAll('#settingsPanel .area')) {
 			el.classList.toggle('active', el.dataset.area === known);
 		}
@@ -31,6 +41,137 @@
 		}
 		const panel = document.getElementById('settingsPanel');
 		if (panel) { panel.scrollTop = 0; }
+		// Skills and MCP have their own place in the rail, so Settings never comes back to them.
+		const own = known === 'skills' || known === 'mcp';
+		if (!own) { try { localStorage.setItem('sc-area', known); } catch (e) { /* storage unavailable */ } }
+		tellShell({ mj: 'at', view: own ? known : 'settings' });
+	}
+
+	/**
+	 * Every setting the search can find: its name, what is written about it, its area and the element to go to.
+	 * Read from the page each time, so providers, skills and roles are found under the names they have now.
+	 * @returns {{ label: string, detail: string, keywords: string, area: string, el: HTMLElement }[]}
+	 */
+	function settingsIndex() {
+		const out = [];
+		for (const [area, name] of AREAS) {
+			const root = document.querySelector('#settingsPanel .area[data-area="' + area + '"]');
+			if (!root) { continue; }
+			out.push({ label: name, detail: 'Section', keywords: '', area, el: /** @type {HTMLElement} */ (root) });
+			for (const el of root.querySelectorAll('.set-row .field-label, .review-toggle, .settings-header h2, .approval-head strong, .provider-title strong, .skill-info strong, .role-head strong')) {
+				const label = (el.textContent || '').trim();
+				if (!label || label === name) { continue; }
+				const row = el.closest('.set-row, .approval-card, .skill-row, .provider-card, .role-row');
+				const hint = row && row.querySelector('.hint, .approval-desc, .skill-desc, .provider-offer');
+				out.push({ label, detail: name, keywords: (hint && hint.textContent) || '', area, el: /** @type {HTMLElement} */ (row || el) });
+			}
+		}
+		return out;
+	}
+
+	/** Opens the area a search result is in, brings it into view, focuses its control and marks it for a moment. */
+	function goToSetting(hit) {
+		showArea(hit.area);
+		for (let d = hit.el.closest('details'); d; d = d.parentElement && d.parentElement.closest('details')) { d.open = true; }
+		if (hit.el.classList.contains('area')) { return; }
+		const head = hit.el.querySelector(':scope > .provider-head');
+		if (head && head.getAttribute('aria-expanded') === 'false') { /** @type {HTMLElement} */ (head).click(); }
+		hit.el.scrollIntoView({ block: 'center' });
+		const control = [...hit.el.querySelectorAll('input, textarea, button, select')].find(c => c instanceof HTMLElement && c.offsetParent !== null);
+		if (control) { /** @type {HTMLElement} */ (control).focus({ preventScroll: true }); }
+		hit.el.classList.remove('found');
+		void hit.el.offsetWidth;
+		hit.el.classList.add('found');
+		setTimeout(() => hit.el.classList.remove('found'), 1600);
+	}
+
+	/** The search box above the area list. While it holds text, the list shows matching settings instead. @param {HTMLElement} nav */
+	function buildSettingsSearch(nav) {
+		const box = document.createElement('input');
+		box.type = 'search';
+		box.id = 'settingsSearch';
+		box.placeholder = 'Search settings';
+		box.setAttribute('aria-label', 'Search settings');
+		box.autocomplete = 'off';
+		box.spellcheck = false;
+		const results = document.createElement('div');
+		results.className = 'area-results hidden';
+		results.id = 'settingsResults';
+		let hits = [];
+		const clear = () => { box.value = ''; draw(); };
+		const draw = () => {
+			const q = box.value.trim();
+			nav.classList.toggle('searching', !!q);
+			results.classList.toggle('hidden', !q);
+			results.textContent = '';
+			if (!q) { return; }
+			const index = settingsIndex();
+			hits = window.StormFuzzy.rank(index, q).slice(0, 14).map(i => index[i]);
+			for (const hit of hits) {
+				const b = document.createElement('button');
+				b.type = 'button';
+				b.className = 'area-hit';
+				const label = document.createElement('span');
+				label.className = 'area-hit-label';
+				label.textContent = hit.label;
+				const where = document.createElement('span');
+				where.className = 'area-hit-where';
+				where.textContent = hit.detail;
+				b.append(label, where);
+				b.addEventListener('click', () => { clear(); goToSetting(hit); });
+				results.appendChild(b);
+			}
+			if (!hits.length) {
+				const none = document.createElement('p');
+				none.className = 'area-none';
+				none.setAttribute('role', 'status');
+				none.textContent = 'No setting with that name here. The full list is in settings.json.';
+				const open = document.createElement('button');
+				open.type = 'button';
+				open.className = 'area-hit';
+				open.textContent = 'Edit settings.json';
+				open.addEventListener('click', () => tellShell({ mj: 'go', to: 'settingsFile' }));
+				results.append(none, open);
+			}
+		};
+		box.addEventListener('input', draw);
+		nav.addEventListener('keydown', e => {
+			if (!nav.classList.contains('searching')) { return; }
+			const rows = /** @type {HTMLElement[]} */ ([box, ...results.querySelectorAll('button')]);
+			const at = rows.indexOf(/** @type {HTMLElement} */ (document.activeElement));
+			if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); clear(); box.focus(); }
+			else if (e.key === 'ArrowDown') { e.preventDefault(); rows[Math.min(rows.length - 1, at + 1)].focus(); }
+			else if (e.key === 'ArrowUp') { e.preventDefault(); rows[Math.max(0, at - 1)].focus(); }
+			else if (e.key === 'Enter' && at === 0 && rows[1]) { e.preventDefault(); rows[1].click(); }
+		});
+		document.addEventListener('keydown', e => {
+			if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') { e.preventDefault(); box.focus(); box.select(); }
+		});
+		nav.append(box, results);
+	}
+
+	/** Settings > General > Theme. The shell owns the choice; this only shows it and asks for another. @param {string} [choice] */
+	function showThemeChoice(choice) {
+		for (const b of document.querySelectorAll('#themeChoice button')) {
+			const on = b.getAttribute('data-theme-choice') === choice;
+			b.setAttribute('aria-checked', String(on));
+			/** @type {HTMLElement} */ (b).tabIndex = on ? 0 : -1;
+			b.classList.toggle('on', on);
+		}
+	}
+
+	/** Arrow keys inside a row of `role=radio` buttons choose the next one. @param {HTMLElement} group */
+	function radioKeys(group) {
+		group.addEventListener('keydown', e => {
+			const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+			const all = /** @type {HTMLElement[]} */ ([...group.querySelectorAll('[role=radio]')]);
+			const at = all.indexOf(/** @type {HTMLElement} */ (document.activeElement));
+			if (!step || at < 0) { return; }
+			e.preventDefault();
+			const next = all[(at + step + all.length) % all.length];
+			next.click();
+			next.focus();
+		});
 	}
 
 	if (settingsWindow) {
@@ -41,6 +182,7 @@
 		const title = document.createElement('h1');
 		title.textContent = 'Settings';
 		nav.appendChild(title);
+		buildSettingsSearch(nav);
 		for (const [id, label] of AREAS) {
 			const b = document.createElement('button');
 			b.dataset.area = id;
@@ -50,7 +192,13 @@
 			nav.appendChild(b);
 		}
 		panel.insertBefore(nav, panel.firstChild);
-		showArea('providers');
+		// Shown before the shell says which one it wants; not announced as a choice.
+		showArea('last');
+		const themes = document.getElementById('themeChoice');
+		if (themes) {
+			radioKeys(themes);
+			for (const b of themes.querySelectorAll('button')) { b.addEventListener('click', () => tellShell({ mj: 'theme', choice: b.dataset.themeChoice })); }
+		}
 	}
 
 	/**
@@ -136,7 +284,7 @@
 		const btn = document.createElement('button');
 		btn.type = 'button';
 		btn.className = 'picker ' + sel.className.replace(/\bhidden\b/, '').trim();
-		btn.id = sel.id + 'Button';
+		if (sel.id) { btn.id = sel.id + 'Button'; }
 		btn.setAttribute('aria-haspopup', 'menu');
 		btn.setAttribute('aria-expanded', 'false');
 		const text = document.createElement('span');
@@ -166,7 +314,7 @@
 			const title = sel.getAttribute('title') || sel.dataset.tip;
 			if (title) { btn.dataset.tip = title; btn.removeAttribute('title'); sel.removeAttribute('title'); sel.dataset.tip = title; }
 			// Screen readers get "Model: gpt-5", not just the current value.
-			btn.setAttribute('aria-label', `${btn.dataset.tip || sel.getAttribute('aria-label') || sel.id}: ${text.textContent}`);
+			btn.setAttribute('aria-label', `${sel.getAttribute('aria-label') || btn.dataset.tip || sel.id}: ${text.textContent}`);
 		};
 		/** One-line explanations for options whose label alone does not say what they do. */
 		const DETAILS = {
@@ -198,7 +346,7 @@
 		const openMenu = () => {
 			const list = items();
 			window.StormMenu.open({
-				anchor: btn, placement: 'top-start', items: list, ariaLabel: btn.dataset.tip || 'Choose',
+				anchor: btn, placement: 'top-start', items: list, ariaLabel: sel.getAttribute('aria-label') || btn.dataset.tip || 'Choose',
 				searchable: list.filter(i => i.type !== 'header').length > 7, searchPlaceholder: 'Search…', minWidth: Math.max(220, btn.offsetWidth), maxWidth: 420,
 			});
 		};
@@ -214,6 +362,8 @@
 		const el = /** @type {HTMLSelectElement | null} */ (document.getElementById(id));
 		if (el) { buildPicker(el); }
 	}
+	// Rows the chat UI draws later (Auto routing) get the same picker.
+	window.StormPicker = { build: buildPicker };
 	if (window.StormMenu) { window.StormMenu.tooltips(); }
 
 	// ------------------------------------------------------------------ message actions
@@ -366,6 +516,45 @@
 
 
 
+	// ------------------------------------------------------------------ what the shell asks for
+
+	/**
+	 * Does what a menu, a shortcut or the palette asked for by pressing the control the chat has for
+	 * it, so there is one way each thing happens.
+	 * @param {string} act
+	 */
+	function chatAct(act) {
+		const press = selector => { const el = /** @type {HTMLElement | null} */ (document.querySelector(selector)); if (el) { el.click(); } return !!el; };
+		const input = /** @type {HTMLTextAreaElement | null} */ (document.getElementById('input'));
+		const tabs = [...document.querySelectorAll('.chat-tab')];
+		const at = tabs.findIndex(t => t.classList.contains('active'));
+		if (act === 'newChat') {
+			// A chat with nothing in it is already a new chat: go to it instead of stacking up empty tabs.
+			const blank = !!document.querySelector('#messages.is-empty') && !!input && !input.value.trim();
+			if (!blank) { press('.tab-add'); }
+		} else if (act === 'closeChat') { press('.chat-tab.active .tab-close'); }
+		else if ((act === 'nextChat' || act === 'prevChat') && tabs.length > 1) {
+			/** @type {HTMLElement} */ (tabs[(at + (act === 'nextChat' ? 1 : -1) + tabs.length) % tabs.length]).click();
+		} else if (act === 'stop') { press('#stopButton:not(.hidden)'); }
+		else if (act === 'model') { press('#modelSelectButton'); return; }
+		else if (/^mode:(ask|plan|agent)$/.test(act)) { press('.seg-btn[data-value="' + act.slice(5) + '"]'); }
+		if (input) { input.focus(); }
+	}
+
+	if (!settingsWindow) {
+		// The chat opens and closes History by itself too (Esc, picking a chat); the shell's rail follows.
+		const history = document.getElementById('historyPanel');
+		if (history) {
+			let was = !history.classList.contains('hidden');
+			new MutationObserver(() => {
+				const open = !history.classList.contains('hidden');
+				if (open !== was) { was = open; tellShell({ mj: 'at', view: open ? 'history' : 'chat' }); }
+			}).observe(history, { attributes: true, attributeFilter: ['class'] });
+		}
+	}
+	// The chat UI's own buttons that lead elsewhere in the app ("Connect a model", "Open a folder").
+	window.addEventListener('stormcoder-go', e => tellShell({ mj: 'go', to: e.detail }));
+
 	window.addEventListener('stormcoder-nav', e => {
 		const d = e.detail || {};
 		if (d.theme && document.documentElement.dataset.theme !== d.theme) {
@@ -377,6 +566,8 @@
 			setTimeout(() => root.classList.remove('theme-switching'), 150);
 		}
 		if (settingsWindow && d.area) { showArea(d.area); }
+		if (settingsWindow && d.themeChoice) { showThemeChoice(d.themeChoice); }
+		if (!settingsWindow && d.act) { chatAct(String(d.act)); }
 		if (!settingsWindow && d.to) {
 			const history = document.getElementById('historyPanel');
 			const open = history && !history.classList.contains('hidden');

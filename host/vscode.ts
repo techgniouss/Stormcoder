@@ -1277,7 +1277,7 @@ type QuickPickFn = {
 async function showQuickPick<T extends QuickPickItem | string>(items: readonly T[] | Thenable<readonly T[]>, options?: QuickPickOptions): Promise<T | T[] | undefined> {
 	const list = await items;
 	const entries = list.map(i => typeof i === 'string' ? { label: i } : { label: i.label, description: i.description, detail: i.detail, picked: i.picked });
-	const answer = await host().request({ kind: 'pick', title: options?.title, placeholder: options?.placeHolder, many: options?.canPickMany === true, items: entries });
+	const answer = await host().request({ kind: 'pick', title: options?.title, placeholder: options?.placeHolder, many: options?.canPickMany === true, items: entries, sticky: options?.ignoreFocusOut === true });
 	if (answer === undefined || answer === null) {
 		return undefined;
 	}
@@ -1346,7 +1346,7 @@ export const window = {
 	async showInputBox(options?: InputBoxOptions): Promise<string | undefined> {
 		let value = options?.value;
 		for (;;) {
-			const v = await host().request({ kind: 'input', title: options?.title, prompt: options?.prompt, placeholder: options?.placeHolder, value, password: options?.password });
+			const v = await host().request({ kind: 'input', title: options?.title, prompt: options?.prompt, placeholder: options?.placeHolder, value, password: options?.password, sticky: options?.ignoreFocusOut === true });
 			if (typeof v !== 'string') {
 				return undefined;
 			}

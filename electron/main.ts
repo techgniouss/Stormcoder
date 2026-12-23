@@ -231,6 +231,15 @@ const CHROME = {
 	light: { color: '#f3f3f6', symbolColor: '#55555f', height: 48 },
 } as const;
 
+/** Zooms the page and resizes the system's button strip with it, so the buttons stay centred in the header. */
+function setZoom(level: number): void {
+	if (!window || window.isDestroyed()) {
+		return;
+	}
+	window.webContents.setZoomLevel(Math.max(-3, Math.min(5, level)));
+	try { window.setTitleBarOverlay({ height: Math.round(CHROME.dark.height * window.webContents.getZoomFactor()) }); } catch { /* overlay not available */ }
+}
+
 /** The theme to open with: the one last shown, else the system's. */
 function savedTheme(raw: unknown): 'light' | 'dark' {
 	const t = (raw as { theme?: unknown } | undefined)?.theme;
@@ -568,9 +577,9 @@ if (!app.requestSingleInstanceLock()) {
 				switch (id) {
 					case 'app.openLogs': return void shell.openPath(path.join(userDataDir, 'logs'));
 					case 'app.openGitHub': return void shell.openExternal('https://github.com/techgniouss/Stormcoder');
-					case 'app.zoomIn': return window?.webContents.setZoomLevel(window.webContents.getZoomLevel() + 0.5);
-					case 'app.zoomOut': return window?.webContents.setZoomLevel(window.webContents.getZoomLevel() - 0.5);
-					case 'app.zoomReset': return window?.webContents.setZoomLevel(0);
+					case 'app.zoomIn': return setZoom((window?.webContents.getZoomLevel() ?? 0) + 0.5);
+					case 'app.zoomOut': return setZoom((window?.webContents.getZoomLevel() ?? 0) - 0.5);
+					case 'app.zoomReset': return setZoom(0);
 					case 'app.quit': return app.quit();
 					case 'app.relaunch': return leave('restart', relaunch);
 					default: return undefined;
@@ -586,7 +595,7 @@ if (!app.requestSingleInstanceLock()) {
 			if (!trusted(e)) { return; }
 			if (!window || window.isDestroyed()) { return; }
 			const name = theme === 'light' ? 'light' : 'dark';
-			try { window.setTitleBarOverlay({ ...CHROME[name] }); } catch { /* overlay not available */ }
+			try { window.setTitleBarOverlay({ ...CHROME[name], height: Math.round(CHROME[name].height * window.webContents.getZoomFactor()) }); } catch { /* overlay not available */ }
 			const prior = readJsonFile<Record<string, unknown> | undefined>(windowFile, undefined);
 			if (prior?.theme !== name) { writeJsonFile(windowFile, { ...prior, theme: name }); }
 		});
