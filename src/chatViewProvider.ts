@@ -17,7 +17,7 @@ import { contextWindowFor, requestBudgets } from './agent/contextWindow';
 import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, RunOrigin } from './agent/guardrails';
 import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, stopBackgroundCommands } from './agent/tools';
 import { AutoOrchestrator, describePinnedModelError, fallbackNote, isModelError, nextCandidate, reviewSystem } from './auto/orchestrator';
-import { EngineHost, buildTranscriptSeed, parseTarget, readEngineSetting } from './engine/engineHost';
+import { EngineHost, buildTranscriptSeed, parseTarget, readEngineSetting, seedBudget } from './engine/engineHost';
 import type { EngineCallbacks } from './engine/claudeEngine';
 import { reportUsage, USAGE_FILE, UsageLog, usageReport } from './usage/usageLog';
 import { MAX_AUDIO_BYTES, defaultVoiceModel, transcribe, voiceProvider } from './voice/transcribe';
@@ -3266,8 +3266,9 @@ ${context.content}` }
 		let fellBack = false;
 		try {
 			this.trackSessionSend(sessionId, mode, providerId, model);
-			// The engine does not drain Stormcoder's steering queue, so a correction typed mid-run is not accepted.
-			this.declareSteerable(sessionId, runId, false, post);
+			// The engine takes what the user types mid-run after each tool call, and only an Agent chat steers (as with the built-in agent).
+			this.dropForeignSteering(sessionId, runId);
+			this.declareSteerable(sessionId, runId, mode === 'agent', post);
 
 			const cfg = vscode.workspace.getConfiguration('stormcoder');
 			const resumeId = this.engineSessions.get(sessionId);
@@ -3300,12 +3301,15 @@ ${context.content}` }
 				onToken: delta => post({ type: 'token', delta }),
 				onStepEnd: content => {
 					post({ type: 'agentStepEnd', content });
-					if (content.trim()) { finalText = content; this.recordAssistantTurn(sessionId, content); }
+					if (content.trim()) { finalText = stripThinking(content) || finalText; this.recordAssistantTurn(sessionId, content); }
 				},
 				onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
 				onToolEnd: (call, result, isError, parentCallId) => post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId }),
 				onNote: text => post({ type: 'info', message: text }),
 				onTodos: items => post({ type: 'todos', items }),
+				// Saved at once, so a turn that is stopped or cut short by a restart is continued, not begun again.
+				onSession: id => this.rememberEngineSession(sessionId, id),
+				onLog: text => this.sessionOutput.appendLine(`[engine ${sessionId}] ${text}`),
 				onMcpStatus: servers => this.reportEngineMcp(sessionId, servers, post),
 				onUsage: u => {
 					this.sessionOutput.appendLine(`[engine ${sessionId}] ${u.path} ${u.providerId}:${u.model} in=${u.inputTokens} out=${u.outputTokens} cacheRead=${u.cacheReadTokens} cacheWrite=${u.cacheWriteTokens}${u.estimated ? ' (estimated)' : ''}`);
@@ -3338,7 +3342,8 @@ ${context.content}` }
 				trusted: vscode.workspace.isTrusted,
 				signal: controller.signal,
 				resumeId: resume,
-				transcriptSeed: resume ? undefined : buildTranscriptSeed(history.slice(0, -1)) || undefined,
+				transcriptSeed: resume ? undefined : buildTranscriptSeed(history.slice(0, -1), ...seedBudget(resolved.contextWindow)) || undefined,
+				steering: mode === 'agent' ? () => this.drainSteering(sessionId, runId) : undefined,
 				appendPrompt,
 				mcpServers: extras.mcpServers,
 				skillsPlugin: extras.skillsPlugin,
@@ -3366,7 +3371,7 @@ ${context.content}` }
 				post({ type: 'info', message: `The Claude Code engine did not start (${(result.detail ?? 'unknown error').split('\n')[0].slice(0, 200)}). This message was handled by the built-in agent instead.` });
 				return false;
 			}
-			if (result.sessionId) {
+			if (result.sessionId && result.started) {
 				this.rememberEngineSession(sessionId, result.sessionId);
 			} else if (resumeId && result.reason === 'error') {
 				// A session the engine no longer has would fail every later turn the same way.
