@@ -12,7 +12,7 @@ import { streamBudgeted } from './agent/budgetedStream';
 import { describeRestore, FileWrite, RunCheckpoint } from './agent/checkpoint';
 import { CommandTracker } from './agent/workspaceSnapshot';
 import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, hasTurnsToCompact, shouldCompact } from './agent/compaction';
-import { contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
+import { ATTACHED_SHARE, contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
 import { compactionWindowFor, outputFloorFor, replyHeadroom, requestBudgets, summaryThinkingRoom } from './agent/contextWindow';
 import { inEstimate } from './agent/tokenRatio';
 import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, resolveWorkspacePath, RunOrigin } from './agent/guardrails';
@@ -46,14 +46,15 @@ import { ModelCatalog } from './providers/modelCatalog';
 import { ChatImage, ChatMessage, ChatProvider, ModelEntry, ProviderError, ReasoningEffort, entrySupportsTools, entrySupportsVision, isAbortError, streamChatWithContinuation } from './providers/types';
 import { defaultChromeProfilePath } from './providers/webCookie/chromeCookies';
 import { AttachImageChunk, UploadAssembler, readPickedImages, sanitizeInlineImages } from './remote/attachments';
-import { buildMentionContext, isSensitive, mentionable, rankFiles, sensitiveTest } from './mentions';
+import { buildMentionContext, fitAttachment, isSensitive, mentionable, rankFiles, sensitiveTest } from './mentions';
 import { DiffSection, addWorktree, mentionFiles, changedFileDiffs, changedSections, removeWorktree, renderSections, workingTreeSections, worktreeBranchName, worktreeDirty } from './git/repo';
 import { projectFolders } from './projectFolders';
 import { pageIdsIn, prunePages } from './pages/prune';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import { QueueDrainGate } from './session/queueDrain';
-import { appendRules, COMPACT_RULES_CHARS, RulesProvider } from './rules';
+import { appendRules, COMPACT_RULES_CHARS, RulesProvider, rulesLimit } from './rules';
+import { dayOf } from './usage/usageLog';
 
 /** What the compact system prompt may carry of project memory (about 400 tokens). */
 const COMPACT_MEMORY_CHARS = 1_600;
@@ -851,10 +852,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * {@link COMPACT_RULES_CHARS} and leaves the active skills out: on a budget that small a
 	 * skill (up to 16k characters) cannot fit whole, and half a skill is worse than none.
 	 */
-	private async basePrompts(sessionId?: string): Promise<{ full: string; compact: string }> {
+	private async basePrompts(sessionId?: string, budgetTokens?: number): Promise<{ full: string; compact: string }> {
 		const env = this.environmentEnabled() ? (await buildEnvContext()).stable : '';
 		const userBase = this.registry.getSystemPrompt();
-		const rules = await this.rules.getRules();
+		const rules = await this.rules.getRules(rulesLimit(budgetTokens));
 		const memory = await this.memoryBlock(sessionId);
 		return {
 			full: await this.withSkills(appendMemory(appendRules(personaBase(env, userBase), rules), memory)),
@@ -914,7 +915,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				return;
 			}
 			await memory.appendJournal({
-				date: new Date().toISOString().slice(0, 10), goal, files, verified: workLog.verified(),
+				date: dayOf(new Date()), goal, files, verified: workLog.verified(),
 				...(workLog.verifyCommand() ? { verify: workLog.verifyCommand() } : {}),
 				...(workLog.verifyFailed() ? { verifyFailed: true } : {}),
 			});
@@ -961,7 +962,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 					signal: controller.signal,
 					onToken: () => { /* nothing is shown while this runs */ },
 				}));
-				const today = new Date().toISOString().slice(0, 10);
+				const today = dayOf(new Date());
 				const proposals = parseProposals(result.text, await memory.facts(), goal, today);
 				if (!proposals.length) {
 					return;
@@ -982,7 +983,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		return searchTranscripts([
 			...this.sessionStore.getSessions().map(s => ({ title: s.title || 'Untitled chat', messages: s.messages })),
 			...this.sessionStore.getHistory().slice(0, HISTORY_READ_LIMIT).map(h => ({
-				title: h.title, when: new Date(h.savedAt).toISOString().slice(0, 10), messages: h.messages ?? this.chatFiles.readClosed(h.id)?.messages ?? [],
+				title: h.title, when: dayOf(new Date(h.savedAt)), messages: h.messages ?? this.chatFiles.readClosed(h.id)?.messages ?? [],
 			})),
 		], words, limit);
 	}
@@ -3674,9 +3675,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			// such turn ~1.9k tokens of tool schemas for the privilege.
 			const smallTalk = !!talkKind;
 			const readTools = (mode === 'ask' || mode === 'plan') && !smallTalk && !!provider.runAgentStep && this.modelToolCapable(providerId, provider, model);
-			const prompts = await this.systemPrompts(mode, !!message.inline, readTools, sessionId);
-			const assembled: ChatMessage[] = [{ role: 'system', content: prompts.full }];
 			const contextBudget = this.configuredContextTokens(model, params.maxTokens, providerId);
+			const prompts = await this.systemPrompts(mode, !!message.inline, readTools, sessionId, contextBudget);
+			const assembled: ChatMessage[] = [{ role: 'system', content: prompts.full }];
 			const editTarget = this.takeEditTarget(mode, !!message.inline);
 			const context = await this.resolveContext(mode, message.context, contextBudget, editTarget);
 			// Throws, with a message that says what to do, when no amount of trimming can make
@@ -3695,11 +3696,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				// Edit mode's file is not reference material but the thing being rewritten whole:
 				// it must never be cut to fit (the reply would drop the file's tail), so it is not
 				// built as a `contextTurn`, which trimming may cut as a last resort.
+				// With tools the model can open the rest itself, so a very large attachment leaves room for that.
+				const fitted = mode === 'agent' || readTools ? fitAttachment(context.content, inEstimate(providerId, model, contextBudget) * ATTACHED_SHARE * 4) : { content: context.content };
+				if (fitted.note) {
+					post({ type: 'info', message: `${fitted.note} The model reads the rest from the files when it needs it.` });
+				}
 				assembled.push(mode === 'edit'
 					? { role: 'user', content: `The file to edit:
 
 ${context.content}` }
-					: contextTurn(context.content));
+					: contextTurn(fitted.content));
 			}
 			const head = assembled.length;
 			assembled.push(...history);
@@ -5205,7 +5211,7 @@ ${context.content}` }
 						},
 						onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
 						onToolEnd: (call, result, isError, parentCallId) => {
-							if (!parentCallId) { this.logWork(sessionId, runId, autoWorkLog, call, result, isError); }
+							this.logWork(sessionId, runId, autoWorkLog, call, result, isError, parentCallId);
 							post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) });
 						},
 						note: text => post({ type: 'info', message: text }),
@@ -5325,7 +5331,11 @@ ${context.content}` }
 	}
 
 	/** Notes a finished tool call for the run's digest, and keeps the digest so far with the chat in case the run never gets to its end. */
-	private logWork(sessionId: string, runId: string, workLog: WorkLog, call: Parameters<WorkLog['record']>[0], result: string, isError: boolean): void {
+	private logWork(sessionId: string, runId: string, workLog: WorkLog, call: Parameters<WorkLog['record']>[0], result: string, isError: boolean, parentCallId?: string): void {
+		if (parentCallId) {
+			workLog.recordDelegate(call, isError);
+			return;
+		}
 		workLog.record(call, result, isError);
 		const session = this.sessionStore.getSession(sessionId);
 		if (session?.runId === runId) {
@@ -5664,7 +5674,7 @@ ${context.content}` }
 			},
 			onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
 			onToolEnd: (call, result, isError, parentCallId) =>
-				{ if (!parentCallId) { this.logWork(sessionId, runId, workLog, call, result, isError); } post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) }); },
+				{ this.logWork(sessionId, runId, workLog, call, result, isError, parentCallId); post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) }); },
 			onNote: text => post({ type: 'info', message: text }),
 			});
 		} finally {
@@ -5729,7 +5739,7 @@ ${context.content}` }
 				},
 				onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
 				onToolEnd: (call, result, isError, parentCallId) => {
-					if (!parentCallId) { this.logWork(sessionId, runId, workLog, call, result, isError); }
+					this.logWork(sessionId, runId, workLog, call, result, isError, parentCallId);
 					post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) });
 				},
 				onNote: text => post({ type: 'info', message: text }),
@@ -6138,8 +6148,8 @@ ${context.content}` }
 	 * know about it: `always` makes both the compact one (and sets `force`, which also
 	 * condenses the tool schemas), `never` offers no compact one to fall back to.
 	 */
-	private async systemPrompts(mode: ChatMode, inline = false, readTools = false, sessionId?: string): Promise<{ full: string; compact: string | undefined; force: boolean }> {
-		const base = await this.basePrompts(sessionId);
+	private async systemPrompts(mode: ChatMode, inline = false, readTools = false, sessionId?: string, budgetTokens?: number): Promise<{ full: string; compact: string | undefined; force: boolean }> {
+		const base = await this.basePrompts(sessionId, budgetTokens);
 		const compact = this.buildSystemPrompt(mode, base.compact, inline, readTools, true);
 		const setting = this.compactPromptSetting();
 		if (setting === 'always') {

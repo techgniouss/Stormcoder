@@ -6,7 +6,17 @@
 import { projectFolders } from './projectFolders';
 import * as vscode from 'vscode';
 
-const MAX_RULES_CHARS = 12_000;
+/** Most characters of rules sent with every request, where the model has room for them. */
+const MAX_RULES_CHARS = 32_000;
+/** The least they are cut to for a smaller model; below that the compact prompt takes over. */
+const MIN_RULES_CHARS = 12_000;
+/** The share of a request's budget the rules may take, at four characters a token. */
+const RULES_SHARE = 0.15;
+
+/** How many characters of rules fit a model whose requests may hold `budgetTokens`; the most there may be when that is not known. */
+export function rulesLimit(budgetTokens?: number): number {
+	return budgetTokens && budgetTokens > 0 ? Math.max(MIN_RULES_CHARS, Math.min(MAX_RULES_CHARS, Math.floor(budgetTokens * 4 * RULES_SHARE))) : MAX_RULES_CHARS;
+}
 
 /**
  * Assembles the always-on "rules" that steer the assistant: the `stormcoder.rules` setting
@@ -16,14 +26,14 @@ const MAX_RULES_CHARS = 12_000;
  * `agent/guardrails.ts`.
  */
 export class RulesProvider {
-	/** Returns the combined rules block, or '' if none are configured. */
-	async getRules(): Promise<string> {
+	/** Returns the combined rules block, at most `maxChars` long, or '' if none are configured. */
+	async getRules(maxChars = MAX_RULES_CHARS): Promise<string> {
 		const cfg = vscode.workspace.getConfiguration('stormcoder');
-		const parts: string[] = [];
+		const parts: { label: string; text: string }[] = [];
 
 		const inline = cfg.get<string>('rules')?.trim();
 		if (inline) {
-			parts.push(inline);
+			parts.push({ label: 'your own rules setting', text: inline });
 		}
 
 		const fileNames = cfg.get<string[]>('ruleFiles') ?? [];
@@ -37,20 +47,54 @@ export class RulesProvider {
 		// not checked in, so a worktree has no copy of it.
 		const folders = projectFolders() ?? [];
 		for (const folder of folders) {
+			// Many projects keep AGENTS.md and CLAUDE.md with the same text, or one that only points at
+			// the other: said once, it costs half as much and leaves the room to what is different.
+			const seen = new Set<string>();
 			for (const name of fileNames) {
 				if (!isInsideFolder(name)) {
 					this.warnOutside(name);
 					continue;
 				}
 				const text = await this.tryReadFile(folder.uri, name);
-				if (text) {
+				const same = text?.replace(/\r\n/g, '\n');
+				if (text && same && !seen.has(same) && !onlyPointsAt(same, fileNames)) {
+					seen.add(same);
 					const label = folders.length > 1 ? `${folder.name}/${name}` : name;
-					parts.push(`# Rules from ${label}\n${text}`);
+					parts.push({ label, text: `# Rules from ${label}\n${text}` });
 				}
 			}
 		}
 
-		return capRules(parts.join('\n\n').trim(), MAX_RULES_CHARS, '…[rules truncated]');
+		return this.fit(parts, maxChars);
+	}
+
+	/** Joins the rules within `maxChars`, cutting between lines, and says once what had to be left out. */
+	private fit(parts: readonly { label: string; text: string }[], maxChars: number): string {
+		const kept: string[] = [];
+		const cut: string[] = [];
+		let left = maxChars;
+		for (const { label, text } of parts) {
+			if (text.length <= left) {
+				kept.push(text);
+				left -= text.length;
+				continue;
+			}
+			const upTo = text.lastIndexOf('\n', left);
+			const shown = left < 200 ? '' : text.slice(0, upTo > left / 2 ? upTo : left);
+			if (shown) {
+				kept.push(`${shown}\n\n…[${label} was cut here: it is longer than fits. Read the file for the rest.]`);
+				cut.push(`${label} (the first ${shown.split('\n').length} of ${text.split('\n').length} lines are used)`);
+			} else {
+				cut.push(`${label} (not used at all)`);
+			}
+			left = 0;
+		}
+		const note = cut.join(', ');
+		if (note && !this.warnedNames.has(note)) {
+			this.warnedNames.add(note);
+			void vscode.window.showWarningMessage(`The project's rules are longer than the ${Math.round(maxChars / 1000)},000 characters sent with each message: ${note}. Shorten them, or move details into AGENTS.md files in the folders they are about.`);
+		}
+		return kept.join('\n\n').trim();
 	}
 
 	/**
@@ -74,11 +118,23 @@ export class RulesProvider {
 	private async tryReadFile(root: vscode.Uri, name: string): Promise<string | undefined> {
 		try {
 			const bytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(root, name));
-			return new TextDecoder().decode(bytes).trim() || undefined;
+			return decodeText(bytes).trim() || undefined;
 		} catch {
 			return undefined; // file not present — that's fine
 		}
 	}
+}
+
+/** A text file's content; PowerShell 5 writes UTF-16 when a file is made with `>`. */
+function decodeText(bytes: Uint8Array): string {
+	const utf16 = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le' : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : undefined;
+	return new TextDecoder(utf16).decode(bytes);
+}
+
+/** Whether a rules file says nothing but "see that other one" (`@AGENTS.md`), which is read anyway. */
+function onlyPointsAt(text: string, fileNames: readonly string[]): boolean {
+	const lines = text.split('\n').filter(line => line.trim() && !/^#/.test(line.trim()));
+	return lines.length > 0 && lines.every(line => /^@/.test(line.trim()) && fileNames.includes(line.trim().slice(1).replace(/^\.\//, '')));
 }
 
 /**

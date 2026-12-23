@@ -105,6 +105,18 @@ try {
 	const total = await m.buildMentionContext(root, ['p1.txt', 'p2.txt', 'p3.txt'], PROTECTED);
 	assert.equal((total.context.content.match(/^File: /gm) || []).length, 2, 'the third would pass the total limit');
 	assert.match(total.notes.join(' '), /@p3\.txt was not attached/);
+	// What a model cannot carry is cut between lines, and it is told where to read on.
+	{
+		const lines = Array.from({ length: 1_000 }, (_, i) => `line ${i + 1}`);
+		fs.writeFileSync(path.join(root, 'long.txt'), lines.join('\n') + '\n');
+		const both = await m.buildMentionContext(root, ['src/a.ts', 'long.txt', 'src/b.ts'], PROTECTED);
+		const fit = m.fitAttachment(both.context.content, 3_000);
+		const next = Number(/read_file \{path:"long\.txt", offset:(\d+)\}/.exec(fit.content)[1]);
+		assert.ok(fit.content.includes(`line ${next - 1}\n`) && !fit.content.includes(`line ${next}\n`), `goes on at ${next}`);
+		assert.match(fit.content, /not included: src\/b\.ts/);
+		assert.match(fit.note, /first \d+%.*src\/b\.ts left out/);
+		assert.deepEqual(m.fitAttachment('short', 3_000), { content: 'short' });
+	}
 	console.log('test-mentions: all assertions passed');
 } finally {
 	fs.rmSync(tmp, { recursive: true, force: true });
