@@ -178,8 +178,12 @@ function retryDelaySeconds(details: unknown): number | undefined {
 	return undefined;
 }
 
-/** The wait a response's headers state, in ms: `Retry-After` in seconds or as a date. */
+/** The wait a response's headers state, in ms: `retry-after-ms`, the more precise, or `Retry-After` in seconds or as a date. */
 export function headerRetryAfterMs(headers: Headers, now = Date.now()): number | undefined {
+	const precise = numeric(headers.get('retry-after-ms') ?? undefined);
+	if (precise !== undefined && precise >= 0) {
+		return precise;
+	}
 	const value = headers.get('retry-after');
 	if (value) {
 		const seconds = Number(value);

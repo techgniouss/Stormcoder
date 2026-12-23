@@ -125,5 +125,5 @@ export function sandboxedSpawn(req: SandboxRequest): SandboxLaunch {
 		return { ok: true, file: exec, args: ['-p', profile, shell, '-c', req.command] };
 	}
 
-	return { ok: false, error: `stormcoder.agent.sandbox is not supported on ${platform}. Set it to "off".` };
+	return { ok: false, error: `stormcoder.agent.sandbox is not supported on ${platform === 'win32' ? 'Windows' : platform} (Linux and macOS only), so the command was not run. Set it to "off"; the command deny-list, approvals and Undo still apply.` };
 }

@@ -38,7 +38,7 @@
 			case 'run_command': case 'command_output': case 'Bash': return 'command';
 			case 'write_file': case 'edit_file': case 'edit_notebook':
 			case 'Write': case 'Edit': case 'MultiEdit': case 'NotebookEdit': return 'edit';
-			case 'read_file': case 'list_dir': case 'Read': return 'read';
+			case 'read_file': case 'list_dir': case 'read_output': case 'Read': return 'read';
 			case 'search_files': case 'glob_files': case 'fetch_url': case 'web_search':
 			case 'Glob': case 'Grep': case 'WebFetch': return 'search';
 			default: return 'other';
@@ -85,6 +85,10 @@
 			case 'glob_files': case 'Glob': return { verb: 'Find', doing: 'Finding', text: short(a.pattern, 80) };
 			case 'run_command': case 'Bash': return { verb: 'Run', doing: 'Running', text: `${short(a.command, 120)}${a.cwd ? ` in ${short(a.cwd, 40)}` : ''}` };
 			case 'command_output': return { verb: a.stop ? 'Stop command' : 'Check command', doing: a.stop ? 'Stopping command' : 'Checking command', text: short(a.id, 40) };
+			case 'read_output': return a.query
+				? { verb: 'Search earlier output for', doing: 'Searching earlier output for', text: `“${short(a.query, 70)}”` }
+				: { verb: 'Read', doing: 'Reading', text: 'more of an earlier output' };
+			case 'find_tools': return { verb: 'Look up tools for', doing: 'Looking up tools for', text: `“${short(a.query, 70)}”` };
 			case 'fetch_url': case 'WebFetch': return { verb: 'Fetch', doing: 'Fetching', text: short(a.url, 90) };
 			case 'web_search': return { verb: 'Search the web for', doing: 'Searching the web for', text: `“${short(a.query, 80)}”` };
 			case 'recall': return { verb: 'Recall', doing: 'Recalling', text: a.query ? `“${short(a.query, 70)}”` : 'recent notes' };
@@ -119,9 +123,9 @@
 	 */
 	function icon(name) {
 		switch (name) {
-			case 'read_file': case 'Read': return 'file';
+			case 'read_file': case 'read_output': case 'Read': return 'file';
 			case 'list_dir': case 'glob_files': case 'Glob': return 'folder';
-			case 'search_files': case 'web_search': case 'Grep': return 'search';
+			case 'search_files': case 'web_search': case 'find_tools': case 'Grep': return 'search';
 			case 'fetch_url': case 'WebFetch': return 'globe';
 			case 'write_file': case 'edit_file': case 'edit_notebook':
 			case 'Write': case 'Edit': case 'MultiEdit': case 'NotebookEdit': return 'pencil';

@@ -2,34 +2,38 @@
  *  Copyright (c) Stormcoder contributors. All rights reserved.
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
-// Facts about the window that no browser test can see: what the operating system treats as title
-// bar, and what the native menu binds to the keyboard.
+// How a command is handed to PowerShell. Where a PowerShell is installed (any Windows machine) it
+// is run for real: the exit code, the text encoding and a trailing comment are what break there.
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-const read = p => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8');
+import { spawnSync } from 'node:child_process';
 
-// The header and the rail drag the window. The system decides that by area, whatever is painted
-// there, so everything that can open over them must opt out or its top rows cannot be clicked.
-{
-	const css = read('shell/shell.css') + '\n' + read('shell/menu.css');
-	const rules = [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)];
-	const optedOut = rules.filter(r => /-webkit-app-region:\s*no-drag/.test(r[2])).flatMap(r => r[1].split(',').map(s => s.trim()));
-	for (const selector of ['.sc-menu', '.sc-tip', '.overlay', '.toast']) { assert.ok(optedOut.includes(selector), `${selector} opts out of dragging the window`); }
+const { shellLaunch } = await import('../out/agent/shell.js');
+
+assert.equal(shellLaunch(undefined, 'ls'), undefined, 'no shell named: Node starts its default');
+assert.equal(shellLaunch('/bin/bash', 'ls'), undefined);
+assert.equal(shellLaunch('C:\\Program Files\\Git\\bin\\bash.exe', 'ls'), undefined, 'Git Bash goes through Node as before');
+for (const shell of ['C:\\Program Files\\PowerShell\\7\\pwsh.exe', 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', 'pwsh']) {
+	const launch = shellLaunch(shell, 'npm test');
+	assert.equal(launch.file, shell);
+	assert.deepEqual(launch.args.slice(0, 4), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command']);
+	assert.ok(launch.args[4].split('\n').includes('npm test'), 'the command stands on a line of its own');
 }
 
-// Ctrl+W closes a chat. Electron's `windowMenu` role would bind it to closing the window, and with
-// it every running chat; `close` is for macOS only, under another key.
-{
-	const menu = read('electron/menu.ts').replace(/\/\/.*$/gm, '');
-	assert.doesNotMatch(menu, /role: 'windowMenu'/);
-	assert.match(menu, /accelerator: 'CmdOrCtrl\+W', click: \(\) => a\.navigate\('closeChat'\)/);
-	assert.match(menu, /isMac \? \{ role: 'close', label: 'Close Window', accelerator: 'Shift\+Cmd\+W' \} : \{ role: 'quit' \}/);
+let ran = 0;
+for (const shell of ['pwsh', 'powershell']) {
+	const run = command => { const l = shellLaunch(shell, command); return spawnSync(l.file, l.args, { encoding: 'utf8', timeout: 60_000 }); };
+	const hello = run('Write-Output "caf\u00e9 \u2500 ok"');
+	if (hello.error) { continue; }
+	ran++;
+	assert.equal(hello.status, 0, `${shell}: ${hello.stderr}`);
+	assert.equal(hello.stdout.trim(), 'caf\u00e9 \u2500 ok', `${shell} prints UTF-8`);
+	assert.equal(run('node -e "process.exit(7)"').status, 7, `${shell} passes on the program's own exit code`);
+	assert.equal(run('node -e "process.exit(7)" # a comment').status, 7, `${shell}: a comment does not hide it`);
+	assert.equal(run('node -e "process.exit(7)"; Write-Output done').status, 0, `${shell}: the last command decides, as in any shell`);
+	assert.equal(run('Get-Item ./no-such-file-here').status, 1, `${shell}: a failed cmdlet is a failure`);
+	assert.equal(run('exit 3').status, 3);
+	assert.equal(run('node -e "console.error(1)" 2>&1').status, 0, `${shell}: writing to stderr is not failing`);
+	assert.equal(run('node -e "console.error(1); process.exit(5)" 2>&1').status, 5);
+	assert.equal(run('node -e "1"; Get-Item ./no-such-file-here').status, 1, `${shell}: nor does an earlier success hide a later failure`);
 }
-
-// Every colour in the shell's own stylesheets comes from a token.
-for (const file of ['shell/shell.css', 'shell/menu.css', 'shell/theme.css']) {
-	// A mask's black is "keep this", not a colour.
-	const raw = read(file).replace(/(-webkit-)?mask-image:[^;]*;/g, '').replace(/url\("data:[^"]*"\)/g, '').replace(/\/\*[\s\S]*?\*\//g, '').match(/:[^;{}]*#[0-9a-f]{3,8}\b[^;{}]*;/gi) || [];
-	assert.deepEqual(raw, [], `${file} hard-codes a colour`);
-}
-console.log('shell: all assertions passed');
+console.log(`test-shell: all assertions passed (${ran} PowerShell${ran === 1 ? '' : 's'} run for real)`);

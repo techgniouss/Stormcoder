@@ -22,15 +22,30 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npx playwright-core install --with-deps chromium
       - run: npm run typecheck
       - run: npm run build
       - run: node scripts/build-tests.mjs && node scripts/run-tests.mjs
+      # Each of these runs even when an earlier one failed: a single red step used to hide all the others.
       - run: node bench/validate.mjs && node bench/run.mjs --provider oracle --tasks 01 10 12
-      # Every suite in test/. A new one is added to the list in test/run.mjs, which refuses to run without it.
-      - run: node test/run.mjs
+        if: ${{ !cancelled() }}
       - name: Relay worker tests
+        if: ${{ !cancelled() }}
         run: cd openvs-relay && npm ci && node scripts/run-tests.mjs
+  # Every suite in test/, side by side with the job above. A new one is added to the list in
+  # test/run.mjs, which refuses to run without it; it goes on after a failure and names each.
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright-core install --with-deps chromium
+      - run: npm run build
+      - run: node test/run.mjs
   # Most people run the app on Windows, where paths, shells and locked files behave differently.
   windows:
     runs-on: windows-latest
@@ -48,7 +63,9 @@ jobs:
       - run: npm run build
       - run: node scripts/build-tests.mjs
       - run: node scripts/run-tests.mjs
-      - run: node test/run.mjs electron-smoke
+      # These need no browser. One red step does not hide the other.
+      - run: node test/run.mjs commands-e2e electron-smoke
+        if: ${{ !cancelled() }}
   # The Android project cannot be built by `npm test`, so this is the only place a resource or
   # Gradle error shows up before a person builds it.
   android:

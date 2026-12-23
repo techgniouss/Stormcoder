@@ -83,6 +83,11 @@ export class OpenAIProvider extends OpenAICompatibleProvider {
 		return CHAT_COMPLETIONS_MODEL.test(model) ? 'max_tokens' : super.tokenLimitField(model);
 	}
 
+	/** Encrypted reasoning items, on the Responses API; the ChatGPT backend is one too. */
+	override replaysReasoning(model: string): boolean {
+		return usesResponsesApi(model, 'https://api.openai.com/v1') || super.replaysReasoning(model);
+	}
+
 	override effortLevels(model: string, entry?: ModelEntry): ReasoningEffort[] {
 		return entry?.effort ?? [...openAiEfforts(model)];
 	}

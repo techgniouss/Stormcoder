@@ -219,4 +219,71 @@ assert.strictEqual(await m.compactMessages(convo(20, 4_000), async () => '   '),
 	assert.ok(sent.at(-1).content.includes('Summarize the conversation'), 'the summary prompt is still last');
 }
 
+// The newest step is never cut in half. Eight parallel reads used to put their call on the
+// summarized side and six results on the kept one, so all eight were lost before the model read them.
+{
+	const calls = Array.from({ length: 8 }, (_, i) => ({ id: `r${i}`, name: 'read_file', args: { path: `f${i}` } }));
+	const msgs = [
+		{ role: 'system', content: 'S' }, { role: 'user', content: 'REQ' },
+		...Array.from({ length: 10 }, (_, i) => ({ role: 'assistant', content: big(2_000) + i })),
+		{ role: 'assistant', content: '', toolCalls: calls },
+		...calls.map(c => ({ role: 'tool', content: `result of ${c.id}`, toolCallId: c.id })),
+	];
+	const res = await m.compactMessages(msgs, async () => 'S', 2);
+	assert.strictEqual(res.messages.filter(x => x.role === 'tool').length, 8, 'all eight results survive');
+	assert.ok(res.messages.some(x => x.toolCalls?.length === 8), 'and so does the call that asked for them');
+}
+
+// A second compaction hands the first one's summary to the summarizer even on a budget that drops
+// other old turns: it is the only record of everything before it.
+{
+	const msgs = [
+		{ role: 'system', content: 'S' }, { role: 'user', content: 'REQ' },
+		{ role: 'user', content: `${m.COMPACT_MARKER}\n\nTHE FIRST SUMMARY` },
+		...Array.from({ length: 30 }, (_, i) => ({ role: i % 2 ? 'user' : 'assistant', content: big(2_000) + i })),
+	];
+	let sent;
+	await m.compactMessages(msgs, async payload => { sent = payload; return 'S'; }, 2, 4_000);
+	assert.ok(sent.some(x => x.content.includes('THE FIRST SUMMARY')), 'the earlier summary reaches the summarizer');
+	assert.ok(sent.length < msgs.length, 'other old turns made room for it');
+	assert.match(sent.at(-1).content, /carry over everything in it that still matters/);
+}
+
+// The request being worked on, when it is not in the head, is kept word for word.
+{
+	const request = { role: 'user', content: 'the follow-up request' };
+	const msgs = [
+		{ role: 'system', content: 'S' }, { role: 'user', content: 'an old question' }, { role: 'assistant', content: 'an old answer' },
+		request, ...Array.from({ length: 16 }, (_, i) => ({ role: i % 2 ? 'user' : 'assistant', content: big(2_000) + i })),
+	];
+	const res = await m.compactMessages(msgs, async () => 'S', 2, undefined, request);
+	assert.deepStrictEqual(res.messages.slice(2, 4), [request, res.summary], 'before the summary, which may hold a newer instruction');
+	assert.strictEqual((await m.compactMessages(msgs, async () => 'S', 2)).messages.includes(request), false, 'only when asked');
+}
+
+// A summary cut off by the reply limit is asked for again with more room; still cut, it says so.
+{
+	const asked = [];
+	const cut = await m.compactMessages(convo(20, 4_000), async (_, max) => { asked.push(max); return { text: 'half a summ', truncated: true }; });
+	assert.deepStrictEqual(asked, [m.SUMMARY_MAX_TOKENS, m.SUMMARY_MAX_TOKENS * 2]);
+	assert.match(cut.messages[2].content, /half a summ\n\n\[this summary was cut off/);
+	let n = 0;
+	const whole = await m.compactMessages(convo(20, 4_000), async () => ({ text: n++ ? 'WHOLE' : 'WHO', truncated: n === 1 }));
+	assert.ok(whole.messages[2].content.endsWith('WHOLE'));
+	// No more room to give: asking again would be cut at the same place.
+	let calls = 0;
+	const capped = await m.compactMessages(convo(20, 4_000), async () => { calls++; return { text: 'half', truncated: true, atLimit: true }; });
+	assert.strictEqual(calls, 1);
+	assert.match(capped.summary.content, /cut off by the output limit/);
+	// Nothing but reasoning came back, twice: that is a failure, not an empty summary.
+	assert.strictEqual(await m.compactMessages(convo(20, 4_000), async () => ({ text: '', truncated: true })), undefined);
+}
+
+// Turns no longer than a summary may be are left alone, before the model is asked.
+assert.strictEqual(m.canCompact(convo(20, 100)), false);
+assert.strictEqual(m.canCompact(convo(20, 2_000)), true);
+
+// A "summary" longer than what it replaces is refused.
+assert.strictEqual(await m.compactMessages(convo(10, 200), async () => big(20_000)), undefined);
+
 console.log('test-compaction: all assertions passed');

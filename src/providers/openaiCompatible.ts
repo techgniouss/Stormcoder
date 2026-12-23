@@ -208,6 +208,11 @@ export abstract class OpenAICompatibleProvider implements ChatProvider {
 		return { reasoning_effort: effort };
 	}
 
+	replaysReasoning(model: string): boolean {
+		const learned = [...this.limits].filter(([key]) => key.endsWith(`\n${model}`)).map(([, limits]) => limits.reasoning);
+		return !learned.includes('off') && (this.reasoningForm(model) !== undefined || learned.includes('pad'));
+	}
+
 	/**
 	 * Sends one chat request, and sends it again without the part the backend refused.
 	 *

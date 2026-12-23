@@ -3,16 +3,19 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { execFile, spawn } from 'child_process';
+import { SpawnOptions, execFile, spawn } from 'child_process';
 import { promises as fsp } from 'fs';
 import * as nodePath from 'path';
 import * as vscode from 'vscode';
 import { MALFORMED_ARGS } from '../providers/toolCalls';
 import { ChatImage, ToolCall, ToolSpec, isAbortError } from '../providers/types';
 import { FileWrite } from './checkpoint';
+import { MAX_KEPT_OUTPUT, OutputStore } from './outputStore';
 import { Guardrails, WorkspacePath, autoApproves, autoApprovesWrites, checkCommand, checkPath, describeWorkspaceUri, loadGuardrails, normalizeWorkspacePath, resolveWorkspacePath } from './guardrails';
 import { MAX_ENTRY_CHARS, MEMORY_TYPES, memoryEnabled, projectStore, recallAll, userStore } from '../memory/projectMemory';
-import { resolveAgentShell } from './shell';
+import { killTree, killTreesNow, startMarked } from './killTree';
+import { resolveAgentShell, shellLaunch } from './shell';
+import { fingerprint } from './workspaceSnapshot';
 import { sandboxedSpawn } from './sandbox';
 
 /**
@@ -57,6 +60,37 @@ const IMAGE_TOKENS = 1_600;
 export interface ToolLimits {
 	/** Characters one `read_file` may return, including the line-number gutter. */
 	readonly maxReadChars?: number;
+	/** Where output too long to show is kept for `read_output`. Absent: what is cut is lost. */
+	readonly outputs?: OutputStore;
+	/** What the run last saw of each file, so an overwrite of a newer version is refused. */
+	readonly seen?: SeenFiles;
+	/**
+	 * Whose background commands these are (the chat). With it, a command that outlives the timeout
+	 * moves to the background instead of being killed, and only its own chat can read or stop it.
+	 */
+	readonly owner?: string;
+}
+
+/**
+ * The version of each file a run last read or wrote.
+ *
+ * `write_file` replaces the whole file from what the model remembers. When someone else changed
+ * it since (the user, another chat, a formatter), that memory is old and the overwrite would
+ * silently drop the newer work. DeepSeek Harness guards the same thing with file versions; a
+ * content fingerprint is used here so a rewrite with the same text does not count.
+ */
+export class SeenFiles {
+	private readonly versions = new Map<string, string>();
+
+	note(uri: vscode.Uri, bytes: Uint8Array): void {
+		this.versions.set(uri.fsPath, fingerprint(bytes));
+	}
+
+	/** Whether the run saw this file before and it is no longer what it saw. */
+	isStale(uri: vscode.Uri, text: string): boolean {
+		const seen = this.versions.get(uri.fsPath);
+		return seen !== undefined && seen !== fingerprint(new TextEncoder().encode(text));
+	}
 }
 
 /**
@@ -231,7 +265,7 @@ export const AGENT_TOOLS: ToolSpec[] = [
 	},
 	{
 		name: 'run_command',
-		description: 'Run a shell command and return its output. Requires user approval. Use for builds, tests, git, etc. Runs in the workspace root unless you pass "cwd". A normal command must finish on its own, or the timeout kills it. For a dev server, a watcher (--watch) or anything long-running, pass background:true: it starts and returns an id at once, and you read its output or stop it with command_output. Never run anything interactive.',
+		description: 'Run a shell command and return its output. Requires user approval. Use for builds, tests, git, etc. Runs in the workspace root unless you pass "cwd". A normal command must finish on its own. For a dev server, a watcher (--watch) or anything long-running, pass background:true: it starts and returns an id at once, and you read its output or stop it with command_output. Never run anything interactive.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -244,13 +278,27 @@ export const AGENT_TOOLS: ToolSpec[] = [
 	},
 	{
 		name: 'command_output',
-		description: 'Read new output of a run_command background:true command, and whether it still runs. stop:true ends it. waitMs (max 10000) waits for output.',
+		description: 'Read new output of a run_command background:true command, and whether it still runs. stop:true ends it. waitMs (max 60000) waits for output.',
 		parameters: {
 			type: 'object',
 			properties: {
 				id: { type: 'string', description: 'Id from run_command.' },
 				stop: { type: 'boolean', description: 'Kill it and its children.' },
 				waitMs: { type: 'number', description: 'Wait this long for new output.' },
+			},
+			required: ['id'],
+		},
+	},
+	{
+		name: 'read_output',
+		description: 'Read the part of a long tool result that was omitted, by the id its note names. Use this instead of running the command again.',
+		parameters: {
+			type: 'object',
+			properties: {
+				id: { type: 'string', description: 'Id from the note, e.g. "out3".' },
+				query: { type: 'string', description: 'Only lines containing this text, with context.' },
+				offset: { type: 'number', description: '1-based first line.' },
+				limit: { type: 'number', description: 'Most lines to return.' },
 			},
 			required: ['id'],
 		},
@@ -308,7 +356,7 @@ export const AGENT_TOOLS: ToolSpec[] = [
  * which lives in `chatViewProvider.ts` — see `AgentOptions.a2a`), so it never reaches the
  * generic dispatch below; it is listed here purely for this classification.
  */
-export const READ_ONLY_TOOL_NAMES = ['read_file', 'list_dir', 'search_files', 'glob_files', 'fetch_url', 'web_search', 'recall', 'list_agent_sessions'];
+export const READ_ONLY_TOOL_NAMES = ['read_file', 'list_dir', 'search_files', 'glob_files', 'fetch_url', 'web_search', 'read_output', 'recall', 'list_agent_sessions'];
 
 /**
  * Every name the model can call as a tool, including the ones the agent loop handles
@@ -492,6 +540,16 @@ export interface ToolApprover {
 	 * shown. Optional: a caller with no chat to show it in omits it, and the tool says so.
 	 */
 	showPage?(page: { title: string; html: string }): boolean;
+	/** The chat this run belongs to. See `AgentOptions.owner`. */
+	readonly owner?: string;
+	/**
+	 * Called just before a command that may change files runs in `root`; the function it returns is
+	 * called when the command is over. Lets the host record what the command changed, for Undo.
+	 * The text returned, if any, tells the model which files those were. Optional, like the rest.
+	 */
+	watchCommand?(root: vscode.Uri): Promise<(() => Promise<string | undefined>) | undefined>;
+	/** Called when a command goes on in the background, where nothing watches what it changes. */
+	commandUnwatched?(): void;
 }
 
 export interface ToolResult {
@@ -499,6 +557,14 @@ export interface ToolResult {
 	readonly isError: boolean;
 	/** Images the call produced for the model to look at (read_file on a picture). */
 	readonly images?: ChatImage[];
+	/** The id in {@link ToolLimits.outputs} holding this result's full text, when part was omitted. */
+	readonly outputId?: string;
+	/** The id of the background command this call started or turned into: it has not finished. */
+	readonly backgroundId?: string;
+	/** The id under which something the command left running goes on, when the command itself has finished. */
+	readonly leftoverId?: string;
+	/** A background command this call saw end. */
+	readonly finished?: { readonly id: string; readonly command: string; readonly ok: boolean };
 }
 
 /**
@@ -565,6 +631,7 @@ const TOOL_ALIASES: Record<string, string> = {
 	read_url: 'fetch_url', open_url: 'fetch_url', browse: 'fetch_url',
 	search_web: 'web_search', websearch: 'web_search', internet_search: 'web_search',
 	save_memory: 'remember', memory_save: 'remember', add_memory: 'remember', memorize: 'remember', memory_write: 'remember', store_memory: 'remember',
+	get_output: 'read_output', view_output: 'read_output',
 	search_memory: 'recall', memory_search: 'recall', recall_memory: 'recall', read_memory: 'recall', memory_read: 'recall', query_memory: 'recall',
 };
 
@@ -584,6 +651,8 @@ const ARG_ALIASES: Record<string, Record<string, string>> = {
 	search_files: { pattern: 'query', regex: 'query', search: 'query', q: 'query', text: 'query', include: 'glob', include_pattern: 'glob', is_regex: 'isRegex' },
 	glob_files: { glob: 'pattern', query: 'pattern', path: 'pattern', file_pattern: 'pattern', max_results: 'limit' },
 	run_command: { cmd: 'command', shell_command: 'command', script: 'command', working_directory: 'cwd', directory: 'cwd', workdir: 'cwd' },
+	read_output: { output_id: 'id', search: 'query', pattern: 'query', q: 'query', start_line: 'offset' },
+	command_output: { command_id: 'id', bash_id: 'id', shell_id: 'id', timeout: 'waitMs', wait_ms: 'waitMs' },
 	web_search: { q: 'query', search_query: 'query', text: 'query', max_results: 'limit' },
 	fetch_url: { link: 'url', uri: 'url', href: 'url', address: 'url', page: 'url' },
 };
@@ -732,7 +801,7 @@ export async function executeTool(rawCall: ToolCall, approver: ToolApprover, gua
 		switch (call.name) {
 			case 'read_file': {
 				const found = pathArg(false);
-				return found.ok ? await readFile(found.target, asNumber(call.args.offset), asNumber(call.args.limit), limits?.maxReadChars)
+				return found.ok ? await readFile(found.target, asNumber(call.args.offset), asNumber(call.args.limit), limits?.maxReadChars, limits?.seen)
 					: { result: found.error, isError: true };
 			}
 			case 'list_dir': {
@@ -753,7 +822,7 @@ export async function executeTool(rawCall: ToolCall, approver: ToolApprover, gua
 				return await fetchUrl(asString(call.args.url), asBoolean(call.args.raw), approver, g, limits?.maxReadChars, signal);
 			case 'edit_notebook': {
 				const found = pathArg(true);
-				return found.ok ? await editNotebook(found.target, call.args, approver, g) : { result: found.error, isError: true };
+				return found.ok ? await editNotebook(found.target, call.args, approver, g, limits?.seen) : { result: found.error, isError: true };
 			}
 			case 'write_file': {
 				const found = pathArg(true);
@@ -762,7 +831,7 @@ export async function executeTool(rawCall: ToolCall, approver: ToolApprover, gua
 					// which is how a call whose arguments were cut short destroys a real file.
 					return { result: 'write_file requires "content" (the complete new file text). Nothing was written; send the call again with the content, or use edit_file for a targeted change.', isError: true };
 				}
-				return found.ok ? await writeFile(found.target, asString(call.args.content), approver, g)
+				return found.ok ? await writeFile(found.target, asString(call.args.content), approver, g, limits?.seen)
 					: { result: found.error, isError: true };
 			}
 			case 'edit_file': {
@@ -773,7 +842,7 @@ export async function executeTool(rawCall: ToolCall, approver: ToolApprover, gua
 				const misuse = describeEditMisuse(call.args);
 				return misuse
 					? { result: misuse, isError: true }
-					: await editFile(found.target, parseEdits(call.args), approver, g);
+					: await editFile(found.target, parseEdits(call.args), approver, g, limits?.seen);
 			}
 			case 'run_command': {
 				// An explicit cwd goes through the same guarded resolution as any other path,
@@ -785,11 +854,11 @@ export async function executeTool(rawCall: ToolCall, approver: ToolApprover, gua
 				const raw = asString(call.args.cwd).trim();
 				const background = asBoolean(call.args.background);
 				if (!raw) {
-					return await runCommand(root, '', command, approver, g, signal, background);
+					return await runCommand(root, '', command, approver, g, signal, background, limits);
 				}
 				const found = locate(raw, false, g);
 				return found.ok
-					? await runCommand(found.target.uri, found.target.display, command, approver, g, signal, background)
+					? await runCommand(found.target.uri, found.target.display, command, approver, g, signal, background, limits)
 					: { result: found.error, isError: true };
 			}
 			case 'recall':
@@ -799,7 +868,16 @@ export async function executeTool(rawCall: ToolCall, approver: ToolApprover, gua
 				case 'show_page':
 					return await showPage(asString(call.args.title), asString(call.args.html), approver, g);
 				case 'command_output':
-				return await readBackgroundCommand(asString(call.args.id).trim(), asBoolean(call.args.stop), asNumber(call.args.waitMs));
+				return await readBackgroundCommand(asString(call.args.id).trim(), asBoolean(call.args.stop), asNumber(call.args.waitMs), limits?.owner, signal, limits?.outputs);
+			case 'read_output':
+				return limits?.outputs
+					? limits.outputs.read(asString(call.args.id).trim(), {
+						offset: asNumber(call.args.offset),
+						limit: asNumber(call.args.limit),
+						query: asString(call.args.query),
+						maxChars: limits.maxReadChars && limits.maxReadChars < MAX_READ_CHARS ? limits.maxReadChars : MAX_READ_CHARS,
+					})
+					: { result: 'No omitted output is kept in this run.', isError: true };
 			default:
 				// Naming the real tools matters: a model that invented a name has no way to
 				// recover from "Unknown tool" alone and simply calls it again next step.
@@ -899,7 +977,7 @@ async function rememberFact(root: vscode.Uri, type: string, text: string, scope:
 	return { result: outcome.message, isError: !outcome.saved && !/^Already remembered/.test(outcome.message) };
 }
 
-async function readFile(target: WorkspacePath, offset?: number, limit?: number, maxChars = MAX_READ_CHARS): Promise<ToolResult> {
+async function readFile(target: WorkspacePath, offset?: number, limit?: number, maxChars = MAX_READ_CHARS, seen?: SeenFiles): Promise<ToolResult> {
 	const path = target.display;
 	// Looked at before the read, which loads the whole file: a multi-gigabyte log or database
 	// would otherwise be pulled into memory just to show its first page.
@@ -925,6 +1003,7 @@ async function readFile(target: WorkspacePath, offset?: number, limit?: number, 
 		}
 		throw err;
 	}
+	seen?.note(target.uri, bytes);
 	if (/\.pdf$/i.test(path) && Buffer.from(bytes.subarray(0, 5)).toString('latin1') === '%PDF-') {
 		const text = await pdfToText(target.uri);
 		if (typeof text !== 'string') {
@@ -1419,7 +1498,12 @@ export async function linkEscape(target: WorkspacePath, g: Guardrails): Promise<
 	}
 }
 
-async function writeFile(target: WorkspacePath, content: string, approver: ToolApprover, g: Guardrails): Promise<ToolResult> {
+/** Told to the model when a file it is about to replace has newer content than it has seen. */
+function staleResult(path: string, when: string): ToolResult {
+	return { result: `${path} changed ${when} (the user, another chat or a command edited it), so nothing was written. Read it again first, then make your change on top of the newer version, with edit_file where you can.`, isError: true };
+}
+
+async function writeFile(target: WorkspacePath, content: string, approver: ToolApprover, g: Guardrails, seen?: SeenFiles): Promise<ToolResult> {
 	const path = target.display;
 	const escape = await linkEscape(target, g);
 	if (escape) {
@@ -1433,6 +1517,9 @@ async function writeFile(target: WorkspacePath, content: string, approver: ToolA
 			return notUtf8Result(path);
 		}
 		throw err;
+	}
+	if (existing !== undefined && seen?.isStale(target.uri, existing)) {
+		return staleResult(path, 'since you last read it');
 	}
 	// A drastic shrink is never auto-approved, whatever the policy says: it is the
 	// signature of a truncated model response, and the write is not reversible.
@@ -1462,12 +1549,19 @@ async function writeFile(target: WorkspacePath, content: string, approver: ToolA
 		if (!approved) {
 			return { result: denialMessage('write', feedback), isError: true };
 		}
+		// The card can wait for minutes. What was approved is the diff it showed, against the text
+		// read before it: written over anything newer, it would undo that edit unseen.
+		if (await readIfExists(target.uri).catch(() => null) !== existing) {
+			return staleResult(path, 'while the change was waiting for approval');
+		}
 	}
 	// A full overwrite keeps the BOM the file had; the model's text never includes one.
 	if (existing?.startsWith('\uFEFF') && !content.startsWith('\uFEFF')) {
 		content = '\uFEFF' + content;
 	}
-	await vscode.workspace.fs.writeFile(target.uri, new TextEncoder().encode(content));
+	const bytes = new TextEncoder().encode(content);
+	await vscode.workspace.fs.writeFile(target.uri, bytes);
+	seen?.note(target.uri, bytes);
 	approver.recordWrite?.({ uri: target.uri, path, before: existing, after: content });
 	return { result: `Wrote ${content.length} characters to ${path}.`, isError: false };
 }
@@ -1786,7 +1880,7 @@ function applyEdit(current: string, edit: FileEdit, path: string, label: string)
 	return { ok: true, updated, occurrences };
 }
 
-async function editFile(target: WorkspacePath, edits: FileEdit[], approver: ToolApprover, g: Guardrails): Promise<ToolResult> {
+async function editFile(target: WorkspacePath, edits: FileEdit[], approver: ToolApprover, g: Guardrails, seen?: SeenFiles): Promise<ToolResult> {
 	const path = target.display;
 	const escape = await linkEscape(target, g);
 	if (escape) {
@@ -1835,8 +1929,19 @@ async function editFile(target: WorkspacePath, edits: FileEdit[], approver: Tool
 		if (!approved) {
 			return { result: denialMessage('edit', feedback), isError: true };
 		}
+		// As in writeFile: the text these edits were applied to has to still be the file's text.
+		if (await readIfExists(target.uri).catch(() => null) !== current) {
+			return staleResult(path, 'while the edit was waiting for approval');
+		}
 	}
-	await vscode.workspace.fs.writeFile(target.uri, new TextEncoder().encode(updated));
+	const bytes = new TextEncoder().encode(updated);
+	// An edit fits into whatever is there, so it goes ahead on a file someone else changed. But the
+	// model has still not seen that change, so a later full rewrite must go on being refused.
+	const unseen = seen?.isStale(target.uri, current) ?? false;
+	await vscode.workspace.fs.writeFile(target.uri, bytes);
+	if (!unseen) {
+		seen?.note(target.uri, bytes);
+	}
 	approver.recordWrite?.({ uri: target.uri, path, before: current, after: updated });
 	return { result: `Replaced ${replacements} occurrence(s) in ${path}.`, isError: false };
 }
@@ -2102,6 +2207,31 @@ export function commandSignature(command: string): string {
 	return exact;
 }
 
+/** Text that keeps growing, of which only about the last `max` characters are kept. */
+class RollingText {
+	private chunks: string[] = [];
+	private kept = 0;
+
+	constructor(private readonly max: number) { }
+
+	add(chunk: string): void {
+		this.chunks.push(chunk);
+		this.kept += chunk.length;
+		while (this.kept - this.chunks[0].length >= this.max) {
+			this.kept -= this.chunks.shift()!.length;
+		}
+	}
+
+	text(): string {
+		return this.chunks.join('');
+	}
+
+	clear(): void {
+		this.chunks = [];
+		this.kept = 0;
+	}
+}
+
 /**
  * Rolling output collector for one command.
  *
@@ -2120,8 +2250,11 @@ class OutputCollector {
 	private tail: string[] = [];
 	private tailChars = 0;
 	private dropped = 0;
+	/** Everything printed, for `read_output`. */
+	private readonly full = new RollingText(MAX_KEPT_OUTPUT);
 
 	add(chunk: string): void {
+		this.full.add(chunk);
 		let rest = chunk;
 		if (this.head.length < CMD_HEAD_CHARS) {
 			const room = CMD_HEAD_CHARS - this.head.length;
@@ -2139,16 +2272,18 @@ class OutputCollector {
 		}
 	}
 
-	/** What the model sees: head, an honest count of what was dropped, then the tail. */
-	render(): string {
+	/** What the model sees: head, an honest count of what was dropped (and how to read it), then the tail. */
+	render(outputs?: OutputStore): { readonly text: string; readonly outputId?: string } {
 		const tail = this.tail.join('');
 		// The oldest retained chunk may still overshoot the tail budget on its own.
 		const trimmed = tail.length > CMD_TAIL_CHARS ? tail.slice(-CMD_TAIL_CHARS) : tail;
 		const omitted = this.dropped + (tail.length - trimmed.length);
 		if (!omitted) {
-			return this.head + trimmed;
+			return { text: this.head + trimmed };
 		}
-		return `${this.head}\n[… ${omitted} chars of output omitted …]\n${trimmed}`;
+		const outputId = outputs?.save(this.full.text());
+		const how = outputId ? ` — read them with read_output {id:"${outputId}"}, or search them with its "query"` : '';
+		return { text: `${this.head}\n[… ${omitted} chars of output omitted${how} …]\n${trimmed}`, outputId };
 	}
 }
 
@@ -2442,28 +2577,7 @@ const STOP_GRACE_MS = 3_000;
 /** Redirect hops `fetch_url` follows before giving up. */
 const MAX_FETCH_REDIRECTS = 5;
 
-/**
- * Ends a command and every process it started. `child.kill()` ends only the shell the command
- * runs in: its children (npm, then node, then the test runner) survive it, and on Windows
- * nothing reaps them. `taskkill /T` takes the tree there; elsewhere the command runs as the
- * leader of its own process group, which a negative pid signals as a whole.
- */
-function killTree(child: ReturnType<typeof spawn>, signal: NodeJS.Signals = 'SIGTERM'): void {
-	if (child.pid === undefined) {
-		return;
-	}
-	try {
-		if (process.platform === 'win32') {
-			spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill());
-		} else {
-			process.kill(-child.pid, signal);
-		}
-	} catch {
-		child.kill(signal);
-	}
-}
-
-async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, approver: ToolApprover, g: Guardrails, signal?: AbortSignal, background = false): Promise<ToolResult> {
+async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, approver: ToolApprover, g: Guardrails, signal?: AbortSignal, background = false, limits?: ToolLimits): Promise<ToolResult> {
 	if (!command.trim()) {
 		return { result: 'Empty command.', isError: true };
 	}
@@ -2500,8 +2614,55 @@ async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, ap
 		throw new DOMException('Aborted', 'AbortError');
 	}
 	if (background) {
-		return startBackgroundCommand(dir, command, shell.path ?? true, g);
+		approver.commandUnwatched?.();
+		return startBackgroundCommand(dir, command, shell.path ?? true, g, limits?.owner);
 	}
+	// Looking at the folder costs a moment, so not for commands known to change nothing.
+	const root = commandSignature(command).startsWith('run_command:exact:') ? workspaceRoot() : undefined;
+	const watching = root ? approver.watchCommand?.(root).catch(() => undefined) : undefined;
+	const changed = watching && await untilAborted(watching, signal).catch(err => {
+		// Stop came while the folder was being looked at: the command never starts.
+		void watching.then(done => done?.()).catch(() => undefined);
+		throw err;
+	});
+	let result: ToolResult;
+	try {
+		result = await runForeground(dir, command, shell.path ?? true, g, signal, limits);
+	} catch (err) {
+		// Stopped half way: what it had changed by then can still be undone.
+		await changed?.().catch(() => undefined);
+		throw err;
+	}
+	const note = await changed?.().catch(() => undefined);
+	if (result.backgroundId || result.leftoverId) {
+		approver.commandUnwatched?.();
+	}
+	return note ? { ...result, result: `${result.result}\n\n${note}` } : result;
+}
+
+/** `work`, or a cancellation as soon as `signal` aborts. */
+function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+		if (signal?.aborted) {
+			return onAbort();
+		}
+		signal?.addEventListener('abort', onAbort, { once: true });
+		void work.then(resolve, reject).finally(() => signal?.removeEventListener('abort', onAbort));
+	});
+}
+
+/** How long output may keep coming after the command itself has exited, before the call returns without it. */
+const DRAIN_MS = 2_500;
+
+/** How a result opens when the command had not finished yet. The run's journal must not take it for a passed check. */
+export const STILL_RUNNING_PREFIX = '[still running after ';
+
+/** Commands a call is waiting for right now, so quitting can end them too. */
+const FOREGROUND_COMMANDS = new Set<ReturnType<typeof spawn>>();
+
+/** Runs an approved command to its end, its timeout or Stop, whichever comes first. */
+function runForeground(dir: vscode.Uri, command: string, shell: string | boolean, g: Guardrails, signal?: AbortSignal, limits?: ToolLimits): Promise<ToolResult> {
 	return new Promise<ToolResult>((resolvePromise, rejectPromise) => {
 		const collector = new OutputCollector();
 		let settled = false;
@@ -2541,14 +2702,19 @@ async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, ap
 		let child: ReturnType<typeof spawn>;
 		try {
 			// Its own process group off Windows, so `killTree` can end everything it starts.
-			child = launchCommand(command, dir.fsPath, shell.path ?? true, g);
+			child = launchCommand(command, dir.fsPath, shell, g);
 		} catch (err) {
 			return finish({ result: `Command could not be started: ${err instanceof Error ? err.message : String(err)}`, isError: true });
 		}
+		FOREGROUND_COMMANDS.add(child);
+		child.once('close', () => FOREGROUND_COMMANDS.delete(child));
 		signal?.addEventListener('abort', onStop, { once: true });
 
 		let timedOut = false;
 		timer = setTimeout(() => {
+			if (limits?.owner !== undefined && !stopped && runningBackground(limits.owner) < MAX_BACKGROUND_COMMANDS) {
+				return moveToBackground(limits.owner);
+			}
 			timedOut = true;
 			killTree(child);
 			// A process that traps SIGTERM never closes, and this promise would wait on it for
@@ -2562,13 +2728,40 @@ async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, ap
 			}, STOP_GRACE_MS).unref?.();
 		}, g.commandTimeoutMs);
 		const reportTimeout = () => {
-			const out = collector.render();
+			const { text: out, outputId } = collector.render(limits?.outputs);
 			const seconds = Math.round(g.commandTimeoutMs / 1000);
 			finish({
+				outputId,
 				result: `The command was killed after the ${seconds}s timeout (stormcoder.agent.commandTimeoutMs) — it did NOT fail on its own. `
 					+ `Its exit status is unknown. Re-run a faster subset, or raise the timeout.`
 					+ (out ? `\n\nOutput before it was killed:\n${out}` : ''),
 				isError: true,
+			});
+		};
+
+		/** Makes the child a background command: from here on its output and its end are that entry's. */
+		const handOver = (owner: string, how: 'moved' | 'leftover', over?: { code: number | null; signal: NodeJS.Signals | null }): string => {
+			FOREGROUND_COMMANDS.delete(child);
+			child.stdout?.removeAllListeners('data');
+			child.stderr?.removeAllListeners('data');
+			return adoptBackground(child, command, owner, how, over);
+		};
+
+		/**
+		 * The command outlived the timeout. Killing it threw away minutes of a slow build, and the only
+		 * way on was to start it again and lose the same race; it carries on in the background instead.
+		 */
+		const moveToBackground = (owner: string) => {
+			const id = handOver(owner, 'moved');
+			const { text: out, outputId } = collector.render(limits?.outputs);
+			finish({
+				backgroundId: id,
+				outputId,
+				result: `${STILL_RUNNING_PREFIX}${Math.round(g.commandTimeoutMs / 1000)}s, so it was moved to the background as "${id}"]\n`
+					+ `It has NOT finished: do not treat it as passed. Wait for it with command_output {id:"${id}", waitMs:60000}, or go on with other work; you are told when it ends. `
+					+ `If it hangs or is not needed, end it with stop:true. It is stopped when this run ends.`
+					+ (out ? `\n\nOutput so far:\n${out}` : ''),
+				isError: false,
 			});
 		};
 
@@ -2579,123 +2772,309 @@ async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, ap
 		child.stdout?.on('data', (chunk: string) => collector.add(chunk));
 		child.stderr?.on('data', (chunk: string) => collector.add(chunk));
 		child.on('error', err => finish({ result: `Command failed to run: ${err.message}`, isError: true }));
-		child.on('close', (code, exitSignal) => {
+		const ended = (code: number | null, exitSignal: NodeJS.Signals | null, leftover?: { readonly id?: string }) => {
+			if (settled) {
+				return; // already answered: it is a background command now
+			}
 			if (stopped) {
 				return cancel();
 			}
-			const out = collector.render();
 			// A timeout is the one case where the exit status is meaningless, so it is
 			// reported as such rather than as a failing build the model would try to fix.
 			if (timedOut) {
 				return reportTimeout();
 			}
+			const { text: out, outputId } = collector.render(limits?.outputs);
 			const failed = code !== 0;
 			const status = failed ? `\n\n[exit code ${code ?? `killed by ${exitSignal}`}]` : '';
-			finish({ result: (out || '(no output)') + status, isError: failed });
+			const note = !leftover ? ''
+				: leftover.id ? `\n\n[The command itself finished, but something it started is still running, now as "${leftover.id}". Wait for its output with command_output {id:"${leftover.id}", waitMs:60000} or end it with stop:true. It is stopped when this run ends; to keep a server or watcher running, start it with background:true instead of "&".]`
+					: '\n\n[The command itself finished, but something it started kept running and was stopped. To keep a server or watcher running, start it with background:true instead of "&".]';
+			finish({ result: (out || '(no output)') + status + note, isError: failed, outputId, leftoverId: leftover?.id });
+		};
+		// `close` waits for everything holding the output open, which is not only the command: a server
+		// it left behind (`npm start &`) held the call for the whole timeout, and the exit status was
+		// then reported as unknown. After the command's own exit, its children get a moment to finish;
+		// what needs longer (`lint & test &`) goes on as a background command of this run.
+		child.on('exit', (code, exitSignal) => {
+			if (!timedOut) {
+				clearTimeout(timer);
+			}
+			const drain = setTimeout(() => {
+				if (settled || stopped || timedOut) {
+					return;
+				}
+				if (limits?.owner !== undefined && runningBackground(limits.owner) < MAX_BACKGROUND_COMMANDS) {
+					return ended(code, exitSignal, { id: handOver(limits.owner, 'leftover', { code, signal: exitSignal }) });
+				}
+				killTree(child, 'SIGKILL');
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+				ended(code, exitSignal, {});
+			}, DRAIN_MS);
+			child.once('close', () => clearTimeout(drain));
 		});
+		child.on('close', (code, exitSignal) => ended(code, exitSignal));
 	});
 }
 
-/** A command started with `background:true`, kept so later calls can read or end it. */
+/** A command running in the background, kept so later calls can read or end it. */
 interface BackgroundCommand {
 	readonly child: ReturnType<typeof spawn>;
 	readonly command: string;
-	/** Output since the last read; bounded, oldest dropped first. */
+	/** The chat it belongs to; only that chat's runs can reach it. */
+	owner: string | undefined;
+	/** Asked for with `background:true`. The others only outlived their call, so a wait means "until it ends". */
+	readonly asked: boolean;
+	/** Output since the last read, of which `pending` shows the last part and `unread` keeps more. */
 	pending: string;
 	dropped: number;
+	readonly unread: RollingText;
+	/** How the command itself ended. Something it started may still be running: see `closed`. */
 	exit?: string;
+	ok: boolean;
+	/** Everything the command started is over too. */
+	closed: boolean;
+	/** The run has been told how it ended. */
+	announced: boolean;
+	/** Woken by new output and by the end. */
 	readonly waiters: Array<() => void>;
+	/** Woken only once {@link closed} is set. */
+	readonly closers: Array<() => void>;
 }
 
 const BACKGROUND_COMMANDS = new Map<string, BackgroundCommand>();
+/** Most background commands one chat may have running. */
 const MAX_BACKGROUND_COMMANDS = 8;
 const MAX_BACKGROUND_BUFFER = 16_000;
-const MAX_BACKGROUND_WAIT_MS = 10_000;
+const MAX_BACKGROUND_WAIT_MS = 60_000;
+/** Finished commands nobody read are forgotten once there are this many, oldest first. */
+const MAX_FINISHED_COMMANDS = 16;
+/** Most of a finished command's output its notice carries. */
+const NOTICE_TAIL_CHARS = 1_500;
 let nextBackgroundId = 1;
 
-/** Ends every background command. Called when the host shuts down so no server outlives the app. */
+function runningBackground(owner: string | undefined): number {
+	return [...BACKGROUND_COMMANDS.values()].filter(e => !e.closed && e.owner === owner).length;
+}
+
+/** Ends every command. Called when the host shuts down so no server outlives the app. */
 export function stopBackgroundCommands(): void {
+	const running = [...BACKGROUND_COMMANDS.values()].filter(e => !e.closed).map(e => e.child);
+	BACKGROUND_COMMANDS.clear();
+	killTreesNow([...running, ...FOREGROUND_COMMANDS]);
+}
+
+/** Ends the background commands of a chat that is being closed. Resolves once they are gone, or after a few seconds. */
+export async function stopOwnerCommands(owner: string): Promise<void> {
+	const mine = [...BACKGROUND_COMMANDS].filter(([, e]) => e.owner === owner);
+	await Promise.all(mine.map(async ([id, entry]) => {
+		BACKGROUND_COMMANDS.delete(id);
+		await endCommand(entry);
+	}));
+}
+
+/** `/clear` gives a chat a new id; the commands it started stay with it. */
+export function renameCommandOwner(from: string, to: string): void {
 	for (const entry of BACKGROUND_COMMANDS.values()) {
-		if (entry.exit === undefined) {
+		if (entry.owner === from) {
+			entry.owner = to;
+		}
+	}
+}
+
+/** Ends the commands of `ids` that still run: the ones a run did not ask for but left behind. */
+export function stopCommands(ids: Iterable<string>): void {
+	for (const id of ids) {
+		const entry = BACKGROUND_COMMANDS.get(id);
+		if (entry && !entry.closed) {
+			entry.announced = true;
 			killTree(entry.child, 'SIGKILL');
 		}
 	}
-	BACKGROUND_COMMANDS.clear();
 }
 
-function startBackgroundCommand(dir: vscode.Uri, command: string, shell: string | boolean, g: Guardrails): ToolResult {
-	const running = [...BACKGROUND_COMMANDS.values()].filter(e => e.exit === undefined).length;
+/** Kills everything `entry` started. Resolves true once it is really gone, false when it would not go. */
+async function endCommand(entry: BackgroundCommand): Promise<boolean> {
+	const closed = (ms: number) => new Promise<void>(resolve => {
+		const timer = setTimeout(resolve, ms);
+		entry.closers.push(() => { clearTimeout(timer); resolve(); });
+	});
+	if (!entry.closed) {
+		killTree(entry.child);
+		await closed(STOP_GRACE_MS);
+	}
+	if (!entry.closed) {
+		// It ignored the polite request, or something it started did.
+		killTree(entry.child, 'SIGKILL');
+		await closed(STOP_GRACE_MS);
+	}
+	return entry.closed;
+}
+
+/** Output since the last read, with a way to the part that does not fit. Reading it empties it. */
+function takeOutput(entry: BackgroundCommand, max: number, outputs?: OutputStore): { readonly text: string; readonly outputId?: string } {
+	const cut = entry.dropped + Math.max(0, entry.pending.length - max);
+	const outputId = cut ? outputs?.save(entry.unread.text()) : undefined;
+	const text = entry.pending.slice(-max);
+	entry.pending = '';
+	entry.dropped = 0;
+	entry.unread.clear();
+	return {
+		text: cut ? `[… ${cut} earlier characters left out${outputId ? ` — read them with read_output {id:"${outputId}"}` : ''} …]\n${text}` : text,
+		outputId,
+	};
+}
+
+/** What the notices and `command_output` say of a command that is over while something it started is not. */
+const LEFTOVER_NOTE = 'something it started is still running; end it with stop:true if it is not needed';
+
+/**
+ * One notice for each of `owner`'s background commands that has ended without the model seeing
+ * it. Without this a model either polls a build to death or forgets it was running. DeepSeek
+ * Harness's job notices are the model for it. `only` limits it to the commands a sub-agent started.
+ */
+export function takeFinishedCommands(owner: string | undefined, outputs?: OutputStore, only?: ReadonlySet<string>): Array<{ readonly text: string; readonly finished: { readonly id: string; readonly command: string; readonly ok: boolean } }> {
+	const notices = [];
+	for (const [id, entry] of BACKGROUND_COMMANDS) {
+		if (entry.owner !== owner || entry.exit === undefined || entry.announced || (only && !only.has(id))) {
+			continue;
+		}
+		entry.announced = true;
+		const { text } = takeOutput(entry, NOTICE_TAIL_CHARS, outputs);
+		notices.push({
+			text: `[Automatic notice, not a message from the user] The background command "${id}" (\`${entry.command.slice(0, 200)}\`) ${entry.exit}${entry.closed ? '' : ` (${LEFTOVER_NOTE})`}. ${text.trim() ? `Its output since you last looked:\n${text}` : 'It printed nothing new.'}`,
+			finished: { id, command: entry.command, ok: entry.ok },
+		});
+		if (entry.closed) {
+			BACKGROUND_COMMANDS.delete(id);
+		}
+	}
+	return notices;
+}
+
+function startBackgroundCommand(dir: vscode.Uri, command: string, shell: string | boolean, g: Guardrails, owner?: string): ToolResult {
+	const running = runningBackground(owner);
 	if (running >= MAX_BACKGROUND_COMMANDS) {
 		return { result: `${running} background commands are already running (limit ${MAX_BACKGROUND_COMMANDS}). Stop one with command_output stop:true first.`, isError: true };
 	}
 	let child: ReturnType<typeof spawn>;
 	try {
-		child = launchCommand(command, dir.fsPath, shell, g);
+		// Its input stays open: a watcher (`esbuild --watch`) takes the end of input as "quit".
+		child = launchCommand(command, dir.fsPath, shell, g, 'open');
 	} catch (err) {
 		return { result: `Command could not be started: ${err instanceof Error ? err.message : String(err)}`, isError: true };
 	}
+	child.stdin?.on('error', () => undefined);
+	child.stdout?.setEncoding('utf8');
+	child.stderr?.setEncoding('utf8');
+	const id = adoptBackground(child, command, owner, 'asked');
+	return {
+		result: `Started \`${command}\` in the background as "${id}" (pid ${child.pid ?? '?'}). It keeps running after this call returns. `
+			+ `Read its output with command_output {id:"${id}", waitMs:3000}; end it with command_output {id:"${id}", stop:true}.`,
+		isError: false,
+		backgroundId: id,
+	};
+}
+
+/**
+ * Registers a running child as a background command and returns its id. `how` says why: it was
+ * asked for, it outlived the timeout, or the command is over (`over`) and this is what it left.
+ */
+function adoptBackground(child: ReturnType<typeof spawn>, command: string, owner: string | undefined, how: 'asked' | 'moved' | 'leftover', over?: { readonly code: number | null; readonly signal: NodeJS.Signals | null }): string {
+	const finished = [...BACKGROUND_COMMANDS].filter(([, e]) => e.closed);
+	for (const [old] of finished.slice(0, Math.max(0, finished.length - MAX_FINISHED_COMMANDS))) {
+		BACKGROUND_COMMANDS.delete(old);
+	}
 	const id = `bg${nextBackgroundId++}`;
-	const entry: BackgroundCommand = { child, command, pending: '', dropped: 0, waiters: [] };
+	const entry: BackgroundCommand = {
+		child, command, owner, asked: how === 'asked', pending: '', dropped: 0, unread: new RollingText(MAX_KEPT_OUTPUT),
+		// What the command itself did was in the result of its own call.
+		ok: over?.code === 0, closed: false, announced: how === 'leftover', waiters: [], closers: [],
+	};
 	const wake = () => entry.waiters.splice(0).forEach(w => w());
 	const add = (chunk: string) => {
+		entry.unread.add(chunk);
 		entry.pending += chunk;
 		if (entry.pending.length > MAX_BACKGROUND_BUFFER) {
 			entry.dropped += entry.pending.length - MAX_BACKGROUND_BUFFER;
 			entry.pending = entry.pending.slice(-MAX_BACKGROUND_BUFFER);
 		}
-		wake();
+		if (entry.asked) {
+			wake();
+		}
 	};
-	child.stdout?.setEncoding('utf8');
-	child.stderr?.setEncoding('utf8');
+	const end = (code: number | null, exitSignal: NodeJS.Signals | null) => {
+		if (entry.exit === undefined) {
+			entry.exit = `exited with code ${code ?? `killed by ${exitSignal}`}`;
+			entry.ok = code === 0;
+			wake();
+		}
+	};
+	const close = () => {
+		entry.closed = true;
+		if (entry.announced && entry.pending && how === 'leftover') {
+			// What ran on after the command printed something nobody has seen yet.
+			entry.announced = false;
+		}
+		wake();
+		entry.closers.splice(0).forEach(c => c());
+	};
 	child.stdout?.on('data', add);
 	child.stderr?.on('data', add);
-	child.on('error', err => { entry.exit = `failed to run: ${err.message}`; wake(); });
-	child.on('close', (code, exitSignal) => { entry.exit ??= `exited with code ${code ?? `killed by ${exitSignal}`}`; wake(); });
+	child.on('error', err => { entry.exit ??= `failed to run: ${err.message}`; close(); });
+	// As in the foreground: something the command left behind must not hide that the command is over.
+	child.on('exit', (code, exitSignal) => { setTimeout(() => end(code, exitSignal), DRAIN_MS).unref?.(); });
+	child.on('close', (code, exitSignal) => { end(code, exitSignal); close(); });
+	if (over) {
+		entry.exit = `exited with code ${over.code ?? `killed by ${over.signal}`}`;
+	}
 	BACKGROUND_COMMANDS.set(id, entry);
-	return {
-		result: `Started \`${command}\` in the background as "${id}" (pid ${child.pid ?? '?'}). It keeps running after this call returns. `
-			+ `Read its output with command_output {id:"${id}", waitMs:3000}; end it with command_output {id:"${id}", stop:true}.`,
-		isError: false,
-	};
+	return id;
 }
 
-async function readBackgroundCommand(id: string, stop: boolean, waitMs?: number): Promise<ToolResult> {
+async function readBackgroundCommand(id: string, stop: boolean, waitMs?: number, owner?: string, signal?: AbortSignal, outputs?: OutputStore): Promise<ToolResult> {
 	const entry = BACKGROUND_COMMANDS.get(id);
-	if (!entry) {
-		const known = [...BACKGROUND_COMMANDS.keys()];
-		return { result: `No background command "${id}".${known.length ? ` Known: ${known.join(', ')}.` : ' None has been started.'}`, isError: true };
+	if (!entry || entry.owner !== owner) {
+		const known = [...BACKGROUND_COMMANDS].filter(([, e]) => e.owner === owner).map(([key]) => key);
+		return { result: `No background command "${id}".${known.length ? ` Known: ${known.join(', ')}.` : ' None is running.'}`, isError: true };
 	}
-	if (stop && entry.exit === undefined) {
-		killTree(entry.child);
-		await new Promise<void>(resolve => {
-			entry.waiters.push(resolve);
-			setTimeout(() => { if (entry.exit === undefined) { killTree(entry.child, 'SIGKILL'); } resolve(); }, STOP_GRACE_MS).unref?.();
-		});
+	const untilWoken = (ms: number) => new Promise<void>((resolve, reject) => {
+		const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+		const settle = () => { signal?.removeEventListener('abort', onAbort); clearTimeout(timer); resolve(); };
+		const timer = setTimeout(settle, ms);
+		timer.unref?.();
+		signal?.addEventListener('abort', onAbort, { once: true });
+		entry.waiters.push(settle);
+	});
+	// A command that is over while its leftovers run is waited for again only when that is all there is.
+	const waitable = () => entry.asked ? !entry.pending && entry.exit === undefined : !entry.closed && (entry.exit === undefined || entry.announced);
+	let ended = true;
+	if (stop) {
+		ended = await endCommand(entry);
 		entry.exit ??= 'stopped';
-	} else if (!entry.pending && entry.exit === undefined && waitMs && waitMs > 0) {
-		await new Promise<void>(resolve => {
-			entry.waiters.push(resolve);
-			setTimeout(resolve, Math.min(waitMs, MAX_BACKGROUND_WAIT_MS)).unref?.();
-		});
+	} else if (waitable() && waitMs && waitMs > 0) {
+		await untilWoken(Math.min(waitMs, MAX_BACKGROUND_WAIT_MS));
 		// Output is delivered before the process's `close`, so a command that has just finished
 		// would otherwise be reported as still running. A moment's grace settles it.
-		if (entry.exit === undefined) {
-			await new Promise<void>(resolve => {
-				entry.waiters.push(resolve);
-				setTimeout(resolve, 150).unref?.();
-			});
+		if (entry.exit === undefined && entry.asked) {
+			await untilWoken(150);
 		}
 	}
-	const out = entry.pending;
-	const dropped = entry.dropped;
-	entry.pending = '';
-	entry.dropped = 0;
-	const status = entry.exit === undefined ? 'still running' : entry.exit;
-	const body = `${dropped ? `[… ${dropped} earlier characters dropped …]\n` : ''}${out || '(no new output)'}`;
-	if (entry.exit !== undefined) {
+	const { text, outputId } = takeOutput(entry, MAX_BACKGROUND_BUFFER, outputs);
+	const body = text || '(no new output)';
+	if (entry.exit === undefined) {
+		return { result: `[${id}: still running]\n${body}`, isError: false, outputId };
+	}
+	const first = !entry.announced || (stop && entry.asked);
+	entry.announced = true;
+	const state = entry.closed ? entry.exit
+		: stop && !ended ? `${entry.exit}, but something it started did not end when it was killed`
+			: `${entry.exit}; ${LEFTOVER_NOTE}`;
+	if (entry.closed) {
 		BACKGROUND_COMMANDS.delete(id);
 	}
-	return { result: `[${id}: ${status}]\n${body}`, isError: false };
+	return { result: `[${id}: ${state}]\n${body}`, isError: false, outputId, ...(first ? { finished: { id, command: entry.command, ok: entry.ok } } : {}) };
 }
 
 /**
@@ -2817,7 +3196,7 @@ function toNotebookSource(source: string): string[] {
 	return lines.map((line, i) => i < lines.length - 1 ? `${line}\n` : line).filter((line, i, all) => !(i === all.length - 1 && line === ''));
 }
 
-async function editNotebook(target: WorkspacePath, args: Record<string, unknown>, approver: ToolApprover, g: Guardrails): Promise<ToolResult> {
+async function editNotebook(target: WorkspacePath, args: Record<string, unknown>, approver: ToolApprover, g: Guardrails, seen?: SeenFiles): Promise<ToolResult> {
 	const path = target.display;
 	if (!/\.ipynb$/i.test(path)) {
 		return { result: `${path} is not a .ipynb file. Use edit_file for other files.`, isError: true };
@@ -2909,8 +3288,17 @@ async function editNotebook(target: WorkspacePath, args: Record<string, unknown>
 		if (!approved) {
 			return { result: denialMessage('edit', feedback), isError: true };
 		}
+		// As in writeFile: the notebook this was worked out from has to still be the one on disk.
+		if (await readIfExists(target.uri).catch(() => null) !== current) {
+			return staleResult(path, 'while the edit was waiting for approval');
+		}
 	}
-	await vscode.workspace.fs.writeFile(target.uri, new TextEncoder().encode(updated));
+	const bytes = new TextEncoder().encode(updated);
+	const unseen = seen?.isStale(target.uri, current) ?? false;
+	await vscode.workspace.fs.writeFile(target.uri, bytes);
+	if (!unseen) {
+		seen?.note(target.uri, bytes);
+	}
 	approver.recordWrite?.({ uri: target.uri, path, before: current, after: updated });
 	return { result: `${op === 'insert' ? 'Inserted' : op === 'delete' ? 'Deleted' : 'Replaced'} cell ${index} of ${path} (${nb.cells.length} cell(s) now).`, isError: false };
 }
@@ -2921,10 +3309,16 @@ async function editNotebook(target: WorkspacePath, args: Record<string, unknown>
  * `stormcoder.agent.sandbox` is on, inside the OS sandbox. A sandbox that cannot be set up
  * throws, so the command does not run unprotected; callers report that as a failed start.
  */
-function launchCommand(command: string, cwd: string, shell: string | boolean, g: Guardrails): ReturnType<typeof spawn> {
-	const options = { cwd, windowsHide: true, detached: process.platform !== 'win32' };
+function launchCommand(command: string, cwd: string, shell: string | boolean, g: Guardrails, input: 'none' | 'open' = 'none'): ReturnType<typeof spawn> {
+	// No input: an open pipe nobody writes to left anything that reads it (`cat`, a y/n question, a
+	// REPL) waiting until the timeout. Closed, it ends or fails at once and says so.
+	const options: SpawnOptions = { cwd, windowsHide: true, detached: process.platform !== 'win32', stdio: [input === 'open' ? 'pipe' : 'ignore', 'pipe', 'pipe'] };
 	if (!g.sandbox || g.sandbox === 'off') {
-		return spawn(command, { ...options, shell });
+		const direct = shellLaunch(typeof shell === 'string' ? shell : undefined, command);
+		if (direct) {
+			return startMarked(undefined, () => spawn(direct.file, direct.args, options));
+		}
+		return startMarked(typeof shell === 'string' ? shell : undefined, env => spawn(command, { ...options, shell, ...(env ? { env } : {}) }));
 	}
 	const launch = sandboxedSpawn({
 		mode: g.sandbox,
@@ -2938,7 +3332,7 @@ function launchCommand(command: string, cwd: string, shell: string | boolean, g:
 	if (!launch.ok) {
 		throw new Error(launch.error);
 	}
-	return spawn(launch.file, launch.args, options);
+	return startMarked(undefined, () => spawn(launch.file, launch.args, options));
 }
 
 /**

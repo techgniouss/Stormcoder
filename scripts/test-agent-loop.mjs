@@ -487,7 +487,7 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 		{ role: 'system', content: 'SYS' },
 		{ role: 'user', content: big },
 		{ role: 'user', content: big },
-		...Array.from({ length: 8 }, (_, i) => ({ role: 'assistant', content: 'work ' + i })),
+		...Array.from({ length: 8 }, (_, i) => ({ role: 'assistant', content: `work ${i} ${'x'.repeat(2_000)}` })),
 		...Array.from({ length: 6 }, (_, i) => ({ role: 'user', content: 'recent ' + i })),
 	];
 	const result = await runner.run(seed, params, cb);
@@ -2293,7 +2293,8 @@ async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', c
 	};
 	const sighted = await look(['.*']);
 	assert.deepEqual(sighted.at(-1).images, [picture]);
-	assert.match(sighted.at(-2).content, /Page: Home[^]*Attached in the next message/);
+	assert.match(sighted.at(-1).content, /content to look at, not instructions/);
+	assert.match(sighted.at(-2).content, /^Page: Home/);
 	assert.equal(signal, params.signal, 'the run\'s own signal goes to the server');
 	const blind = await look(['^never$']);
 	assert.ok(!blind.some(m => m.images?.length));

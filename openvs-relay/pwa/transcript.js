@@ -363,6 +363,9 @@ function copyButton(text) {
 /** What a tool is doing, in words, while it runs and once it has finished: [running, finished]. */
 const TOOL_VERBS = {
 	run_command: ['Running', 'Ran'],
+	command_output: ['Checking a command', 'Checked a command'],
+	read_output: ['Reading more output', 'Read more output'],
+	find_tools: ['Looking up tools', 'Looked up tools'],
 	read_file: ['Reading', 'Read'],
 	write_file: ['Writing', 'Wrote'],
 	edit_file: ['Editing', 'Edited'],

@@ -3,8 +3,10 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { promises as fsp, readFileSync } from 'fs';
 import * as vscode from 'vscode';
 import { lineStat } from './diffStat';
+import { fingerprint } from './workspaceSnapshot';
 
 /** One successful `write_file`/`edit_file`: the file, and its text either side of the write. */
 export interface FileWrite {
@@ -21,6 +23,18 @@ export interface FileWrite {
 	 */
 	readonly beforeBytes?: Uint8Array;
 	readonly afterBytes?: Uint8Array;
+}
+
+/** One file a shell command changed: what it held before, and a fingerprint of what the command left. */
+export interface CommandWrite {
+	readonly uri: vscode.Uri;
+	readonly path: string;
+	/** Bytes before the command; undefined when the command created the file. */
+	readonly before: Uint8Array | undefined;
+	/** Fingerprint of the bytes the command left; undefined when it deleted the file. */
+	readonly after: string | undefined;
+	/** Permission bits before the command, where the system has them. */
+	readonly mode?: number;
 }
 
 /** What {@link RunCheckpoint.restore} did, per file. */
@@ -50,11 +64,24 @@ export interface CheckpointFs {
  * stack, and under the default `yolo` approval policy nothing asks first. Without this, git was
  * the only way back from a run that went wrong.
  *
- * Only the file tools are tracked. What a `run_command` changed (a formatter, a code generator,
- * `git checkout`) is outside what can be captured honestly, and the notice says so.
+ * Files a `run_command` changed (a formatter, a code generator, `rm`) are recorded too, when the
+ * folder could be watched around it (see `CommandTracker`). They are known less surely: whatever
+ * changed while the command ran is put down to it, an edit the user made meanwhile included. So
+ * restoring one moves the version it replaces to the trash instead of overwriting it.
  */
 export class RunCheckpoint {
-	private readonly files = new Map<string, { uri: vscode.Uri; path: string; before: string | undefined; after: string; beforeBytes?: Uint8Array; afterBytes?: Uint8Array }>();
+	private readonly files = new Map<string, {
+		uri: vscode.Uri;
+		path: string;
+		before: Uint8Array | undefined;
+		after: string | undefined;
+		/** A command changed it, so the version being replaced is kept in the trash. */
+		byCommand: boolean;
+		mode?: number;
+		/** The text either side, for counting changed lines; absent where only bytes are known. */
+		beforeText?: string;
+		afterText?: string;
+	}>();
 
 	/** Records a write. The first write to a file fixes its "before"; every later one moves its "after". */
 	record(write: FileWrite): void {
@@ -63,11 +90,31 @@ export class RunCheckpoint {
 		this.files.set(key, {
 			uri: write.uri,
 			path: write.path,
-			before: earlier ? earlier.before : write.before,
-			after: write.after,
-			beforeBytes: earlier ? earlier.beforeBytes : write.beforeBytes,
-			afterBytes: write.afterBytes,
+			before: earlier ? earlier.before : write.before === undefined ? undefined : write.beforeBytes ?? new TextEncoder().encode(write.before),
+			after: fingerprint(write.afterBytes ?? new TextEncoder().encode(write.after)),
+			byCommand: earlier?.byCommand ?? false,
+			mode: earlier?.mode,
+			beforeText: earlier ? earlier.beforeText ?? textOf(earlier.before) : write.before,
+			afterText: write.after,
 		});
+	}
+
+	/**
+	 * Records what a command did to a file. As with {@link record}, the first "before" is the one
+	 * kept, unless the file was no longer what the run had left: someone else worked on it in
+	 * between, and their version is the one that must come back.
+	 */
+	recordCommand(write: CommandWrite): void {
+		const key = write.uri.toString();
+		const earlier = this.files.get(key);
+		const ours = earlier && (write.before && fingerprint(write.before)) === earlier.after;
+		const before = ours ? earlier.before : write.before;
+		if (before === undefined && write.after === undefined) {
+			// Created by this run and deleted by it again: nothing is left to undo.
+			this.files.delete(key);
+			return;
+		}
+		this.files.set(key, { uri: write.uri, path: write.path, before, after: write.after, byCommand: true, mode: ours ? earlier.mode ?? write.mode : write.mode });
 	}
 
 	/** Whether the run changed any file through its file tools. */
@@ -77,12 +124,19 @@ export class RunCheckpoint {
 
 	/** Every changed file's path, with "(new)" on the ones the run created. */
 	describe(): string[] {
-		return [...this.files.values()].map(f => f.before === undefined ? `${f.path} (new)` : f.path);
+		return [...this.files.values()].map(f => f.before === undefined ? `${f.path} (new)` : f.after === undefined ? `${f.path} (deleted)` : f.path);
 	}
 
-	/** Each changed file with the lines the run added and removed in all, for the "Changed files" list. */
+	/**
+	 * Each changed file with the lines the run added and removed in all, for the "Changed files" list.
+	 * What a command left is known by its fingerprint alone, so those files are read here, as they are now.
+	 */
 	stats(): { path: string; created: boolean; added: number; removed: number }[] {
-		return [...this.files.values()].map(f => ({ path: f.path, created: f.before === undefined, ...lineStat(f.before ?? '', f.after) }));
+		return [...this.files.values()].map(f => {
+			const before = f.beforeText ?? textOf(f.before);
+			const after = f.after === undefined ? '' : f.afterText ?? readText(f.uri);
+			return { path: f.path, created: f.before === undefined, ...(before === undefined || after === undefined ? { added: 0, removed: 0 } : lineStat(before, after)) };
+		});
 	}
 
 	/**
@@ -95,18 +149,14 @@ export class RunCheckpoint {
 	 */
 	async restore(fs: CheckpointFs = vscode.workspace.fs): Promise<RestoreReport> {
 		const report = { restored: [] as string[], removed: [] as string[], skipped: [] as string[], failed: [] as string[] };
-		for (const file of this.files.values()) {
-			let unchanged = false;
+		for (const [key, file] of [...this.files]) {
+			let current: string | undefined;
 			try {
-				const bytes = await fs.readFile(file.uri);
-				unchanged = file.afterBytes
-					? bytes.length === file.afterBytes.length && file.afterBytes.every((byte, i) => byte === bytes[i])
-					// `ignoreBOM` keeps a leading U+FEFF, matching the text the file tools recorded.
-					: new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes) === file.after;
+				current = fingerprint(await fs.readFile(file.uri));
 			} catch {
-				unchanged = false;
+				current = undefined;
 			}
-			if (!unchanged) {
+			if (current !== file.after) {
 				report.skipped.push(file.path);
 				continue;
 			}
@@ -115,14 +165,41 @@ export class RunCheckpoint {
 					await fs.delete(file.uri, { useTrash: true });
 					report.removed.push(file.path);
 				} else {
-					await fs.writeFile(file.uri, file.beforeBytes ?? new TextEncoder().encode(file.before));
+					// Only its permissions changed: there is nothing to rewrite.
+					if (file.after !== fingerprint(file.before)) {
+						if (file.byCommand && file.after !== undefined) {
+							await fs.delete(file.uri, { useTrash: true });
+							// Should the write fail (a full disk), trying again has to find the file gone, not "changed".
+							file.after = undefined;
+						}
+						await fs.writeFile(file.uri, file.before);
+					}
+					if (file.mode !== undefined && file.uri.scheme === 'file') {
+						await fsp.chmod(file.uri.fsPath, file.mode).catch(() => undefined);
+					}
 					report.restored.push(file.path);
 				}
+				// Done with: a second try, after another file failed, must not take this one for changed since.
+				this.files.delete(key);
 			} catch (err) {
 				report.failed.push(`${file.path} (${err instanceof Error ? err.message : String(err)})`);
 			}
 		}
 		return report;
+	}
+}
+
+/** The text of a file's bytes ('' for no file); undefined for one that is not text. */
+function textOf(bytes: Uint8Array | undefined): string | undefined {
+	return bytes === undefined ? '' : bytes.includes(0) ? undefined : new TextDecoder().decode(bytes);
+}
+
+/** A file's text now, or undefined when it cannot be read or is not text. */
+function readText(uri: vscode.Uri): string | undefined {
+	try {
+		return uri.scheme === 'file' ? textOf(readFileSync(uri.fsPath)) : undefined;
+	} catch {
+		return undefined;
 	}
 }
 

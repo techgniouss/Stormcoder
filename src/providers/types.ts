@@ -606,6 +606,9 @@ export interface ChatProvider {
 	 * {@link listModels} would not prove it: it falls back to a built-in list, or the list is public.
 	 */
 	testConnection?(apiKey: string, baseUrl: string, signal: AbortSignal): Promise<ModelEntry[]>;
+	/** Whether earlier reasoning goes back to `model` with every step, and so takes room in its window. */
+	replaysReasoning?(model: string): boolean;
+
 	/**
 	 * The reasoning efforts `model` accepts, weakest first. Absent or empty means the choice is
 	 * not offered; `entry` is the catalog's record of the model, when one is loaded.

@@ -300,4 +300,23 @@ const headers = obj => new Headers(obj);
 	);
 }
 
+// A wait of an hour is a spent quota: said at once, not retried twenty times at a capped 30s.
+{
+	const { apiFetch, describeHttpError } = await import('../out/providers/types.js');
+	const real = globalThis.fetch;
+	let calls = 0;
+	const answer = headers => { globalThis.fetch = async () => { calls++; return new Response('{}', { status: calls === 1 ? 429 : 200, headers }); }; calls = 0; };
+	const waits = [];
+	const go = () => apiFetch('https://x', { method: 'POST' }, new AbortController().signal, { onRetry: i => waits.push(i.delayMs) });
+	answer({ 'retry-after': '3600' });
+	const res = await go();
+	assert.deepStrictEqual([calls, res.status, waits.length], [1, 429, 0]);
+	assert.match(await describeHttpError('X', res), /usage limit is used up; it resets at \d/);
+	// The millisecond header is the more precise of the two and wins.
+	answer({ 'retry-after-ms': '700', 'retry-after': '3600' });
+	assert.strictEqual((await go()).status, 200);
+	assert.deepStrictEqual(waits, [700]);
+	globalThis.fetch = real;
+}
+
 console.log('test-rate-limits: all assertions passed');

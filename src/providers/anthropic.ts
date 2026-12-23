@@ -175,6 +175,11 @@ export class AnthropicProvider implements ChatProvider {
 		return { 'Content-Type': 'application/json', ...anthropicAuthHeaders(apiKey, betas) };
 	}
 
+	/** The thinking behind a run's tool calls goes back with them. */
+	replaysReasoning(): boolean {
+		return true;
+	}
+
 	effortLevels(model: string): ReasoningEffort[] {
 		return [...claudeEfforts(model)];
 	}

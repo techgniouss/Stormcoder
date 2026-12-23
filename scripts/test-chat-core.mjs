@@ -413,7 +413,7 @@ test('Auto: Ask reads the project, and /compact works, keeps what it was told to
 	});
 	const app = await start({ port: model.port, settings: { 'stormcoder.auto.planModel': 'custom:gpt-oss-120b' } });
 	const chat = app.id();
-	for (let i = 0; i < 8; i++) { await app.ask(`question number ${i} about the code`, { provider: '__auto__', model: '' }); }
+	for (let i = 0; i < 8; i++) { await app.ask(`question number ${i} about the code${' and its details'.repeat(150)}`, { provider: '__auto__', model: '' }); }
 	assert.ok((model.seen.at(-1).tools ?? []).some(t => t.function.name === 'read_file'), 'an Auto question can look at the files');
 	await app.transcript(chat);
 	assert.equal(app.last('sessions').sessions[0].provider, '__auto__');
