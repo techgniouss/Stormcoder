@@ -390,7 +390,7 @@ const pairing = {
 	h.api.update({ enabled: true, connected: true, tunnel: 'starting' });
 	assert.deepStrictEqual(shows(), ['Remote: getting a public address…', 'remote-status-connecting', '']);
 	h.api.update({ enabled: true, connected: true, tunnel: 'down', reason: 'This network blocks Cloudflare Tunnel (port 7844).' });
-	assert.deepStrictEqual(shows(), ['Remote: your phone cannot reach this computer', 'remote-status-connecting', 'This network blocks Cloudflare Tunnel (port 7844).']);
+	assert.deepStrictEqual(shows(), ['Remote: not reachable from your phone', 'remote-status-connecting', 'This network blocks Cloudflare Tunnel (port 7844).']);
 	assert.equal(h.container.find('remote-status-note').classList.contains('hidden'), false);
 	h.api.update({ enabled: true, connected: true, tunnel: 'up', temporaryAddress: true });
 	assert.deepStrictEqual(shows().slice(0, 2), ['Remote: connected', 'remote-status-connected']);

@@ -159,7 +159,7 @@
 			statusNote.classList.toggle('hidden', !note);
 			statusLabel.textContent = !status.enabled ? 'Remote: off'
 				: reachable() ? 'Remote: connected'
-				: status.connected && status.tunnel === 'down' ? 'Remote: your phone cannot reach this computer'
+				: status.connected && status.tunnel === 'down' ? 'Remote: not reachable from your phone'
 				: status.connected ? 'Remote: getting a public address…'
 				// Phase 7c: `stormcoder.remote.idleDisableHours` tore the connection down without
 				// touching the `enabled` setting — say so, rather than looking like an ordinary drop.

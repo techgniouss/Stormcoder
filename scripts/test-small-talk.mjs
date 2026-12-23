@@ -71,18 +71,18 @@ assert.doesNotMatch(source, /steerQueues\.delete\(sessionId\);\s*\n\s*const runn
 	'a starting loop keeps the steering typed into its own run');
 // A run's queue dies with the run, so whatever it accepted and never read has to go back
 // the same way a rejected steer does — otherwise the loss just moves to the end of the run.
-assert.strictEqual((source.match(/if \(!controller\.signal\.aborted\) \{\s*\n\s*this\.bounceUndelivered\(sessionId, runId, post\);/g) ?? []).length, 3,
+assert.strictEqual((source.match(/if \(!controller\.signal\.aborted\) \{\s*\n\s*this\.bounceUndelivered\(sessionId, runId\);/g) ?? []).length, 3,
 	'all three send paths (direct, Auto, and the Claude Code engine) hand back steering their run never delivered — '
 	+ 'except after a Stop, where returning it would start a fresh run out of the press that ended this one');
 // The Claude Code engine does not drain Stormcoder's steering queue, so it declares its run
 // not steerable (never inferred), and a correction typed into it is handed back, not dropped.
 assert.strictEqual((source.match(/this\.declareSteerable\(sessionId, runId, false, post\)/g) ?? []).length, 1,
 	'the Claude Code engine path explicitly declares its run as not steerable');
-assert.match(source, /bounceUndelivered[\s\S]{0,700}?post\(\{ type: 'steerRejected', text: entry\.text \}\)/,
+assert.match(source, /bounceUndelivered[\s\S]{0,700}?postTo\(entry\.origin \?\? WEBVIEW_SINK_ID, \{ type: 'steerRejected', sessionId, runId, text: entry\.text \}\)/,
 	'…through the same message the webview already knows how to undo');
 // Vacuous-pass guard: test-webview derives host-sent types from `post({ type: … })` calls,
 // so a message sent through any other shape is one nothing checks the webview handles.
-assert.match(source, /\bpost\(\{ type: 'steerRejected'/,
+assert.match(source, /\bpostTo\([^,]*, \{ type: 'steerRejected'/,
 	'steerRejected is sent in the shape the host↔webview contract test can see');
 const webview = fs.readFileSync(path.join(here, '..', 'media', 'main.js'), 'utf8');
 assert.match(webview, /case 'steerable':[\s\S]{0,600}?s\.steerable = !!msg\.steerable/,

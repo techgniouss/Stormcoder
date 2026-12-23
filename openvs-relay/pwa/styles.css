@@ -1214,7 +1214,6 @@ h5.md-heading, h6.md-heading { font-size: 14px; color: var(--text-2); }
 .sheet-confirm { border-color: var(--pill-negative-bg); color: var(--pill-negative-ink); background: var(--pill-negative-bg); font-weight: 600; }
 
 /* A card whose answer is on its way, and what became of one that did not get there. */
-.prompt-sending .prompt-actions, .prompt-sending .prompt-options { opacity: .55; }
 .prompt-state { margin-top: 10px; font-size: var(--fs-small); color: var(--pill-warning-ink); }
 .prompt-sending .prompt-state { color: var(--text-2); }
 
