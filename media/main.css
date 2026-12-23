@@ -658,6 +658,11 @@ button:focus-visible, select:focus-visible, summary:focus-visible, a:focus-visib
 	background: var(--vscode-badge-background); color: var(--vscode-badge-foreground);
 }
 .approval-desc { font-size: 0.8em; color: var(--vscode-descriptionForeground); }
+.saved-command { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 4px 0; border-bottom: 1px solid var(--rule); }
+.saved-command:last-child { border-bottom: 0; }
+.saved-command code { flex: 0 1 auto; min-width: 0; font-family: var(--mono); font-size: var(--fs-small); color: var(--text); overflow-wrap: anywhere; }
+.saved-command-dir { color: var(--muted); font-size: var(--fs-small); white-space: nowrap; }
+.saved-command .mini-button { flex: none; margin-left: auto; }
 
 /* ---- Settings mini buttons / header actions ---- */
 .header-actions { display: flex; flex-wrap: wrap; gap: 6px; }

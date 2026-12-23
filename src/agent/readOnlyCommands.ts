@@ -168,7 +168,7 @@ const PS_FILTER: Rule = { in: PS, options: /^-(First|Last|Skip|Unique|Property|D
 const RULES: Readonly<Record<string, Rule>> = {
 	pwd: { options: NONE, words: 'none' },
 	'get-location': { in: PS, options: NONE, words: 'none' },
-	echo: { options: /^-n$/, words: 'text' },
+	echo: { options: /^-/, words: 'text' },
 	ls: { in: POSIX, options: /^(-[A-Za-z0-9]+|--(all|almost-all|color=never|recursive|human-readable|group-directories-first|classify))$/, words: 'files', namesOnly: true, filter: false },
 	dir: { in: ['cmd'], options: /^\/(a|b|s|o|n|w|q|l|p|-p|a:?-?[dhsra]+|o:?-?[nesdg]+)$/i, words: 'files', namesOnly: true },
 	cat: { in: POSIX, options: /^(-[AbeEnstTuv]+|--(number|show-all))$/, words: 'files', filter: true },
@@ -197,11 +197,11 @@ const RULES: Readonly<Record<string, Rule>> = {
 	},
 	grep: {
 		options: /^(-[ivwxclLnohHsqarEFGPI]*[ABCme]?\d*|--(ignore-case|line-number|recursive|count|files-with-matches|fixed-strings|extended-regexp|word-regexp|no-heading|color=never|(include|exclude|exclude-dir)=.+))$/,
-		words: 'files', patternUnless: /^-[A-Za-z]*e/, takesValue: /^-[A-Za-z]*[ABCme]$/, recursive: /^(-[A-Za-z]*r|--recursive)/, filter: true,
+		words: 'files', patternUnless: /^-[A-Za-z]*e/, takesValue: /^-[ivwxclLnohHsqarEFGPI]*[ABCme]$/, recursive: /^(-[A-Za-z]*r|--recursive)/, filter: true,
 	},
 	rg: {
-		options: /^(-[ivwxclnNoHIFSsPU]*[eABCmgtT]?\d*|--(files|files-with-matches|count|ignore-case|line-number|no-heading|heading|fixed-strings|smart-case|word-regexp|multiline|color=never|no-messages|sort=path|max-count=\d+|context=\d+|glob=.+|type=\w+))$/,
-		words: 'files', patternUnless: /^(-[A-Za-z]*e|--files$)/, takesValue: /^-[A-Za-z]*[ABCmegtT]$/, recursive: true, skipsHidden: true, filter: true,
+		options: /^(-[ivwxclnNoHIFSsPU]*[eABCmgtT]?\d*|-[tT][a-z]+|--(files|files-with-matches|count|ignore-case|line-number|no-heading|heading|fixed-strings|smart-case|word-regexp|multiline|color=never|no-messages|sort=path|max-count=\d+|context=\d+|glob=.+|type=\w+))$/,
+		words: 'files', patternUnless: /^(-[ivwxclnNoHIFSsPU]*e|--files$)/, takesValue: /^-[ivwxclnNoHIFSsPU]*[ABCmegtT]$/, recursive: true, skipsHidden: true, filter: true,
 	},
 	findstr: { in: ['cmd', 'powershell'], options: /^\/([inrlvmxbe]|c:.+)$/i, words: 'files', patternUnless: /^\/c:/i, filter: true },
 	'get-childitem': GET_CHILD_ITEM, gci: GET_CHILD_ITEM,
@@ -293,10 +293,10 @@ async function allowed(name: string, args: readonly Word[], piped: boolean, cwd:
 	const globs: string[] = [];
 	let previous = '';
 	const isOption = (word: string) => (word.startsWith('-') && word !== '-') || ((scope.shell === 'cmd' || known === 'findstr') && word.startsWith('/'));
-	for (const { text, quoted } of args) {
+	for (const { text } of args) {
 		if (isOption(text)) {
-			// PowerShell treats a quoted `-x` as text and a program does not: not worth telling apart.
-			if ((quoted && !/^(-[A-Za-z]+|--?[\w-]+=.*|\/c:.*)/.test(text)) || !rule.options.test(text)) {
+			// PowerShell takes a quoted `-x` for text, a program for an option. Harmless both ways once it is listed.
+			if (!rule.options.test(text)) {
 				return false;
 			}
 			options.push(text);

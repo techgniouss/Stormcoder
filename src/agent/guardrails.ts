@@ -6,13 +6,14 @@
 import * as vscode from 'vscode';
 import { HookSpec, loadHooks } from './hooks';
 import { SandboxMode, parseSandboxMode } from './sandbox';
-import { SimpleCommand, fromDir, simpleCommands, splitCommand, trimClosing } from './commandText';
+import { SimpleCommand, fromDir, gitSubcommandAt, simpleCommands, splitCommand, trimClosing } from './commandText';
 
 /**
  * When the agent stops for permission, laxest last:
  * - `always` — every write and every command is confirmed.
  * - `auto-edits` — file edits inside the workspace go through; commands are confirmed.
- * - `yolo` — nothing is confirmed; only the hard guardrails below still apply.
+ * - `yolo` — next to nothing is confirmed; the hard guardrails below still apply. They confine the
+ *   file tools to the workspace, not commands: those can reach the whole computer unless the sandbox is on.
  *
  * Read-only tools have never prompted under any policy, which is what retired the former
  * fourth rung `auto-readonly`: it was indistinguishable from `always` in behaviour while
@@ -357,7 +358,7 @@ const BUILTIN_DENIED: readonly { readonly re: RegExp; readonly what: string }[] 
 	{ re: /\b(irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|downloadstring)\b[^;\n]*\|\s*(iex|invoke-expression)\b/i, what: 'running a downloaded script' },
 	{ re: /(\b(iex|invoke-expression)\b|\[scriptblock\]::create\()[^;\n]*\b(irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|downloadstring)\b/i, what: 'running a downloaded script' },
 	// The same with another interpreter. One given a script of its own (`| python3 -m json.tool`) only reads the download.
-	{ re: /\b(curl|wget)\b[^;&\n]*\|\s*(sudo\s+|env\s+)*(\S*\/)?((ba|z|k|da|fi)?sh|python[0-9.]*|node|deno|bun|perl|ruby|php|pwsh|powershell)(\.exe)?(\s+(-s?|\/dev\/stdin)(?=\s|$)|\s*($|[;&|\n)]))/i, what: 'running a downloaded script' },
+	{ re: /\b(curl|wget)\b[^;&\n]*\|\s*((\S*\/)?(sudo|env)\s+)*(\S*\/)?((ba|z|k|da|fi)?sh|python[0-9.]*|node|deno|bun|perl|ruby|php|pwsh|powershell)(\.exe)?(\s+(-s?|\/dev\/stdin)(?=\s|$)|\s*($|[;&|\n)]))/i, what: 'running a downloaded script' },
 	{ re: new RegExp(`${COMMAND_START}(stop-computer|restart-computer|format-volume|clear-disk|initialize-disk)\\b`, 'i'), what: 'shutting down the PC or erasing a disk' },
 ];
 
@@ -371,7 +372,7 @@ const WRITE_VERBS = new Set([
 ]);
 
 /** Programs that write where an option says, and the options that say it. */
-const OUTPUT_OPTION = /^(?:-[a-z]*[oC]|-[A-Za-z]*O|-[dPDc]|--(?:output|output-dir|output-document|directory|directory-prefix|dump-header|cookie-jar)|-outfile|-outf?)$/;
+const OUTPUT_OPTION = /^(?:-[a-z]*[oC]|-[A-Za-z]*O|-[dPDc]|--(?:output|output-dir|output-document|directory|directory-prefix|dump-header|cookie-jar)|-[Oo][Uu][Tt]\w*)$/;
 const OUTPUT_ATTACHED = /^(?:--(?:output|output-dir|output-document|directory|directory-prefix|dump-header|cookie-jar)=|-[oOCdPD])(.+)$/;
 const OUTPUT_VERBS = new Set(['curl', 'wget', 'tar', 'bsdtar', 'unzip', '7z', 'iwr', 'irm', 'invoke-webrequest', 'invoke-restmethod', 'sort', 'openssl', 'certutil', 'gcc', 'ssh-keygen']);
 
@@ -386,7 +387,7 @@ function gitProgramSetting(c: SimpleCommand): string | undefined {
 	const runs = (key: string, value: string): boolean => GIT_RUNS_PROGRAM.test(key) && !GIT_HARMLESS_VALUE.test(value)
 		&& (!/^alias\./i.test(key) || /^!|(^|\s)-c\s/.test(value)) // a plain alias only shortens a git command
 		&& !(/pager|difffilter/i.test(key) && /^[\w.-]+(\s--?[\w=-]+)*$/.test(value)); // `delta`, `less -FRX`: an installed program, not a file of the project
-	const sub = c.args.findIndex((a, i) => !a.startsWith('-') && !/^(-c|-C|--git-dir|--work-tree|--namespace)$/.test(c.args[i - 1] ?? ''));
+	const sub = gitSubcommandAt(c.args);
 	for (const [i, arg] of c.args.slice(0, sub < 0 ? undefined : sub).entries()) {
 		const [, key, value] = /^([^=]+)=?(.*)$/.exec(arg === '-c' ? c.args[i + 1] ?? '' : '') ?? [];
 		if (key && runs(key, value)) {
@@ -407,7 +408,7 @@ function gitProgramSetting(c: SimpleCommand): string | undefined {
 
 /** What a git command throws away that nothing can bring back, or undefined. The deny-list has the older spellings. */
 function gitDiscard(c: SimpleCommand): string | undefined {
-	const at = c.args.findIndex(a => /^(clean|checkout|switch|restore|worktree)$/.test(a));
+	const at = gitSubcommandAt(c.args);
 	const rest = c.args.slice(at + 1).map(trimClosing);
 	const force = rest.some(a => /^(-[a-z]*f[a-z]*|--f(o(r(ce?)?)?)?)$/i.test(a));
 	switch (at < 0 ? '' : c.args[at]) {
@@ -524,10 +525,12 @@ function checkCommandBuiltins(cmd: string, bare: string, g: Guardrails, dir: str
 		}
 		if (OUTPUT_VERBS.has(verb) || verb === 'git') {
 			for (const [i, arg] of args.entries()) {
-				const target = OUTPUT_ATTACHED.exec(arg)?.[1] ?? (OUTPUT_OPTION.test(arg) ? args[i + 1] : undefined);
-				const hit = target && (verb !== 'git' || arg.startsWith('--output')) ? hits(target) : undefined;
-				if (hit) {
-					return blocked(target!, hit);
+				// Both readings: `-sofile` is one word to curl, `-OutFile` an option to PowerShell.
+				for (const target of [OUTPUT_ATTACHED.exec(arg)?.[1], OUTPUT_OPTION.test(arg) ? args[i + 1] : undefined]) {
+					const hit = target && (verb !== 'git' || arg.startsWith('--output')) ? hits(target) : undefined;
+					if (hit) {
+						return blocked(target!, hit);
+					}
 				}
 			}
 		}

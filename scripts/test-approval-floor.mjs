@@ -39,7 +39,7 @@ Module._load = function (request, ...rest) {
 	return request === 'vscode' ? {} : load.call(this, request, ...rest);
 };
 
-const { APPROVAL_POLICIES, applyApprovalFloor } = await import(new URL('../out/agent/guardrails.js', import.meta.url));
+const { LiveApproval, APPROVAL_POLICIES, applyApprovalFloor } = await import(new URL('../out/agent/guardrails.js', import.meta.url));
 
 // 1a. Every (configured, floor) pair across the 3-value enum, origin: 'remote' — assert the
 // stricter policy wins. Strictness order: always > auto-edits > yolo.
@@ -91,15 +91,15 @@ const { APPROVAL_POLICIES, applyApprovalFloor } = await import(new URL('../out/a
 	const handleAutoSend = methodBody('handleAutoSend');
 	const guardrailsForRun = methodBody('guardrailsForRun');
 
-	assert.ok(/\bthis\.guardrailsForRun\(origin\)/.test(handleSend),
+	assert.ok(/\bthis\.guardrailsForRun\(origin, sessionId\)/.test(handleSend),
 		'handleSend must resolve its Guardrails via guardrailsForRun(origin) — this is the exact ' +
 		'point a Guardrails value is produced for the plain Agent / read-only tool loop path');
-	assert.ok(/\bthis\.guardrailsForRun\(origin\)/.test(handleAutoSend),
+	assert.ok(/\bthis\.guardrailsForRun\(origin, sessionId\)/.test(handleAutoSend),
 		'handleAutoSend must resolve its Guardrails via guardrailsForRun(origin) too — Auto\'s ' +
 		'implementer phase runs a real write/command-capable agent loop, and it would be a real ' +
 		'gap if only the plain Agent path got the floor');
-	assert.ok(/\bapplyApprovalFloor\(/.test(guardrailsForRun),
-		'guardrailsForRun must actually call applyApprovalFloor — otherwise both send paths ' +
+	assert.ok(/\bnew LiveApproval\(g\.approval, runOrigin, floor\)/.test(guardrailsForRun),
+		'guardrailsForRun must actually apply the floor (LiveApproval calls applyApprovalFloor) — otherwise both send paths ' +
 		'above route through a method that resolves the floor in name only');
 
 	// Both call sites must pass the Guardrails they resolved into the runner they construct,
@@ -111,6 +111,26 @@ const { APPROVAL_POLICIES, applyApprovalFloor } = await import(new URL('../out/a
 		'handleSend must pass the resolved guardrails as the trailing argument to runAgent(...)');
 	assert.ok(/new AutoOrchestrator\([\s\S]*?,\s*guardrails\);/.test(handleAutoSend),
 		'handleAutoSend must pass the resolved guardrails as the trailing argument to new AutoOrchestrator(...)');
+}
+
+// A run in flight: stricter counts at once whoever set it, looser only from the desktop user, and a
+// phone's run never gets past its floor.
+{
+	const local = new LiveApproval('auto-edits', 'local', 'auto-edits');
+	local.change('yolo', false);
+	assert.strictEqual(local.current, 'auto-edits', 'a setting changed elsewhere does not loosen a run');
+	local.change('always', false);
+	assert.deepStrictEqual([local.current, local.tightened], ['always', 1]);
+	local.change('yolo', true);
+	assert.deepStrictEqual([local.current, local.tightened], ['yolo', 1]);
+	const remote = new LiveApproval('yolo', 'remote', 'auto-edits');
+	assert.strictEqual(remote.current, 'auto-edits');
+	remote.change('yolo', true);
+	assert.strictEqual(remote.current, 'auto-edits', 'the floor holds against the desktop user too');
+	remote.change('always', true);
+	assert.strictEqual(remote.current, 'always');
+	remote.change('yolo', true);
+	assert.strictEqual(remote.current, 'auto-edits');
 }
 
 console.log('test-approval-floor: all assertions passed');

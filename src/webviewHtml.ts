@@ -150,8 +150,11 @@ export const CHAT_APP_HTML = `
 
 			<div class="area" data-area="permissions">
 						<div class="settings-header"><h2>Agent permissions</h2></div>
-			<p class="hint">Controls when Agent mode pauses for your approval. <strong>Always Ask</strong> confirms every write and command; <strong>Default</strong> auto-approves file edits but asks before running commands; <strong>Full Auto</strong> never asks (the hard guardrails — protected paths, denied commands, workspace confinement — still apply). Reading, listing and searching never ask.</p>
+			<p class="hint">Controls when Agent mode pauses for your approval. A stricter choice also counts for runs that are going on. Whatever you choose, blocked commands stay blocked, protected files cannot be written, and the file tools stay inside the project; commands can reach the rest of your computer unless the sandbox is on.</p>
 			<div id="approvalList"></div>
+			<div class="settings-header"><h2>Always allowed commands</h2></div>
+			<p class="hint">These exact commands run without asking in this project under Default. Runs started from a phone still ask.</p>
+			<div id="savedCommands"></div>
 			</div>
 
 			<div class="area" data-area="memory">

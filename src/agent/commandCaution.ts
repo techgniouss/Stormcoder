@@ -5,7 +5,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { SimpleCommand, fromDir, simpleCommands, trimClosing } from './commandText';
+import { SimpleCommand, fromDir, gitSubcommandAt, simpleCommands, trimClosing } from './commandText';
 import { Guardrails, protectedTokenMatch } from './guardrails';
 
 /** Something about a command its card says in words, so the user need not find it in the text. */
@@ -37,7 +37,7 @@ export function commandCaution(command: string, g: Guardrails, where: { readonly
 		?? said(c => c.words.map(w => protectedTokenMatch(trimClosing(w), g) ?? (c.dir ? protectedTokenMatch(fromDir(c.dir, trimClosing(w)), g) : undefined)).find(Boolean) ? 'It names a protected file or folder (a key, .env, .git).' : undefined)
 		?? said(c => outside(c))
 		?? said(c => COMPUTER.has(c.verb) || (c.args.some(a => a === '-g' || a === '--global') && /^(npm|pnpm|yarn|bun|git)$/.test(c.verb)) ? 'It changes this computer, not only the project.' : undefined)
-		?? said(c => c.verb === 'git' && c.args.includes('push') ? 'It sends your commits to the server.' : TALKS.has(c.verb) ? 'It connects to another computer.' : undefined)
+		?? said(c => c.verb === 'git' && c.args[gitSubcommandAt(c.args)] === 'push' ? 'It sends your commits to the server.' : TALKS.has(c.verb) ? 'It connects to another computer.' : undefined)
 		?? said(c => FETCHES_AND_RUNS.has(c.verb) || (/^(npm|pnpm|yarn|bun)$/.test(c.verb) && /^(exec|dlx|x)$/.test(c.args[0] ?? '')) ? 'It may download a package and run it.' : undefined)
 		?? (/\b(node|nodejs|python[0-9.]*|perl|ruby|php|deno|bun|bash|sh|zsh|pwsh|powershell|cmd)(\.exe)?\b[^;&|\n]*\s(-e|-c|-r|--eval|--print|-p|\/c|-command)\b|\b(eval|iex|invoke-expression)\b/i.test(command) ? 'It runs code written in the command itself.' : undefined)
 		?? (/`|\$\(|\$\{?\w|%\w+%/.test(command) ? 'Part of it is only known when it runs.' : undefined);
@@ -46,9 +46,9 @@ export function commandCaution(command: string, g: Guardrails, where: { readonly
 
 /** A push that names no other branch while the project is on main or master. One that names main is refused outright. */
 function pushesToMain(c: SimpleCommand, branch?: () => string | undefined): string | undefined {
-	const at = c.verb === 'git' ? c.args.indexOf('push') : -1;
+	const at = c.verb === 'git' ? gitSubcommandAt(c.args) : -1;
 	const rest = c.args.slice(at + 1).map(trimClosing);
-	if (at < 0 || rest.some(a => /^(--dry-run|-n|--tags|--help|-h)$/.test(a))) {
+	if (c.args[at] !== 'push' || rest.some(a => /^(--dry-run|-n|--tags|--help|-h)$/.test(a))) {
 		return undefined;
 	}
 	const refs = rest.filter((a, i) => a && !a.startsWith('-') && !/^(-o|--push-option|--repo)$/.test(rest[i - 1] ?? '')).slice(1);
@@ -61,8 +61,8 @@ function pushesToMain(c: SimpleCommand, branch?: () => string | undefined): stri
 
 /** Uncommitted work a git command throws away in the places it names. `wide`: only a folder or a pattern, not single files. */
 function discards(c: SimpleCommand, wide: boolean): string | undefined {
-	const at = c.verb === 'git' ? c.args.findIndex(a => a === 'checkout' || a === 'restore') : -1;
-	if (at < 0) {
+	const at = c.verb === 'git' ? gitSubcommandAt(c.args) : -1;
+	if (c.args[at] !== 'checkout' && c.args[at] !== 'restore') {
 		return undefined;
 	}
 	const rest = c.args.slice(at + 1).map(trimClosing).filter(Boolean);

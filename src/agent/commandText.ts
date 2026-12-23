@@ -74,6 +74,9 @@ export function simpleCommands(text: string, dir = ''): SimpleCommand[] {
 		if (['cd', 'chdir', 'pushd', 'set-location', 'sl', 'push-location'].includes(verb)) {
 			const to = args.map(trimClosing).find(a => a && !a.startsWith('-') && !/^\/d$/i.test(a));
 			dir = to === undefined ? '~' : fromDir(dir, to);
+			if (dir.length > 4_000) {
+				dir = '~'; // no such folder: the command fails there
+			}
 		}
 		// `(cd x && …)` leaves the folder as it was once it closes.
 		for (let i = (/[)\s}]*$/.exec(segment)?.[0].split(')').length ?? 1) - 1; i > 0 && outer.length; i--) {
@@ -81,6 +84,11 @@ export function simpleCommands(text: string, dir = ''): SimpleCommand[] {
 		}
 	}
 	return out;
+}
+
+/** Where the subcommand stands in the words after `git`, past the options that come before it; -1 when there is none. */
+export function gitSubcommandAt(args: readonly string[]): number {
+	return args.findIndex((a, i) => !a.startsWith('-') && !/^(-c|-C|--git-dir|--work-tree|--namespace|--config-env)$/.test(args[i - 1] ?? ''));
 }
 
 /** A word without the brackets that close a group after it. */

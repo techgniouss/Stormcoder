@@ -26,9 +26,9 @@
 
 	/** Agent approval levels (mirrors `stormcoder.guardrails.approval`), most permissive first. */
 	const APPROVAL_OPTIONS = [
-		{ value: 'yolo', label: 'Full Auto', desc: 'Never asks — the agent edits files and runs commands on its own. Hard guardrails (protected paths, denied commands, workspace confinement) still apply.' },
-		{ value: 'auto-edits', label: 'Default', desc: 'Auto-approves file edits inside the workspace; asks before running commands.' },
-		{ value: 'always', label: 'Always Ask', desc: 'Asks before every file write and command (safest). Reading, listing and searching never ask, under any level.' },
+		{ value: 'yolo', label: 'Full Auto', desc: 'Runs without asking, except before a push to main or throwing away uncommitted work. File tools stay in the project and blocked commands stay blocked, but a command can reach your whole computer unless the sandbox is on.' },
+		{ value: 'auto-edits', label: 'Default', desc: 'Edits files in the project freely and asks before commands. Commands that only look (ls, git status, a search) and ones you always allow run without a card. Reading a private file (.env, keys) asks once.' },
+		{ value: 'always', label: 'Always Ask', desc: 'Asks before every file change and every command (safest). Reading and searching the project does not ask, except for private files (.env, keys), once each.' },
 	];
 
 	/**
@@ -202,6 +202,7 @@
 		modeSelect: /** @type {HTMLSelectElement} */ ($('modeSelect')),
 		approvalSelect: /** @type {HTMLSelectElement} */ ($('approvalSelect')),
 		approvalList: $('approvalList'),
+		savedCommands: $('savedCommands'),
 		engineList: $('engineList'),
 		engineStatus: $('engineStatus'),
 		engineInstall: $('engineInstall'),
@@ -2505,6 +2506,7 @@
 		fillVoiceSelects();
 		renderSkillList();
 		vscode.postMessage({ type: 'listMcp' });
+		vscode.postMessage({ type: 'savedCommands' });
 		memoryPost({ type: 'memoryList' });
 	}
 
@@ -3474,6 +3476,39 @@
 			els.approvalList.appendChild(card);
 		}
 		focusCard(els.approvalList, held);
+	}
+
+	/**
+	 * The commands allowed for good in this project, each with a way to take it back.
+	 * @param {{ command: string, dir: string }[]} commands
+	 */
+	function renderSavedCommands(commands) {
+		if (!els.savedCommands) { return; }
+		els.savedCommands.textContent = '';
+		if (!commands.length) {
+			const none = document.createElement('p');
+			none.className = 'hint';
+			none.textContent = 'None yet. Choose "Always allow in this project" on a command\'s card to add it here.';
+			els.savedCommands.append(none);
+			return;
+		}
+		for (const { command, dir } of commands) {
+			const row = document.createElement('div');
+			row.className = 'saved-command';
+			const text = document.createElement('code');
+			text.textContent = command;
+			const where = document.createElement('span');
+			where.className = 'saved-command-dir';
+			where.textContent = dir ? `in ${dir}` : '';
+			const remove = document.createElement('button');
+			remove.type = 'button';
+			remove.className = 'mini-button';
+			remove.textContent = 'Remove';
+			remove.setAttribute('aria-label', `Remove ${command}`);
+			remove.addEventListener('click', () => vscode.postMessage({ type: 'savedCommands', forget: { command, dir } }));
+			row.append(text, where, remove);
+			els.savedCommands.append(row);
+		}
 	}
 
 	/**
@@ -6167,6 +6202,9 @@
 				els.input.focus();
 				break;
 			}
+			case 'savedCommands':
+				renderSavedCommands(Array.isArray(msg.commands) ? msg.commands : []);
+				break;
 			case 'changes':
 			case 'usageReport':
 				// Answers to a paired phone's request, sent to the device that asked. This panel
