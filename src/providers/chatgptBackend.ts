@@ -4,13 +4,10 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { chatgptAccountId, chatgptSessionId, decodeJwtClaims } from '../oauth';
-import {
-	AgentRequest, AgentStep, ChatMessage, ChatRequest, FinishReason, STREAM_FETCH_OPTS,
-	StreamChatResult, ToolCall, apiFetch, describeHttpError, readSSE, retryNotice,
-} from './types';
-import { parseToolArgs } from './toolCalls';
-import { cheapestModel } from './modelCost';
-import { CLOSE_MARK, OPEN_MARK } from '../persona/thinking';
+import { AgentRequest, AgentStep, ChatRequest, ModelEntry, ProviderError, StreamChatResult, httpError } from './types';
+import { clampEffort, effortsFromCatalog, openAiEfforts } from './effort';
+import { closestModel } from './modelCost';
+import { ResponsesTarget, runResponses } from './responses';
 
 /**
  * Transport for ChatGPT subscription sign-ins (no API key): talks to the ChatGPT
@@ -22,18 +19,12 @@ import { CLOSE_MARK, OPEN_MARK } from '../persona/thinking';
 const CHATGPT_RESPONSES_URL = 'https://chatgpt.com/backend-api/codex/responses';
 
 /**
- * Last-resort fallback for the models the ChatGPT-account Codex backend accepts; the live list from
- * {@link fetchChatGptModels} replaces it, and a refusal is retried on the cheapest remaining model.
- * Models the ChatGPT-account Codex backend actually accepts. This is NOT the OpenAI
- * Platform API's model set — `gpt-5`, `gpt-4o`, every o-series id, and most `-codex`
- * suffixed names return HTTP 400 "not supported when using Codex with a ChatGPT
- * account" on this backend (entitlement-gated, not a naming issue). There is no
- * discovery endpoint for this list; it can only be found by testing candidate names
- * live. Curated 2026-08-04 from a live sweep of 36 candidates against a real
- * ChatGPT-account cred — exactly these 3 passed. Ordered fastest-first (also the
- * dropdown default). Re-sweep and update when OpenAI rotates model names.
+ * What is offered while the account's own list ({@link fetchChatGptModels}) has not been read.
+ * This is NOT the OpenAI API's model set: a ChatGPT sign-in serves only the models Codex lists,
+ * and retires them on its own dates (learn.chatgpt.com/docs/models, 2026-12-22). The first is
+ * the default.
  */
-export const CHATGPT_MODELS = ['gpt-5.4-mini', 'gpt-5.4', 'gpt-5.5'];
+export const CHATGPT_MODELS = ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.1-terra', 'gpt-6-luna'];
 
 const CHATGPT_MODELS_URL = 'https://chatgpt.com/backend-api/codex/models';
 const DISCOVERY_TTL_MS = 10 * 60 * 1000;
@@ -43,8 +34,8 @@ const DISCOVERY_TIMEOUT_MS = 8000;
 interface AccountModels {
 	/** Every slug the backend reported, hidden ones included: an explicit pick of one of those may still work. */
 	allowed: Set<string>;
-	/** The slugs it lists for picking. Empty until discovery succeeds. */
-	listed: string[];
+	/** The models it lists for picking. Empty until discovery succeeds. */
+	listed: ModelEntry[];
 	/** Models the backend refused for this account during this session. */
 	rejected: Set<string>;
 	/** Picks already announced, so the same swap is said once per session rather than on every request. */
@@ -81,30 +72,48 @@ function withDeadline(signal: AbortSignal | undefined): AbortSignal {
 	return joined.signal;
 }
 
+/** A record of the ChatGPT backend's model list, with what it says about the model. */
+function chatGptEntry(m: Record<string, unknown>): ModelEntry {
+	const window = typeof m.context_window === 'number' && m.context_window > 0 ? m.context_window : undefined;
+	const effort = effortsFromCatalog(m.supported_reasoning_levels);
+	const inputs = Array.isArray(m.input_modalities) ? m.input_modalities : undefined;
+	return {
+		id: String(m.slug),
+		...(window ? { contextLength: window } : {}),
+		...(effort?.length ? { effort } : {}),
+		...(inputs ? { visionCapable: inputs.includes('image') } : {}),
+	};
+}
+
 /**
  * Asks the ChatGPT backend which models this account can use, so new releases appear without an
- * app update. Falls back to the curated {@link CHATGPT_MODELS} when the endpoint is unreachable or
- * answers in a shape this code does not know.
+ * app update. Throws when the list cannot be read, or comes in a shape this code does not know;
+ * {@link fetchChatGptModels} is the forgiving form.
  */
-export async function fetchChatGptModels(accessToken: string, signal?: AbortSignal): Promise<string[]> {
+export async function readChatGptModels(accessToken: string, signal?: AbortSignal): Promise<ModelEntry[]> {
 	const state = accountModels(accessToken);
 	state.at = Date.now();
+	const res = await fetch(`${CHATGPT_MODELS_URL}?client_version=1.0.0`, {
+		headers: { ...headers(accessToken), 'Accept': 'application/json' },
+		signal: withDeadline(signal),
+	});
+	if (!res.ok) { throw await httpError('ChatGPT', res, 'oauth'); }
+	const json: any = await res.json();
+	const list: any[] = Array.isArray(json?.models) ? json.models : [];
+	const all = list.filter(m => m && typeof m.slug === 'string' && m.slug);
+	const listed = all.filter(m => m.visibility !== 'hide' && m.visibility !== 'none').map(chatGptEntry);
+	if (!listed.length) { throw new Error('ChatGPT: the sign-in works, but no models are listed for this account.'); }
+	state.allowed = new Set(all.map(m => String(m.slug)));
+	state.listed = listed.filter((m, i) => listed.findIndex(x => x.id === m.id) === i);
+	return state.listed;
+}
+
+/** {@link readChatGptModels}, or the curated {@link CHATGPT_MODELS} when that fails. */
+export async function fetchChatGptModels(accessToken: string, signal?: AbortSignal): Promise<ModelEntry[]> {
 	try {
-		const res = await fetch(`${CHATGPT_MODELS_URL}?client_version=1.0.0`, {
-			headers: { ...headers(accessToken), 'Accept': 'application/json' },
-			signal: withDeadline(signal),
-		});
-		if (!res.ok) { return CHATGPT_MODELS; }
-		const json: any = await res.json();
-		const list: any[] = Array.isArray(json?.models) ? json.models : [];
-		const all = list.filter(m => m && typeof m.slug === 'string' && m.slug);
-		const listed = all.filter(m => m.visibility !== 'hide' && m.visibility !== 'none').map(m => String(m.slug));
-		if (!listed.length) { return CHATGPT_MODELS; }
-		state.allowed = new Set(all.map(m => String(m.slug)));
-		state.listed = [...new Set(listed)];
-		return state.listed;
+		return await readChatGptModels(accessToken, signal);
 	} catch {
-		return CHATGPT_MODELS;
+		return CHATGPT_MODELS.map(id => ({ id }));
 	}
 }
 
@@ -148,37 +157,45 @@ function headers(accessToken: string): Record<string, string> {
 
 /** True for the backend's "this model is not served to a ChatGPT account" refusal. */
 function isModelRefusal(err: unknown): boolean {
-	return /not supported when using Codex|model_not_found|unsupported model/i.test(err instanceof Error ? err.message : String(err));
+	return (err instanceof ProviderError && err.kind === 'model-missing')
+		|| /not supported when using Codex|model_not_found|unsupported model/i.test(err instanceof Error ? err.message : String(err));
+}
+
+/** The models to choose a stand-in from: the account's own list, or the curated one while that is unknown. */
+function offeredTo(state: AccountModels): string[] {
+	return state.listed.length ? state.listed.map(m => m.id) : CHATGPT_MODELS;
 }
 
 /**
- * The model to request. The caller's pick is kept whenever the account is known to serve it, or when
- * nothing is known yet. Otherwise the cheapest model the account really offers is chosen, said out
- * loud, since the reply would otherwise be credited to a model that never ran. The offer comes from
- * the backend's own list; the curated fallback applies only when that list cannot be read.
+ * The model to request. The caller's pick is kept whenever the account is known to serve it, or
+ * when nothing is known: with no list to go by, the backend's own refusal decides, and
+ * {@link withModel} recovers from that. Only a pick the account's list lacks is replaced, by the
+ * closest model it does offer, said out loud, since the reply would otherwise be credited to a
+ * model that never ran.
  */
 async function resolveModel(token: string, model: string, signal: AbortSignal | undefined, onNotice?: (text: string) => void): Promise<string> {
 	const state = accountModels(token);
 	if (!state.listed.length && Date.now() - state.at > DISCOVERY_TTL_MS) {
 		await fetchChatGptModels(token, signal);
 	}
-	const offered = state.listed.length ? state.listed : CHATGPT_MODELS;
-	const usable = state.listed.length ? state.allowed.has(model) : CHATGPT_MODELS.includes(model);
-	if (usable && !state.rejected.has(model)) {
+	if (!state.rejected.has(model) && (!state.listed.length || state.allowed.has(model))) {
 		return model;
 	}
-	const pick = cheapestModel(offered, state.rejected) ?? cheapestModel(CHATGPT_MODELS, state.rejected) ?? CHATGPT_MODELS[0];
+	const pick = closestModel(model, offeredTo(state), state.rejected) ?? closestModel(model, CHATGPT_MODELS, state.rejected);
+	if (!pick) {
+		return model;
+	}
 	const said = `${model}>${pick}`;
 	if (!state.announced.has(said)) {
 		state.announced.add(said);
-		onNotice?.(`${model} isn't available with a ChatGPT sign-in, so ${pick} (the cheapest it offers) answered instead.`);
+		onNotice?.(`${model} isn't available with this ChatGPT sign-in, so ${pick} answered instead. Pick a model from the list to choose yourself.`);
 	}
 	return pick;
 }
 
 /**
  * Runs `attempt` with a usable model. If the backend still refuses the model (its list can lag its
- * entitlements), that model is set aside for this account and the next-cheapest is tried, a few
+ * entitlements), that model is set aside for this account and the closest one left is tried, a few
  * times at most.
  */
 async function withModel<T>(token: string, wanted: string, signal: AbortSignal | undefined, onNotice: ((text: string) => void) | undefined, attempt: (model: string) => Promise<T>): Promise<T> {
@@ -190,9 +207,9 @@ async function withModel<T>(token: string, wanted: string, signal: AbortSignal |
 		} catch (err) {
 			if (!isModelRefusal(err) || tries >= 3) { throw err; }
 			state.rejected.add(model);
-			// Learn what is really on offer now, then take the cheapest left.
+			// Learn what is really on offer now, then take the closest left.
 			await fetchChatGptModels(token, signal);
-			const next = cheapestModel(state.listed.length ? state.listed : CHATGPT_MODELS, state.rejected);
+			const next = closestModel(wanted, offeredTo(state), state.rejected);
 			if (!next) { throw err; }
 			onNotice?.(`${model} was refused for this ChatGPT account; trying ${next}.`);
 			model = next;
@@ -200,205 +217,23 @@ async function withModel<T>(token: string, wanted: string, signal: AbortSignal |
 	}
 }
 
-/** Asks for the reasoning summary Codex streams, so a long think is visible rather than a silent pause. */
-const REASONING = { summary: 'auto' };
-
-type ResponseItem = Record<string, unknown>;
-
-/**
- * Maps internal messages to Responses API input items. System messages are handled
- * separately (they become the request's `instructions`).
- */
-function toInputItems(messages: ChatMessage[]): ResponseItem[] {
-	const items: ResponseItem[] = [];
-	for (const m of messages) {
-		if (m.role === 'system') {
-			continue;
-		}
-		if (m.role === 'tool') {
-			items.push({ type: 'function_call_output', call_id: m.toolCallId ?? '', output: m.content });
-			continue;
-		}
-		if (m.role === 'assistant' && m.toolCalls?.length) {
-			if (m.content) {
-				items.push(textMessage('assistant', m.content));
-			}
-			for (const tc of m.toolCalls) {
-				items.push({ type: 'function_call', call_id: tc.id, name: tc.name, arguments: JSON.stringify(tc.args) });
-			}
-			continue;
-		}
-		if (m.role === 'user' && m.images?.length) {
-			const content: ResponseItem[] = m.images.map(img => ({
-				type: 'input_image',
-				image_url: `data:${img.mimeType};base64,${img.data}`,
-			}));
-			if (m.content) {
-				content.push({ type: 'input_text', text: m.content });
-			}
-			items.push({ type: 'message', role: 'user', content });
-			continue;
-		}
-		if (m.content) {
-			items.push(textMessage(m.role === 'assistant' ? 'assistant' : 'user', m.content));
-		}
-	}
-	return items;
+/** Where a ChatGPT sign-in's requests go. */
+function target(label: string, accessToken: string): ResponsesTarget {
+	return { url: CHATGPT_RESPONSES_URL, headers: headers(accessToken), label, credential: 'oauth', limitsOutput: false };
 }
 
-function textMessage(role: 'user' | 'assistant', text: string): ResponseItem {
-	return {
-		type: 'message',
-		role,
-		content: [{ type: role === 'assistant' ? 'output_text' : 'input_text', text }],
-	};
-}
-
-function systemText(messages: ChatMessage[]): string {
-	return messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n')
-		|| 'You are a helpful coding assistant.';
-}
-
-interface StreamResult {
-	content: string;
-	toolCalls: ToolCall[];
-	/** True when the response stopped because it hit the model's output-token ceiling. */
-	truncated: boolean;
-	/** Normalized stop reason, when the backend reported a terminal event. */
-	finishReason?: FinishReason;
-}
-
-async function streamResponses(
-	label: string,
-	accessToken: string,
-	body: Record<string, unknown>,
-	signal: AbortSignal,
-	onToken?: (delta: string) => void,
-	onNotice?: (text: string) => void,
-): Promise<StreamResult> {
-	const post = (payload: Record<string, unknown>) => apiFetch(CHATGPT_RESPONSES_URL, {
-		method: 'POST',
-		headers: headers(accessToken),
-		body: JSON.stringify(payload),
-	}, signal, {
-		...STREAM_FETCH_OPTS,
-		onRetry: info => onNotice?.(retryNotice(label, info)),
-	});
-	let response = await post(body);
-	// The reasoning summary is what Codex itself asks for, but this backend is undocumented:
-	// if it ever refuses the field, the request is worth more than the summary.
-	if (!response.ok && response.status === 400 && body.reasoning !== undefined) {
-		const text = await response.clone().text().catch(() => '');
-		if (/reasoning/i.test(text)) {
-			await response.body?.cancel().catch(() => { /* already closed */ });
-			const withoutReasoning = { ...body };
-			delete withoutReasoning.reasoning;
-			response = await post(withoutReasoning);
-		}
-	}
-	if (!response.ok) {
-		throw new Error(await describeHttpError(label, response));
-	}
-
-	let content = '';
-	let truncated = false;
-	let finishReason: FinishReason | undefined;
-	const toolCalls: ToolCall[] = [];
-	// The reasoning summary streams between the transcript's thinking marks, as every other
-	// provider's reasoning does; it is never part of `content`.
-	let reasoningOpen = false;
-	const closeReasoning = () => {
-		if (reasoningOpen) {
-			onToken?.(CLOSE_MARK);
-			reasoningOpen = false;
-		}
-	};
-	await readSSE(response, data => {
-		let event: any;
-		try {
-			event = JSON.parse(data);
-		} catch {
-			return;
-		}
-		switch (event?.type) {
-			case 'response.reasoning_summary_text.delta':
-				if (typeof event.delta === 'string' && event.delta) {
-					if (!reasoningOpen) {
-						onToken?.(OPEN_MARK);
-						reasoningOpen = true;
-					}
-					onToken?.(event.delta);
-				}
-				break;
-			case 'response.output_text.delta':
-				if (typeof event.delta === 'string') {
-					closeReasoning();
-					content += event.delta;
-					onToken?.(event.delta);
-				}
-				break;
-			case 'response.output_item.done': {
-				const item = event.item;
-				if (item?.type === 'function_call' && typeof item.name === 'string') {
-					toolCalls.push({ id: item.call_id ?? item.id ?? '', name: item.name, args: parseToolArgs(item.arguments) });
-				}
-				break;
-			}
-			case 'response.completed':
-				finishReason = toolCalls.length ? 'tool_calls' : 'stop';
-				break;
-			case 'response.incomplete': {
-				const reason = event?.response?.incomplete_details?.reason;
-				truncated = reason === 'max_output_tokens';
-				// Any other incomplete reason (content filter, …) is a real stop the user
-				// must hear about, not a quietly-shortened answer.
-				finishReason = truncated ? 'length' : 'filtered';
-				break;
-			}
-			case 'response.failed':
-			case 'error': {
-				const error = event?.response?.error ?? event?.error ?? event;
-				throw new Error(`${label}: ${error?.code ?? error?.type ?? ''} ${error?.message ?? 'stream error'}`);
-			}
-		}
-	}, signal, { label, sawTerminal: () => finishReason !== undefined });
-	closeReasoning();
-	return { content, toolCalls, truncated, finishReason };
+/** The efforts a model takes on this account: its own list's answer, else the rule for its generation. */
+function effortFor(token: string, model: string, wanted: ChatRequest['effort']): ChatRequest['effort'] {
+	return clampEffort(accountModels(token).listed.find(m => m.id === model)?.effort ?? openAiEfforts(model), wanted);
 }
 
 export async function chatgptStreamChat(label: string, request: ChatRequest): Promise<StreamChatResult> {
-	const { truncated, finishReason } = await withModel(request.apiKey, request.model, request.signal, request.onNotice, model => streamResponses(label, request.apiKey, {
-		model,
-		instructions: systemText(request.messages),
-		input: toInputItems(request.messages),
-		reasoning: REASONING,
-		store: false,
-		stream: true,
-	}, request.signal, request.onToken, request.onNotice));
-	return { truncated, finishReason };
+	const { truncated, finishReason } = await withModel(request.apiKey, request.model, request.signal, request.onNotice,
+		model => runResponses(target(label, request.apiKey), request, model, effortFor(request.apiKey, model, request.effort)));
+	return { truncated: !!truncated, finishReason };
 }
 
 export async function chatgptAgentStep(label: string, request: AgentRequest): Promise<AgentStep> {
-	return withModel(request.apiKey, request.model, request.signal, request.onNotice, model => streamResponses(label, request.apiKey, {
-		model,
-		instructions: systemText(request.messages),
-		input: toInputItems(request.messages),
-		reasoning: REASONING,
-		tools: request.tools.map(t => ({
-			type: 'function',
-			name: t.name,
-			description: t.description,
-			strict: false,
-			parameters: t.parameters,
-		})),
-		tool_choice: 'auto',
-		// The agent loop has always executed a step's tool calls as a group, and its own
-		// doctrine tells the model to batch independent reads. Forcing one call per response
-		// made that instruction impossible to follow on this backend alone: four reads meant
-		// four full round trips instead of one. Multiple `function_call` items are collected
-		// by `streamResponses` above, so nothing downstream cares how many arrive.
-		parallel_tool_calls: true,
-		store: false,
-		stream: true,
-	}, request.signal, request.onToken, request.onNotice));
+	return withModel(request.apiKey, request.model, request.signal, request.onNotice,
+		model => runResponses(target(label, request.apiKey), request, model, effortFor(request.apiKey, model, request.effort), request.tools));
 }

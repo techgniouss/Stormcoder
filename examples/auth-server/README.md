@@ -14,7 +14,7 @@ how to **hand off to a URL and receive a token back**:
 1. User clicks “Sign in with web”.
 2. Editor opens:
       <authUrl>?redirect_uri=<editor-callback>&state=<nonce>&provider=<id>
-   where <editor-callback> is  <scheme>://openvs.openvs-chat/auth-callback?state=<nonce>
+   where <editor-callback> is  stormcoder://openvs.openvs-chat/auth-callback?state=<nonce>
 3. Your server authenticates the user however it likes.
 4. Your server redirects the browser back to:
       <redirect_uri>&token=<api-token>      (state is preserved)
@@ -31,6 +31,10 @@ fragment (`#token=...`) instead of the query string.
 cd extensions/openvs-chat/examples/auth-server
 node server.mjs          # listens on http://localhost:7345
 ```
+
+Only this computer can reach it. Set `HOST=0.0.0.0` to serve other machines, and put HTTPS in
+front of it when you do. The server sends a token to the editor's own callback address and
+nowhere else, so a web page cannot ask it for one.
 
 Then set the provider's auth URL in your settings:
 

@@ -44,6 +44,7 @@ function toSessionSummary(session: SessionState, queuePaused: boolean): SessionS
 		// The sink cuts this to the branch name (`redactForRemote`).
 		...(session.worktree ? { worktree: session.worktree } : {}),
 		...(queuePaused ? { queuePaused } : {}),
+		effort: session.effort,
 	};
 }
 

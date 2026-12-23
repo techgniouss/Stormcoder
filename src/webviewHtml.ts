@@ -303,6 +303,8 @@ export const CHAT_APP_HTML = `
 							<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M13.5 2.5v4h-4l1.62-1.62A4.98 4.98 0 0 0 3 8a5 5 0 0 0 9.9 1h1.02A6 6 0 1 1 11.83 4.17L13.5 2.5z"/></svg>
 						</button>
 					</span>
+					<button id="modelGone" class="model-gone hidden" type="button"></button>
+					<select id="effortSelect" class="effort-pill hidden" data-prefix="Effort" title="Reasoning effort: how hard the model thinks in this chat"></select>
 					<span id="autoSummary" class="auto-summary hidden" title="Auto routing — configure under Settings, Auto routing"></span>
 					<span class="spacer"></span>
 					<span class="composer-actions">

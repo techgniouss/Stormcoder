@@ -77,3 +77,100 @@ try {
 	host.stop();
 	server.close();
 }
+
+// A provider whose live list knows the models: the effort picker is there only for a model that has
+// one, its choice goes out with the message and stays with the chat, /effort does the same, and a
+// chosen model the list no longer holds is named with a one-click way out.
+{
+	const sent = [];
+	const vendor = http.createServer((req, res) => {
+		if (req.url === '/v1/models') { res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: ['gpt-9.1-sol', 'gpt-9-luna', 'gpt-4o'].map(id => ({ id })) })); return; }
+		let body = '';
+		req.on('data', d => { body += d; });
+		req.on('end', () => {
+			sent.push(JSON.parse(body));
+			res.writeHead(200, { 'content-type': 'text/event-stream' });
+			res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: `Reply ${sent.length}.` }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+		});
+	});
+	await new Promise(r => vendor.listen(0, '127.0.0.1', r));
+	const app = await startHost({
+		mockPort: vendor.address().port, env: { OPENAI_API_KEY: 'sk-test-only' },
+		settings: { 'stormcoder.defaultProvider': 'openai', 'stormcoder.openai.baseUrl': `http://127.0.0.1:${vendor.address().port}/v1`, 'stormcoder.openai.model': 'gpt-5-sol' },
+	});
+	const chromium = await launchChromium();
+	try {
+		const page = await chromium.newPage({ viewport: { width: 1280, height: 800 } });
+		const errors = [];
+		page.on('pageerror', e => errors.push(e.message));
+		await page.goto(app.url);
+		const chat = page.frameLocator('#view-chat');
+		const shots = process.env.SHOTS;
+		const shot = async name => {
+			if (!shots) { return; }
+			for (const theme of ['dark', 'light']) {
+				await page.evaluate(t => window.__setTheme?.(t), theme);
+				await page.waitForTimeout(400);
+				await page.screenshot({ path: `${shots}/${theme}-${name}.png` });
+			}
+		};
+		const say = async text => {
+			const before = sent.length;
+			await chat.locator('#input').fill(text);
+			await chat.locator('#input').press('Enter');
+			await chat.getByText(`Reply ${before + 1}.`).waitFor({ timeout: 20_000 });
+			return sent.at(-1);
+		};
+		const gone = chat.locator('#modelGone');
+		await gone.waitFor({ timeout: 15_000 });
+		assert.equal(await gone.textContent(), 'Switch to gpt-9.1-sol');
+		await shot('model-gone');
+		await gone.click();
+		await gone.waitFor({ state: 'hidden' });
+		assert.equal(await chat.locator('#modelSelect').inputValue(), 'gpt-9.1-sol');
+		const effort = chat.locator('#effortSelectButton');
+		await effort.waitFor();
+		assert.match(await effort.innerText(), /Effort: Auto/);
+		assert.ok(!('reasoning_effort' in await say('one')), 'Auto sends nothing');
+		await effort.click();
+		await shot('effort-open');
+		await chat.getByText('Extra high', { exact: true }).last().click();
+		assert.equal((await say('two')).reasoning_effort, 'xhigh');
+		await shot('effort-set');
+		await page.setViewportSize({ width: 720, height: 700 });
+		await shot('effort-narrow');
+		// In a narrow window the row wraps: no picker is squeezed to nothing, no button leaves the box.
+		const box = await chat.locator('.composer-bar').boundingBox();
+		for (const id of ['#providerSelectButton', '#modelSelectButton', '#effortSelectButton', '#settingsButton']) {
+			const b = await chat.locator(id).boundingBox();
+			assert.ok(b.width >= (id === '#settingsButton' ? 20 : 80) && b.x + b.width <= box.x + box.width + 1, `${id}: ${JSON.stringify(b)}`);
+		}
+		await chat.locator('.seg-btn[data-value=agent]').click();
+		await shot('effort-narrow-agent');
+		await page.setViewportSize({ width: 1280, height: 800 });
+		await shot('effort-agent');
+		await chat.locator('.seg-btn[data-value=ask]').click();
+		await page.setViewportSize({ width: 1280, height: 800 });
+		await chat.locator('#input').fill('/effort low');
+		await chat.locator('#input').press('Enter');
+		await chat.getByText(/Low/).first().waitFor();
+		assert.match(await effort.innerText(), /Low/);
+		assert.equal((await say('three')).reasoning_effort, 'low');
+		// A model without the setting hides the picker, and coming back keeps the chat's choice.
+		await chat.locator('#modelSelect').selectOption('gpt-4o', { force: true });
+		await effort.waitFor({ state: 'hidden' });
+		assert.ok(!('reasoning_effort' in await say('four')));
+		await chat.locator('#modelSelect').selectOption('gpt-9-luna', { force: true });
+		await effort.waitFor();
+		assert.match(await effort.innerText(), /Low/);
+		assert.deepEqual(errors, []);
+		console.log('custom-e2e: effort picker, /effort and the missing-model switch passed');
+	} catch (error) {
+		console.error({ sent: sent.map(b => [b.model, b.reasoning_effort]), host: app.log() });
+		throw error;
+	} finally {
+		await chromium.close();
+		app.stop();
+		vendor.close();
+	}
+}

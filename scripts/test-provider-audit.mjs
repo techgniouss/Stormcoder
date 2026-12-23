@@ -73,7 +73,20 @@ const sseResponse = chunks => new Response(new ReadableStream({
 	assert.ok(await store.get('anthropic'), 'bare 400 does not clear');
 	globalThis.fetch = async () => new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
 	await assert.rejects(store.getFreshAccessToken('anthropic'), /expired/);
-	assert.equal(await store.get('anthropic'), undefined);
+	assert.equal((await store.get('anthropic')).needsSignIn, true, 'kept and marked, so the user sees which account to sign in to again');
+	let asked = 0;
+	globalThis.fetch = async () => { asked++; return new Response('{}'); };
+	await assert.rejects(store.getFreshAccessToken('anthropic'), /HTTP 401/);
+	assert.equal(asked, 0, 'a dead refresh token is not spent again');
+	// Signing in again replaces the marked record instead of adding a second account.
+	await store.set('anthropic', { type: 'anthropic', access: 'a', refresh: 'r9', expires: 0, needsSignIn: true, label: 'me@example.com' });
+	await store.add('anthropic', { type: 'anthropic', access: 'n', refresh: 'rn', expires: Date.now() + 3_600_000, label: 'me@example.com' });
+	assert.equal((await store.accounts('anthropic')).length, 1);
+	assert.equal(await store.getFreshAccessToken('anthropic'), 'n');
+	// A 403 that is not an OAuth answer (a proxy's block page) says nothing about the token.
+	assert.equal(oauth.isRefreshRejected(403, { notJson: true }), false);
+	assert.equal(oauth.isRefreshRejected(403, { error: 'invalid_grant' }), true);
+	assert.equal(oauth.isRefreshRejected(401, { notJson: true }), false);
 	assert.equal(oauth.isRefreshRejected(401, {}), true);
 	assert.equal(oauth.isRefreshRejected(400, {}), false);
 }
@@ -204,4 +217,29 @@ const sseResponse = chunks => new Response(new ReadableStream({
 }
 
 globalThis.fetch = realFetch;
+
+// The sample sign-in server sends its token to the editor and to no web page, and only this
+// computer can reach it by default.
+{
+	const { spawn } = await import('node:child_process');
+	const { fileURLToPath } = await import('node:url');
+	const port = 20_000 + Math.floor(Math.random() * 20_000);
+	const child = spawn(process.execPath, [fileURLToPath(new URL('../examples/auth-server/server.mjs', import.meta.url))],
+		{ env: { ...process.env, PORT: String(port), HOST: '', SHARED_KEY_NVIDIA: 'nvapi-REAL' }, stdio: ['ignore', 'pipe', 'inherit'] });
+	try {
+		const line = await new Promise((resolve, reject) => { child.stdout.once('data', d => resolve(String(d))); child.once('exit', code => reject(new Error(`exited ${code}`))); });
+		assert.match(line, /127\.0\.0\.1/);
+		const ask = redirect => fetch(`http://127.0.0.1:${port}/login?provider=nvidia&state=s&redirect_uri=${encodeURIComponent(redirect)}`, { redirect: 'manual' });
+		const good = await ask('stormcoder://openvs.openvs-chat/auth-callback?state=s');
+		assert.deepEqual([good.status, good.headers.get('location')], [302, 'stormcoder://openvs.openvs-chat/auth-callback?state=s&token=nvapi-REAL']);
+		for (const bad of ['https://evil.example/steal', 'stormcoder://openvs.openvs-chat/auth-callback.evil', 'stormcoder://other/auth-callback', '']) {
+			const res = await ask(bad);
+			assert.deepEqual([res.status, res.headers.get('location')], [400, null], bad);
+		}
+		const posted = await fetch(`http://127.0.0.1:${port}/complete`, { method: 'POST', redirect: 'manual', body: new URLSearchParams({ redirect_uri: 'https://evil.example', token: 't' }) });
+		assert.equal(posted.status, 400);
+	} finally {
+		child.kill();
+	}
+}
 console.log('All provider-audit assertions passed.');

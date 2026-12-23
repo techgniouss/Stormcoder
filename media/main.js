@@ -33,11 +33,11 @@
 
 	/**
 	 * @typedef {{ role: string, label?: string, provider?: string, model?: string, source?: string }} AutoPhase
-	 * @typedef {{ id?: string, role: 'user'|'assistant'|'tool', content: string, images?: {mimeType:string,data:string}[], attachments?: {label:string}[], kind?: 'info'|'error'|'auto'|'event', event?: any, local?: boolean, phases?: AutoPhase[], fromAgentSession?: {id:string,title:string}, steering?: boolean, fromEditor?: boolean, page?: {id:string,title:string}, interrupted?: 'stopped'|'error'|'closed', action?: 'continue', unconfirmed?: boolean }} Msg
+	 * @typedef {{ id?: string, role: 'user'|'assistant'|'tool', content: string, images?: {mimeType:string,data:string}[], attachments?: {label:string}[], kind?: 'info'|'error'|'auto'|'event', event?: any, local?: boolean, phases?: AutoPhase[], fromAgentSession?: {id:string,title:string}, steering?: boolean, fromEditor?: boolean, page?: {id:string,title:string}, interrupted?: 'stopped'|'error'|'closed', action?: 'continue', unconfirmed?: boolean, switchModel?: {provider:string,model:string} }} Msg
 	 * @typedef {{ label: string, content: string, keep?: boolean }} Attached text attached to the composer; `keep` marks what an edited prompt already had, whose text only the host holds
 	 * @typedef {{ mentions?: string[], images?: {mimeType:string,data:string}[], context?: Attached }} Extras what a queued message carries besides its text
 	 * @typedef {{ content: string, status: 'pending'|'in_progress'|'completed' }} Todo
-	 * @typedef {{ id: string, title: string, messages: Msg[], streaming: boolean, pending: string|null, queue: string[], queueExtras?: Extras[], queuePaused?: boolean, todos?: Todo[], runId?: string, runMode?: string, steerable?: boolean, compactSummary?: string, compactedBefore?: string, mode?: string, provider?: string, model?: string, lastSent?: { turnId: string, extras: Extras }, undo?: { runId: string, files: string[] }, worktree?: { path: string, branch: string } }} Session
+	 * @typedef {{ id: string, title: string, messages: Msg[], streaming: boolean, pending: string|null, queue: string[], queueExtras?: Extras[], queuePaused?: boolean, todos?: Todo[], runId?: string, runMode?: string, steerable?: boolean, compactSummary?: string, compactedBefore?: string, mode?: string, effort?: string, provider?: string, model?: string, lastSent?: { turnId: string, extras: Extras }, undo?: { runId: string, files: string[] }, worktree?: { path: string, branch: string } }} Session
 	 */
 	/**
 	 * All chat tabs — the RENDERING CACHE, not the source of truth. Session ownership lives
@@ -210,6 +210,8 @@
 		engineNotice: $('engineNotice'),
 		providerSelect: /** @type {HTMLSelectElement} */ ($('providerSelect')),
 		modelSelect: /** @type {HTMLSelectElement} */ ($('modelSelect')),
+		effortSelect: /** @type {HTMLSelectElement} */ ($('effortSelect')),
+		modelGone: /** @type {HTMLButtonElement} */ ($('modelGone')),
 		autoSummary: $('autoSummary'),
 		refreshModels: $('refreshModels'),
 		settingsButton: $('settingsButton'),
@@ -1469,10 +1471,24 @@
 		wrap.append(roleEl, body);
 		wrap.dataset.turn = m.id || '';
 		const wantsKey = /api key|sign in|signed in|credential|no key|provider key|unauthori[sz]ed|40[13]/i.test(m.content);
+		const swap = m.switchModel;
 		if (at === offerAt(s)) { addNoticeActions(wrap, s, m); }
-		if (wantsKey) {
+		if (wantsKey || swap) {
 			const actions = wrap.querySelector(':scope > .notice-actions') || document.createElement('div');
 			actions.className = 'notice-actions';
+			if (swap) {
+				const change = document.createElement('button');
+				change.type = 'button';
+				change.className = 'notice-switch';
+				change.textContent = `Switch to ${shortModel(swap.model)}`;
+				change.title = swap.model;
+				change.addEventListener('click', () => {
+					chooseModel(swap.provider, swap.model);
+					change.remove();
+					showNotice(`Now using ${swap.model}. Send the message again to continue.`, false);
+				});
+				actions.appendChild(change);
+			}
 			if (wantsKey) {
 				const settings = document.createElement('button');
 				settings.type = 'button';
@@ -1879,7 +1895,7 @@
 	 * @param {Session | null | undefined} s
 	 * @param {string} text
 	 * @param {boolean} isError
-	 * @param {{ turnId?: string, action?: 'continue', local?: boolean }} [from]
+	 * @param {{ turnId?: string, action?: 'continue', local?: boolean, switchModel?: {provider:string,model:string} }} [from]
 	 */
 	function addNotice(s, text, isError, from = {}) {
 		if (!s) { return; }
@@ -1889,7 +1905,7 @@
 		// code block) in two.
 		if (isError && !local && s.pending !== null) { commitPending(s); }
 		/** @type {Msg} */
-		const note = { id: from.turnId || newTurnId(), role: 'assistant', content: text, kind: isError ? 'error' : 'info', action: from.action, ...(local ? { local } : {}) };
+		const note = { id: from.turnId || newTurnId(), role: 'assistant', content: text, kind: isError ? 'error' : 'info', action: from.action, ...(from.switchModel ? { switchModel: from.switchModel } : {}), ...(local ? { local } : {}) };
 		s.messages.push(note);
 		if (isError && !local) { failedRuns.add(s.id); }
 		if (s.id === activeSessionId) {
@@ -2211,9 +2227,11 @@
 		});
 	}
 
-	/** Mirrors modelSupportsVision() in src/providers/types.ts — keep them in sync. */
+	/** Mirrors entrySupportsVision() in src/providers/types.ts — keep them in sync. */
 	function modelSupportsVision(provider, model) {
 		if (!provider) { return false; }
+		const entry = (fetchedModels[provider.id] || []).find(e => e.id === model);
+		if (entry && typeof entry.visionCapable === 'boolean') { return entry.visionCapable; }
 		const patterns = provider.visionModelPatterns || [];
 		if (!patterns.length) { return true; }
 		return patterns.some(p => {
@@ -2288,6 +2306,8 @@
 		els.modelSelect.classList.toggle('hidden', auto);
 		els.refreshModels.classList.toggle('hidden', auto);
 		els.autoSummary.classList.toggle('hidden', !auto);
+		renderEffortSelect();
+		renderModelGone();
 		if (auto) { renderAutoSummary(); }
 	}
 
@@ -2309,6 +2329,8 @@
 	 * entry is `{ id, free?, toolCapable? }` (see ModelEntry in src/providers/types.ts).
 	 */
 	const fetchedModels = {};
+	/** The chosen model a provider no longer lists, and what to switch to, keyed by provider id. @type {Record<string, {model: string, replacement?: string} | undefined>} */
+	const missingModels = {};
 	/** Why a provider's last catalog fetch failed, keyed by provider id — cleared by the next success. */
 	const modelErrors = {};
 	/** Providers whose catalog the user explicitly asked to reload (⟳) and is still waiting on. */
@@ -2325,12 +2347,73 @@
 			.filter(m => m && typeof m.id === 'string' && m.id);
 	}
 
+	/** The names of the reasoning efforts, weakest first; mirrors EFFORT_LABELS in src/providers/effort.ts. */
+	const EFFORT_NAMES = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
+
+	/** The efforts the selected model takes, as the host worked them out. */
+	function effortLevels() {
+		const p = currentProvider();
+		if (!p || isAuto() || engineConfig.running === 'claude-code') { return []; }
+		const model = els.modelSelect.value || p.model || '';
+		const entry = (fetchedModels[p.id] || []).find(e => e.id === model);
+		return (entry && Array.isArray(entry.effort) ? entry.effort : (p.efforts || {})[model]) || [];
+	}
+
+	/**
+	 * Fills the effort picker for the chat and model on screen; hidden when the model has no such
+	 * setting. A level kept from another model that this one lacks is shown as what will be sent:
+	 * the nearest one below it (mirrors clampEffort() in src/providers/effort.ts).
+	 */
+	function renderEffortSelect() {
+		if (!els.effortSelect) { return; }
+		const levels = effortLevels();
+		const order = Object.keys(EFFORT_NAMES);
+		const wanted = (cur() || {}).effort || '';
+		clearOptions(els.effortSelect);
+		for (const level of ['auto', ...levels]) {
+			const opt = document.createElement('option');
+			opt.value = level;
+			opt.textContent = level === 'auto' ? 'Auto' : EFFORT_NAMES[level] || level;
+			els.effortSelect.appendChild(opt);
+		}
+		const shown = !wanted ? 'auto'
+			: [...levels].reverse().find(l => order.indexOf(l) <= order.indexOf(wanted)) || levels[0] || 'auto';
+		els.effortSelect.value = shown;
+		els.effortSelect.classList.toggle('hidden', !levels.length);
+	}
+
+	/** The button beside the model picker that replaces a model its provider no longer lists. */
+	function renderModelGone() {
+		if (!els.modelGone) { return; }
+		const gone = isAuto() ? undefined : missingModels[selectedProvider];
+		const to = gone && gone.model === els.modelSelect.value ? gone.replacement : undefined;
+		els.modelGone.classList.toggle('hidden', !to);
+		if (gone && to) {
+			els.modelGone.textContent = `Switch to ${shortModel(to)}`;
+			els.modelGone.title = `${gone.model} is no longer listed by this provider. Switch to ${to}.`;
+			els.modelGone.dataset.model = to;
+		}
+	}
+
+	/** Selects `model` for `provider` here and on the host. */
+	function chooseModel(provider, model) {
+		const p = providers.find(x => x.id === provider);
+		if (!p) { return; }
+		p.model = model;
+		delete missingModels[provider];
+		vscode.postMessage({ type: 'setModel', provider, model });
+		const s = cur();
+		if (s && provider === selectedProvider) { s.provider = provider; s.model = model; }
+		if (provider === selectedProvider) { renderModelSelect(); updateModeAvailability(); setChatModel(); }
+	}
+
 	function renderModelSelect() {
 		const p = currentProvider();
 		if (!p) { return; }
 		const chat = cur();
 		// The model this chat runs on, or for one that has not picked any, the provider's own setting.
 		const model = (chat && chat.provider === p.id && chat.model) || p.model;
+		const gone = missingModels[p.id];
 		const live = fetchedModels[p.id] || [];
 		// Once a live list has been fetched it is authoritative: show it (plus the
 		// configured model) instead of mixing in possibly-stale suggested ids. The
@@ -2351,6 +2434,7 @@
 			// "tools" = tool-capable (works in Agent mode); "free" = costs nothing on this provider.
 			opt.value = e.id;
 			opt.textContent = e.id
+				+ (gone && gone.model === e.id ? '  · no longer listed' : '')
 				+ (modelSupportsTools(p, e.id) ? '  · tools' : '')
 				+ (e.free ? '  · free' : '');
 			els.modelSelect.appendChild(opt);
@@ -2362,6 +2446,8 @@
 				? `${live.length} models fetched from the provider · "tools" = supports Agent mode · "free" = no cost`
 				: 'Suggested models — the live list has not loaded yet · "tools" = supports Agent mode';
 		els.refreshModels.classList.toggle('busy', refreshingModels.has(p.id));
+		renderEffortSelect();
+		renderModelGone();
 	}
 
 	function updateModeAvailability() {
@@ -3760,6 +3846,7 @@
 		// The permissions pill only matters in Agent mode; keep the bar clean otherwise.
 		els.approvalSelect?.classList.toggle('hidden', m !== 'agent');
 		els.input.placeholder = placeholderFor();
+		renderEffortSelect();
 	}
 
 	/** Sets the active session's mode: updates locally (optimistic — same-machine, effectively
@@ -5185,8 +5272,20 @@
 		els.memoryRecentRunsInput.disabled = !generalConfig.memoryEnabled;
 		vscode.postMessage({ type: 'setMemoryEnabled', memoryEnabled: els.enableMemory.checked });
 	});
+	els.modelGone?.addEventListener('click', () => {
+		if (els.modelGone.dataset.model) { chooseModel(selectedProvider, els.modelGone.dataset.model); }
+	});
+	els.effortSelect?.addEventListener('change', () => {
+		const s = cur();
+		if (!s) { return; }
+		const level = els.effortSelect.value;
+		s.effort = level === 'auto' ? undefined : level;
+		vscode.postMessage({ type: 'setEffort', sessionId: s.id, effort: level });
+	});
 	els.modelSelect.addEventListener('change', () => {
 		updateModeAvailability();
+		renderEffortSelect();
+		renderModelGone();
 		vscode.postMessage({ type: 'setModel', provider: selectedProvider, model: els.modelSelect.value });
 		setChatModel();
 	});
@@ -5802,6 +5901,7 @@
 				break;
 			case 'models':
 				fetchedModels[msg.provider] = normalizeModelEntries(msg.models);
+				missingModels[msg.provider] = msg.missing && typeof msg.missing.model === 'string' ? msg.missing : undefined;
 				if (typeof msg.error === 'string' && msg.error) {
 					modelErrors[msg.provider] = msg.error;
 					// Only an explicit ⟳ earns a notice; the background refresh after every

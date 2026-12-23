@@ -50,21 +50,29 @@ initial precedence, then saved API keys, then saved sign-ins. An environment cre
 can fall back to saved accounts, and cannot be removed from Settings. Clearing saved
 credentials leaves the environment variable alone.
 
-Authentication failures, payment refusals, rate limits and recognized quota errors move
-the failed account into a cooldown and select another available credential for the same
-provider. Each request tries distinct credentials with a bounded retry budget. A normal
-OAuth access-token expiry is refreshed before the account is treated as exhausted. Refreshes
-are single-flight per account, so parallel chats cannot spend the same rotating refresh
-token twice. One dead refresh session does not remove other accounts.
+Authentication failures, payment refusals, rate limits and recognized quota errors park the failed
+account and select another available credential for the same provider. Each request tries distinct
+credentials with a bounded retry budget. A normal OAuth access-token expiry is refreshed before the
+account is treated as exhausted, and a token the server refuses before its stated expiry is refreshed
+once too. Refreshes are single-flight per account, so parallel chats cannot spend the same rotating
+refresh token twice. A sign-in whose refresh the issuer rejects is kept and marked "sign in again"; it
+does not affect the other accounts, and signing in to it again replaces it. A refresh that fails for
+another reason, such as no network, parks nothing.
 
 Pooled credentials surface HTTP 429 immediately rather than waiting through the single-key
 transport's backoff. Exchanged wire tokens inherit that behavior. Token-window pacing is
 also separate for each credential, so an exhausted account cannot delay its replacement.
 
-Cooldowns last at least one minute, or fifteen minutes for recognized allowance/billing
-exhaustion. A longer reported retry/reset delay is honored up to one day. Cooldowns are
-kept in memory and expire automatically; a successful request on another account does not
-clear them. When every account is unavailable, the request stops and reports the failure.
+A wait the provider states is used as it is, up to one day. Without one, a cooldown lasts one minute,
+or fifteen for recognized allowance or billing exhaustion. A limit or a refusal that concerns one model
+parks the account for that model only; a refused key, an unpaid account and a used-up subscription
+window park it for every model. Cooldowns are kept in memory and expire automatically; a successful
+request on another account does not clear them.
+
+A cooldown only decides the order. When every credential is parked, the one that frees up first is still
+sent, so one key is never locked out by the app itself. When all accounts are briefly rate limited the
+request waits once, for up to 30 seconds. A limit further away than two minutes is not waited for: the
+run stops, keeps what it did, and names the time the limit resets.
 No fallback replays a visible response that has already started, or repeats executed tools.
 Provider model permissions are still enforced: changing accounts cannot grant access to a
 model that the account does not support.
@@ -74,6 +82,27 @@ The account list supports individual removal. Use **Refresh status** to update t
 active account and cooldown deadlines after a run. **Additional API keys > Replace backup keys**
 replaces the existing backup-key list; use **Add key** to append one key. **Remove all saved
 accounts** clears saved keys and sign-ins for that provider.
+
+## Which provider and model are used
+
+When an account is added and the default provider has no credential and was never chosen by the user, the
+provider just connected becomes the default.
+
+Until a model is picked, a provider's model follows its live list: the newest version of its everyday
+line (`LINES` in `src/providers/defaultModel.ts`), never a preview or a dated snapshot, and never a paid
+model on a gateway while a free one fits. The names in the settings are only used before a list has
+loaded. Lists are fetched again after twelve hours. A model the user picked is never changed for them;
+when the provider stops listing it, the picker says so and offers the closest replacement in one click.
+What a model can do (context length, reply length, images, tools, reasoning effort) comes from the list
+where the provider states it, and otherwise from rules that go by model generation, so a newly released
+model works without an app update.
+
+The reasoning effort (`/effort`, or the picker beside the model) belongs to a chat. Auto sends nothing,
+which leaves each model at its own default. A level the model does not have becomes the nearest one it
+has, and a server that refuses the setting is asked again without it.
+
+A ChatGPT sign-in always uses the ChatGPT plan. It is never exchanged for an API key, which would bill
+API credit instead.
 
 ## Storage and compatibility
 

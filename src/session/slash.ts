@@ -21,6 +21,7 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
 	{ cmd: 'ask', desc: 'Switch to Ask mode (optionally with a message)', run: 'text' },
 	{ cmd: 'plan', desc: 'Switch to Plan mode', run: 'text' },
 	{ cmd: 'agent', desc: 'Switch to Agent mode', run: 'text' },
+	{ cmd: 'effort', desc: 'How hard the model thinks in this chat: auto, low, medium, high, xhigh or max' },
 	{ cmd: 'auto', desc: 'Use Auto — role-routed plan → implement → review', run: 'text' },
 	{ cmd: 'explain', desc: 'Explain a file or pasted code, for example /explain @src/app.ts', run: 'always' },
 	{ cmd: 'fix', desc: 'Find and fix bugs in a file or pasted code', run: 'always' },
@@ -156,6 +157,8 @@ export interface SlashEffects {
 	compare(prompt: string): void;
 	/** Handles `/memory` and its arguments (list, add, on, off) — the host answers the requesting sink. */
 	memory(args: string): void;
+	/** Shows or sets this chat's reasoning effort (`/effort high`), and answers the requesting sink. */
+	effort(args: string): void;
 	/** Restores the files this tab's latest run changed (`/undo`). */
 	undoRun(): void;
 	/** Renders help/skills-list text back to whichever sink asked, via `bus.postTo`. */
@@ -173,6 +176,7 @@ export const SLASH_HELP_TEXT = [
 	'**Slash commands**',
 	'`/ask` `/plan` `/agent` — switch mode (optionally with a message)',
 	'`/auto` — use Auto (role-routed plan → implement → review)',
+	'`/effort` — how hard the model thinks in this chat (`/effort auto|low|medium|high|xhigh|max`)',
 	'`/explain` `/fix` `/doc` `/optimize` `/tests` — act on a file (`/tests @src/app.ts`) or on code pasted after the command',
 	'`/enhance` — rewrite your draft into a sharper prompt',
 	'`/skills` — list skills   ·   `/skill <id>` — activate (stackable; `/skill off` clears all, `/skill new` creates)',
@@ -285,6 +289,10 @@ export function runSlash(text: string, effects: SlashEffects, remote = false, at
 			return { handled: true, denied: true };
 		}
 		effects.memory(rest);
+		return { handled: true };
+	}
+	if (cmd === 'effort') {
+		effects.effort(rest);
 		return { handled: true };
 	}
 	if (cmd === 'undo') {

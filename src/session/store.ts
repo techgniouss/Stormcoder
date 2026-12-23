@@ -177,6 +177,11 @@ export class SessionStore {
 	 */
 	createSession(activate = true, mode: ChatMode = 'ask'): SessionState {
 		const session = this.buildSession(mode);
+		// Like the model, the effort someone works with carries over to the next chat they open.
+		const effort = this.getSession(this.activeSessionId)?.effort;
+		if (effort) {
+			session.effort = effort;
+		}
 		this.sessions.push(session);
 		if (activate) {
 			this.activeSessionId = session.id;
@@ -389,6 +394,16 @@ export class SessionStore {
 			session.provider = provider;
 			session.model = model;
 		}
+	}
+
+	/** Sets how hard a chat's model is asked to think; returns whether that changed anything. */
+	setEffort(sessionId: string, effort: SessionState['effort']): boolean {
+		const session = this.getSession(sessionId);
+		if (!session || session.effort === effort) {
+			return false;
+		}
+		session.effort = effort;
+		return true;
 	}
 
 	// ---- Sending / compaction ----------------------------------------------------

@@ -2732,6 +2732,31 @@ const provInfo = { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatt
 	const r2 = await new AgentRunner(bad, approver, 10, { onKeyFailure: async () => undefined, retryDelaysMs: [1] }).run([{ role: 'user', content: 'hi' }], params, noopCallbacks());
 	assert.equal(r2.reason, 'error');
 	assert.equal(n, 1, 'a 401 is not retried');
+
+	// 10b. A used-up plan window ends the run at once and says when it opens again; what is done stays.
+	const { ProviderError } = await import(new URL('../out/providers/errors.js', import.meta.url));
+	n = 0;
+	const plan = { info: provInfo, async runAgentStep() { n++; throw new ProviderError("ChatGPT: rate limited (HTTP 429). This account's usage limit is used up; it resets at 15:42.", { kind: 'plan-limit', status: 429, retryAfterMs: 14_000_000, transient: false }); } };
+	const r3 = await new AgentRunner(plan, approver, 10, { retryDelaysMs: [1] }).run([{ role: 'user', content: 'hi' }], params, noopCallbacks());
+	assert.deepEqual([r3.reason, n], ['error', 1]);
+	assert.match(r3.detail, /paused: .*resets at 15:42.*continue/s);
+
+	// 10c. A provider's own failure inside a stream is worth another try; its code says so.
+	n = 0;
+	const flaky = { info: provInfo, async runAgentStep() { if (++n === 1) { throw new ProviderError('P: Internal error (api_error)', { kind: 'server', code: 'api_error', transient: true }); } return { content: 'Hello.', toolCalls: [] }; } };
+	assert.equal((await new AgentRunner(flaky, approver, 10, { retryDelaysMs: [1] }).run([{ role: 'user', content: 'hi' }], params, noopCallbacks())).reason, 'done');
+
+	// 10d. A step's reasoning goes back with it, and the chat's effort goes out with every step.
+	const requests = [];
+	const thinks = { info: provInfo, async runAgentStep(request) {
+		requests.push(request);
+		return requests.length === 1
+			? { content: '', toolCalls: [{ id: 'c', name: 'list_files', args: { path: '.' } }], reasoning: { provider: 'fake', model: 'm', text: 'why' } }
+			: { content: 'Hello.', toolCalls: [] };
+	} };
+	await new AgentRunner(thinks, approver, 10).run([{ role: 'user', content: 'hi' }], { ...params, effort: 'high' }, noopCallbacks());
+	assert.deepEqual(requests.map(r => r.effort), ['high', 'high']);
+	assert.deepEqual(requests[1].messages.find(x => x.toolCalls?.length).reasoning, { provider: 'fake', model: 'm', text: 'why' });
 }
 
 // 11. A first-byte timeout fails fast instead of being re-asked.

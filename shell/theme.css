@@ -561,6 +561,21 @@ input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px;
 .picker.hidden { display: none !important; }
 .model-picker .picker { flex: 1 1 auto; width: 100%; justify-content: space-between; }
 #providerSelectButton { flex: 0 1 200px; }
+#effortSelectButton { flex: 0 0 auto; }
+#approvalSelectButton { flex: 0 0 auto; }
+/* One more picker than fits beside the others in a narrow frame, or with the switch button shown: a second row, not crushed labels. */
+.composer-bar:has(.model-gone:not(.hidden)) { flex-wrap: wrap; }
+.composer-bar:has(.model-gone:not(.hidden)) .composer-actions { margin-left: auto; }
+@media (max-width: 720px) {
+	.composer-bar:has(#effortSelectButton:not(.hidden)) { flex-wrap: wrap; }
+	.composer-bar:has(#effortSelectButton:not(.hidden)) .composer-actions { margin-left: auto; }
+}
+.model-gone {
+	flex: 0 0 auto; max-width: 100%; height: 28px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--warning); background: var(--panel); color: var(--text);
+	font: 500 12px var(--font); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
+}
+.model-gone:hover { background: var(--raised); }
+.model-gone.hidden { display: none; }
 
 /* ============================================================ message actions, empty states, shimmer */
 kbd { font-family: var(--font); }
@@ -593,7 +608,7 @@ kbd { font-family: var(--font); }
 @media (pointer: coarse), (max-width: 520px) {
 	.seg-btn { height: var(--touch); }
 	.seg { padding: 2px; }
-	#refreshModels, .composer-actions .icon-button, .picker, #modelSelect, #providerSelect, .mode-pill, .approval-pill { min-height: var(--touch); }
+	#refreshModels, .composer-actions .icon-button, .picker, .model-gone, #modelSelect, #providerSelect, .mode-pill, .approval-pill { min-height: var(--touch); }
 	.composer-actions .icon-button { min-width: var(--touch); }
 	.get-key, .test-key, .provider-actions .sign-in-code, .provider-accounts > summary, .provider-advanced summary, .provider-accounts .refresh-accounts, .provider-account button { display: inline-flex; align-items: center; min-height: var(--touch); }
 	.save-key, .mini-button, .general-settings .settings-row button { min-height: var(--touch); }

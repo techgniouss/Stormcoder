@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { isEffort } from '../providers/effort';
 import { boundEvents } from './events';
 import { newTurnId } from './store';
 import { ChatMode, HistoryEntry, SessionDeps, SessionMemento, SessionState, SessionWorktree, TranscriptEntry } from './types';
@@ -85,6 +86,7 @@ export interface PersistedSession {
 	readonly mode: ChatMode;
 	readonly provider?: string;
 	readonly model?: string;
+	readonly effort?: string;
 	readonly worktree?: SessionWorktree;
 	readonly running?: StoredRun;
 }
@@ -108,6 +110,7 @@ export function persistedSession(s: SessionState): PersistedSession {
 		mode: s.mode,
 		provider: s.provider,
 		model: s.model,
+		effort: s.effort,
 		worktree: s.worktree,
 		...(s.streaming ? {
 			running: { runId: s.runId ?? '', startedAt: s.runStartedAt, ...(s.pending ? { partial: s.pending } : {}), ...(s.runNotes ? { notes: s.runNotes } : {}) },
@@ -166,6 +169,7 @@ export function restoredSession(s: PersistedSession): SessionState {
 		mode: s.mode,
 		provider: s.provider,
 		model: s.model,
+		effort: isEffort(s.effort) ? s.effort : undefined,
 		worktree: restoredWorktree(s.worktree),
 		streaming: false,
 		pending: null,

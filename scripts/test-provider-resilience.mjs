@@ -118,6 +118,29 @@ const PID = 'mistral'; // a real provider id registered by ProviderRegistry's co
 	assert.equal(shortRetryWaitMs('x: HTTP 429'), Infinity, 'no stated wait');
 }
 
+// Two keys, both briefly rate limited: the shorter wait is sat out once and the request goes
+// through. A single key is not waited for here (the transport already did), nor is a long limit.
+{
+	const { ProviderError } = await import(new URL('../out/providers/errors.js', import.meta.url));
+	const limited = ms => new ProviderError('P: rate limited (HTTP 429)', { kind: 'rate-limit', status: 429, retryAfterMs: ms, transient: true });
+	const attempt = async (keys, waits) => {
+		const registry = new ProviderRegistry(new FakeSecretStorage());
+		await registry.setApiKey(PID, keys[0]);
+		if (keys.length > 1) { await registry.setExtraApiKeys(PID, keys.slice(1)); }
+		const seen = [];
+		const result = await withProviderResilience(registry, PID, 'm', async key => {
+			seen.push(key);
+			if (seen.length <= waits.length) { throw limited(waits[seen.length - 1]); }
+			return 'ok';
+		}).catch(err => err.kind);
+		return [result, seen.length];
+	};
+	assert.deepEqual(await attempt(['a', 'b'], [900, 500]), ['ok', 3]);
+	assert.deepEqual(await attempt(['a', 'b'], [900, 500, 500, 500]), ['rate-limit', 3], 'one wait, not a loop');
+	assert.deepEqual(await attempt(['a'], [500]), ['rate-limit', 1]);
+	assert.deepEqual(await attempt(['a', 'b'], [3_600_000, 3_600_000]), ['rate-limit', 2]);
+}
+
 console.log('All provider-resilience assertions passed.');
 
 Module._load = originalLoad;

@@ -87,7 +87,15 @@ export interface StoredOAuth {
 	readonly accountId?: string;
 	/** Display name supplied by the provider, never a token. */
 	readonly label?: string;
+	/** Set once the issuer refused to renew this session. It stays listed, so the user can see which account to sign in to again. */
+	readonly needsSignIn?: boolean;
 }
+
+/** What a request with a session that can no longer be renewed fails with; "HTTP 401" marks it as a credential failure. */
+const SESSION_ENDED = 'Your web sign-in session expired. Please sign in again (HTTP 401).';
+
+/** How long a session is not renewed again just because a server refused its fresh token. */
+const FORCED_REFRESH_GAP_MS = 60_000;
 
 const OPENROUTER_AUTH_URL = 'https://openrouter.ai/auth';
 const OPENROUTER_KEYS_URL = 'https://openrouter.ai/api/v1/auth/keys';
@@ -244,6 +252,8 @@ export function chatgptAccountId(accessToken: string): string | undefined {
  */
 export class OAuthTokenStore {
 	private readonly refreshing = new Map<string, Promise<string | undefined>>();
+	/** When each session was last renewed because a server refused it, so a server that refuses everything cannot drive a refresh loop. */
+	private readonly forced = new Map<string, number>();
 	private readonly mutations = new Map<string, Promise<unknown>>();
 	private readonly latest = new Map<string, string>();
 
@@ -315,7 +325,8 @@ export class OAuthTokenStore {
 		return this.mutate(id, async () => {
 			const accounts = await this.accounts(id);
 			const existing = accounts.find(a => a.record.access === record.access || a.record.refresh === record.refresh
-				|| (!!record.accountId && a.record.accountId === record.accountId));
+				|| (!!record.accountId && a.record.accountId === record.accountId)
+				|| (!!a.record.needsSignIn && !!record.label && a.record.label === record.label));
 			const slot = existing?.id ?? (accounts.some(a => a.id === 'primary') ? randomUUID() : 'primary');
 			await this.write(id, slot, record);
 			this.latest.set(id, slot);
@@ -338,13 +349,20 @@ export class OAuthTokenStore {
 		});
 	}
 
-	/** Refreshes only the selected account, with single-flight per stable account slot. */
-	async getFreshAccessToken(id: string, slot = 'primary'): Promise<string | undefined> {
+	/**
+	 * Refreshes only the selected account, with single-flight per stable account slot. `rejected` is
+	 * an access token the server just refused: if it is still the stored one it is renewed even though
+	 * its stated expiry has not come (revoked early, or this computer's clock is wrong).
+	 */
+	async getFreshAccessToken(id: string, slot = 'primary', rejected?: string): Promise<string | undefined> {
 		const record = await this.get(id, slot);
 		if (!record) { return undefined; }
+		if (record.needsSignIn) { throw new Error(SESSION_ENDED); }
 		if (record.type === 'openai' && record.accountId) { cacheChatGptAccountId(record.access, record.accountId); }
-		if (record.expires - EXPIRY_SLACK_MS > Date.now()) { return record.access; }
 		const key = id + ':' + slot;
+		const force = rejected !== undefined && rejected === record.access && Date.now() - (this.forced.get(key) ?? 0) > FORCED_REFRESH_GAP_MS;
+		if (force) { this.forced.set(key, Date.now()); }
+		if (!force && !this.refreshing.has(key) && record.expires - EXPIRY_SLACK_MS > Date.now()) { return record.access; }
 		let inflight = this.refreshing.get(key);
 		if (!inflight) {
 			inflight = this.refreshRecord(id, slot, record).finally(() => this.refreshing.delete(key));
@@ -377,8 +395,8 @@ export class OAuthTokenStore {
 				return current.access;
 			}
 			if (refreshed === 'invalid') {
-				await this.write(id, slot);
-				throw new Error('Your web sign-in session expired. Please sign in again (HTTP 401).');
+				await this.write(id, slot, { ...current, needsSignIn: true });
+				throw new Error(SESSION_ENDED);
 			}
 			const next = { ...refreshed, accountId: refreshed.accountId ?? current.accountId, label: refreshed.label ?? current.label };
 			await this.write(id, slot, next);
@@ -388,17 +406,19 @@ export class OAuthTokenStore {
 	}
 }
 
+/** OAuth error codes that mean the refresh token itself is dead; anything else may pass. */
+const DEAD_REFRESH_TOKEN = /^(?:invalid_grant|invalid_token|expired_token|token_expired|refresh_token_(?:expired|reused|invalidated|revoked)|access_denied|unauthorized_client)$/;
+
 /**
- * True when a token endpoint response means the refresh token is dead: 401/403, or a
- * 400 whose body says `invalid_grant`. Any other 400 is treated as a transient error.
+ * True when a token endpoint says the refresh token is dead: a 400, 401 or 403 whose JSON body
+ * names one of the OAuth errors for that, or a bare 401. A 403 or 400 without one is treated as
+ * temporary: on a company network it is usually a proxy's own page, and ending the sign-in over
+ * it cost the user their login.
  */
 export function isRefreshRejected(status: number, json: any): boolean {
-	if (status === 401 || status === 403) {
-		return true;
-	}
-	if (status === 400) {
-		const error = typeof json?.error === 'string' ? json.error : typeof json?.error?.type === 'string' ? json.error.type : typeof json?.error?.code === 'string' ? json.error.code : '';
-		return error === 'invalid_grant';
+	const code = [json?.error, json?.error?.code, json?.error?.type, json?.code].find(v => typeof v === 'string');
+	if (status === 400 || status === 401 || status === 403) {
+		return code ? DEAD_REFRESH_TOKEN.test(code) : status === 401 && !json?.notJson;
 	}
 	return false;
 }
@@ -412,7 +432,7 @@ async function postJson(url: string, body: Record<string, unknown>): Promise<{ s
 		body: JSON.stringify(body),
 		signal: AbortSignal.timeout(AUTH_REQUEST_TIMEOUT_MS),
 	});
-	return { status: response.status, json: await response.json().catch(() => ({})) };
+	return { status: response.status, json: await response.json().catch(() => ({ notJson: true })) };
 }
 
 async function postForm(url: string, body: Record<string, string>): Promise<{ status: number; json: any }> {
@@ -422,7 +442,7 @@ async function postForm(url: string, body: Record<string, string>): Promise<{ st
 		body: new URLSearchParams(body).toString(),
 		signal: AbortSignal.timeout(AUTH_REQUEST_TIMEOUT_MS),
 	});
-	return { status: response.status, json: await response.json().catch(() => ({})) };
+	return { status: response.status, json: await response.json().catch(() => ({ notJson: true })) };
 }
 
 function toRecord(type: StoredOAuth['type'], json: any, accountId?: string): StoredOAuth {
@@ -600,21 +620,13 @@ function waitForOAuthCallback(label: string, authorize: (redirectUri: string) =>
 	});
 }
 
-export interface OpenAISignInResult {
-	/** How the session will authenticate: a real API key, or ChatGPT subscription tokens. */
-	readonly mode: 'apiKey' | 'chatgpt';
-	/** Present when the account had API access and a key could be minted. */
-	readonly apiKey?: string;
-}
-
 /**
  * Runs the ChatGPT account sign-in: starts a one-shot localhost callback server (the
  * redirect URI registered for OpenAI's public CLI client is fixed to port 1455),
- * opens the browser, and exchanges the returned code. If the account has API access,
- * an API key is minted via token exchange and returned; otherwise the subscription
- * tokens are stored for the ChatGPT backend. Returns undefined when cancelled.
+ * opens the browser, exchanges the returned code, and stores the subscription tokens for
+ * the ChatGPT backend. Returns false when cancelled.
  */
-export async function signInOpenAI(store: OAuthTokenStore): Promise<OpenAISignInResult | undefined> {
+export async function signInOpenAI(store: OAuthTokenStore): Promise<boolean> {
 	const pkce = createPkce();
 	const state = base64url(randomBytes(16));
 	const url = new URL(`${OPENAI_ISSUER}/oauth/authorize`);
@@ -631,7 +643,7 @@ export async function signInOpenAI(store: OAuthTokenStore): Promise<OpenAISignIn
 
 	const code = await waitForOpenAICallback(url.toString(), state);
 	if (!code) {
-		return undefined;
+		return false;
 	}
 
 	const { status, json } = await postForm(OPENAI_TOKEN_URL, {
@@ -647,29 +659,11 @@ export async function signInOpenAI(store: OAuthTokenStore): Promise<OpenAISignIn
 	const accountId = deriveChatGptAccountId(json.id_token);
 	cacheChatGptAccountId(json.access_token, accountId);
 
-	// Accounts with API access can mint a normal API key from the id token; that is
-	// the most compatible path (works with every OpenAI endpoint). Subscription-only
-	// accounts fall back to the ChatGPT backend using the OAuth access token.
-	if (typeof json.id_token === 'string') {
-		try {
-			const exchanged = await postForm(OPENAI_TOKEN_URL, {
-				grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
-				client_id: OPENAI_CLIENT_ID,
-				requested_token: 'openai-api-key',
-				subject_token: json.id_token,
-				subject_token_type: 'urn:ietf:params:oauth:token-type:id_token',
-			});
-			const key = exchanged.json?.access_token;
-			if (typeof key === 'string' && key.startsWith('sk-')) {
-				return { mode: 'apiKey', apiKey: key };
-			}
-		} catch {
-			// No API org / exchange unavailable: use the subscription path below.
-		}
-	}
-
+	// Signing in with ChatGPT means using the ChatGPT plan. This used to try to mint an API key
+	// first, and an account that also has an API organisation was moved to pay-per-use billing
+	// without a word. Someone who wants that pastes an API key.
 	await store.add('openai', toRecord('openai', json, accountId));
-	return { mode: 'chatgpt' };
+	return true;
 }
 
 /**

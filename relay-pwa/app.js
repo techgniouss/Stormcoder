@@ -1127,7 +1127,7 @@ function sendControl(frame) {
  * instead of silently letting the phone send a message the relay's own policy would reject.
  */
 const REMOTE_ALLOWED = [
-	'ready', 'send', 'promptResponse', 'stop', 'stopAll', 'setProvider', 'setModel', 'listModels',
+	'ready', 'send', 'promptResponse', 'stop', 'stopAll', 'setProvider', 'setModel', 'setEffort', 'listModels',
 	'listSkills', 'setSkill', 'toggleSkill', 'listMcp', 'enhancePrompt', 'steer', 'createSession',
 	'switchSession', 'closeSession', 'clearSession', 'restoreSession', 'setMode', 'setQueue',
 	'sync', 'fetchTranscript', 'undoRun', 'slash', 'attachActive', 'attachImage',

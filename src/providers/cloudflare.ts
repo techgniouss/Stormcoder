@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { OpenAICompatibleProvider } from './openaiCompatible';
-import { ModelEntry, ProviderInfo, apiFetch, describeHttpError } from './types';
+import { ModelEntry, ProviderInfo, apiFetch, httpError } from './types';
 
 /**
  * Stands in for the Cloudflare account id inside the default base URL. Cloudflare is the
@@ -88,7 +88,7 @@ export class CloudflareProvider extends OpenAICompatibleProvider {
 		const url = `${root}/models/search?task=Text+Generation&per_page=200&hide_experimental=false`;
 		const response = await apiFetch(url, { method: 'GET', headers: this.authHeaders(apiKey) }, signal);
 		if (!response.ok) {
-			throw new Error(await describeHttpError(this.info.label, response));
+			throw await httpError(this.info.label, response);
 		}
 		const json = await response.json();
 		const raw: unknown[] = Array.isArray(json?.result) ? json.result : [];

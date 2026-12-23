@@ -5,7 +5,7 @@
 
 import {
 	AgentRequest, AgentStep, ChatMessage, ChatProvider, ChatRequest, FinishReason, ModelEntry, ProviderInfo,
-	RetryInfo, STREAM_FETCH_OPTS, StreamChatResult, ToolCall, apiFetch, describeHttpError, isAbortError, retryNotice,
+	RetryInfo, STREAM_FETCH_OPTS, StreamChatResult, ToolCall, apiFetch, httpError, isAbortError, retryNotice,
 } from './types';
 import { takesDefaultSamplingOnly } from './openaiCompatible';
 
@@ -118,7 +118,7 @@ export class AntigravityProvider implements ChatProvider {
 			const ids = Object.keys(catalog).filter(id => catalog[id] && typeof catalog[id] === 'object');
 			return (ids.length ? ids : this.info.suggestedModels).sort((a, b) => a.localeCompare(b)).map(id => ({ id }));
 		}
-		throw new Error(await describeHttpError(this.info.label, lastResponse!));
+		throw await httpError(this.info.label, lastResponse!);
 	}
 }
 
@@ -467,5 +467,5 @@ async function generateContent(
 		}
 		break;
 	}
-	throw new Error(await describeHttpError('Google Antigravity', lastResponse!));
+	throw await httpError('Google Antigravity', lastResponse!);
 }

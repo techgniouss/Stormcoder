@@ -145,17 +145,10 @@ export class WebAuthManager implements vscode.UriHandler {
 			await this.registry.addApiKey(providerId, key, 'OpenRouter account');
 			return true;
 		}
-		const result = await signInOpenAI(this.registry.oauth);
-		if (!result) {
+		if (!await signInOpenAI(this.registry.oauth)) {
 			return false;
 		}
-		if (result.mode === 'apiKey' && result.apiKey) {
-			// The account has API access: a real key was minted, which works with
-			// every OpenAI endpoint. Store it like a pasted key.
-			await this.registry.addApiKey(providerId, result.apiKey, 'ChatGPT account');
-		} else {
-			await this.registry.adoptOAuth(providerId);
-		}
+		await this.registry.adoptOAuth(providerId);
 		return true;
 	}
 }

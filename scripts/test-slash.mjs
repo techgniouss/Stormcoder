@@ -29,6 +29,7 @@ function makeEffects(skillsSnapshot) {
 		compare: prompt => calls.push({ fn: 'compare', prompt }),
 		memory: args => calls.push({ fn: 'memory', args }),
 		undoRun: () => calls.push({ fn: 'undoRun' }),
+		effort: args => calls.push({ fn: 'effort', args }),
 		listSkills: () => skillsSnapshot ?? { skills: [], active: [] },
 	};
 	return { effects, calls };
@@ -50,6 +51,13 @@ const CLIENT_ONLY_COMMANDS = new Set(['history', 'enhance']);
 	assert.deepStrictEqual(parseSlash('/help'), { cmd: 'help', rest: '' });
 	assert.strictEqual(parseSlash('not a command'), undefined);
 	assert.strictEqual(parseSlash(''), undefined);
+}
+
+// /effort passes its argument on, from the desktop and from a phone alike.
+for (const remote of [false, true]) {
+	const { effects, calls } = makeEffects();
+	assert.deepStrictEqual(runSlash('/effort high', effects, remote), { handled: true });
+	assert.deepStrictEqual(calls, [{ fn: 'effort', args: 'high' }]);
 }
 
 // 2. Catalog ⇄ dispatcher parity: every SLASH_COMMANDS entry not in CLIENT_ONLY_COMMANDS is

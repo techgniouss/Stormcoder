@@ -167,12 +167,17 @@ function* repairs(text: string, truncated: boolean): Generator<string> {
 	if (keyed !== slashes) {
 		yield keyed;
 	}
-	const literals = keyed
-		.replace(/(^|[[{,:]\s*)True(\s*[,}\]]|$)/g, '$1true$2')
-		.replace(/(^|[[{,:]\s*)False(\s*[,}\]]|$)/g, '$1false$2')
-		.replace(/(^|[[{,:]\s*)(None|NaN|undefined)(\s*[,}\]]|$)/g, '$1null$3');
-	const commas = literals.replace(/,\s*([}\]])/g, '$1');
-	if (commas !== body) {
+	// Both rewrites touch only what is outside the strings: `None` or `, ]` inside a `content`
+	// argument is somebody's Python, and rewriting it would change the file being written.
+	const trimmed = outsideStrings(keyed, text => text.replace(/,\s*([}\]])/g, '$1'));
+	if (trimmed !== keyed) {
+		yield trimmed;
+	}
+	const commas = outsideStrings(trimmed, text => text
+		.replace(/\bTrue\b/g, 'true')
+		.replace(/\bFalse\b/g, 'false')
+		.replace(/\b(?:None|NaN|undefined)\b/g, 'null'));
+	if (commas !== trimmed) {
 		yield commas;
 	}
 	// Never complete arguments of a step the backend cut off at the token limit: the missing
@@ -275,6 +280,12 @@ function fixInvalidEscapes(text: string): string {
 		}
 	}
 	return out;
+}
+
+/** Applies `rewrite` to the stretches of `text` that lie outside double-quoted strings, and to nothing else. */
+function outsideStrings(text: string, rewrite: (outside: string) => string): string {
+	// An unterminated string runs to the end, so its content is left alone too.
+	return text.split(/("(?:[^"\\]|\\[\s\S])*(?:"|$))/).map((part, i) => i % 2 ? part : rewrite(part)).join('');
 }
 
 /** Quotes object keys written bare (`{path: "a.ts"}`), the JavaScript habit; strings are untouched. */
@@ -404,10 +415,10 @@ interface TextCall {
 
 /**
  * Wrapper syntaxes models emit when they mean to call a tool but the request never became
- * a real `tool_calls` entry: Hermes/Qwen `<tool_call>`, Llama `<function=name>`, and the
- * generic `<function_call>` / `<invoke>` forms. A match here is unambiguous, so the tool
- * name is accepted even if it is not one of ours — the tool layer's "there is no tool
- * called X, here are the ones you have" is a better answer than silently ignoring it.
+ * a real `tool_calls` entry: Hermes/Qwen/GLM `<tool_call>` and the generic `<function_call>`
+ * forms. A match here is unambiguous, so the tool name is accepted even if it is not one of
+ * ours — the tool layer's "there is no tool called X, here are the ones you have" is a better
+ * answer than silently ignoring it.
  */
 const WRAPPERS: RegExp[] = [
 	/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g,
@@ -415,8 +426,78 @@ const WRAPPERS: RegExp[] = [
 	/<\|tool_call\|>\s*([\s\S]*?)\s*(?:<\|\/tool_call\|>|$)/g,
 ];
 
-/** Llama 3.1's form, where the name is in the tag and the body is bare arguments. */
-const NAMED_WRAPPER = /<function=([a-zA-Z0-9_]+)>\s*([\s\S]*?)\s*<\/function>/g;
+/**
+ * Forms that carry the tool's name outside the arguments: Llama 3.1 and Qwen3-Coder
+ * `<function=name>`, the `<invoke name="…">` form, and Kimi's
+ * `<|tool_call_begin|>functions.name:0<|tool_call_argument_begin|>{…}<|tool_call_end|>`.
+ */
+const NAMED_WRAPPERS: RegExp[] = [
+	/<function=([a-zA-Z0-9_.-]+)>\s*([\s\S]*?)\s*<\/function>/g,
+	/<(?:[a-z]+:)?invoke\s+name=["']([a-zA-Z0-9_.-]+)["']\s*>\s*([\s\S]*?)\s*<\/(?:[a-z]+:)?invoke>/g,
+	/<\|tool_call_begin\|>\s*(?:functions\.)?([a-zA-Z0-9_.-]+?)(?::\d+)?\s*<\|tool_call_argument_begin\|>\s*([\s\S]*?)\s*<\|tool_call_end\|>/g,
+];
+
+/** The bare container tags around {@link NAMED_WRAPPERS}; removed with the calls they held. */
+const CONTAINER_TAGS = /<\/?(?:[a-z]+:)?(?:tool_calls?|function_calls?)>|<\|tool_calls_section_(?:begin|end)\|>/g;
+
+/** Any opening marker of the wrapper forms, complete or not: proof that a call was meant. */
+const CALL_MARKER = /<tool_call>|<function_call>|<\|tool_call(?:_begin)?\|>|<function=[a-zA-Z0-9_.-]+>|<(?:[a-z]+:)?invoke\s+name=/;
+
+/** One argument written as a tag: `<parameter=x>…`, `<parameter name="x">…`, or GLM's key/value pair. */
+const TAG_ARGS: RegExp[] = [
+	/<parameter=([a-zA-Z0-9_.-]+)>([\s\S]*?)<\/parameter>/g,
+	/<(?:[a-z]+:)?parameter\s+name=["']([a-zA-Z0-9_.-]+)["'][^>]*>([\s\S]*?)<\/(?:[a-z]+:)?parameter>/g,
+	/<arg_key>\s*([\s\S]*?)\s*<\/arg_key>\s*<arg_value>([\s\S]*?)<\/arg_value>/g,
+];
+
+/** The JSON types a tool declares for its arguments, by name. */
+export type ArgTypes = Record<string, string | undefined>;
+
+/**
+ * Reads arguments written as tags. The values are plain text, so one becomes a number, boolean,
+ * array or object only where the tool's schema asks for it: `<parameter name="content">123` is
+ * the text "123". Undefined when the body holds no such tag.
+ */
+function parseTagArgs(body: string, types: ArgTypes = {}): Record<string, unknown> | undefined {
+	for (const pattern of TAG_ARGS) {
+		const args: Record<string, unknown> = {};
+		let any = false;
+		pattern.lastIndex = 0;
+		for (let m = pattern.exec(body); m; m = pattern.exec(body)) {
+			any = true;
+			// Models put the value on its own lines; exactly one line break each side is theirs.
+			const value = m[2].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+			args[m[1].trim()] = coerceArg(value, types[m[1].trim()]);
+		}
+		if (any) {
+			return args;
+		}
+	}
+	return undefined;
+}
+
+/** A tag's text as the type the schema declares, or as text when it does not fit it. */
+function coerceArg(value: string, type: string | undefined): unknown {
+	if (!type || type === 'string') {
+		return value;
+	}
+	const text = value.trim();
+	if (type === 'boolean') {
+		return /^true$/i.test(text) ? true : /^false$/i.test(text) ? false : value;
+	}
+	try {
+		const parsed: unknown = JSON.parse(text);
+		const actual = Array.isArray(parsed) ? 'array' : typeof parsed;
+		return actual === type || (type === 'integer' && actual === 'number') ? parsed : value;
+	} catch {
+		return value;
+	}
+}
+
+/** The name and arguments of a named wrapper's body: tags, JSON, or nothing at all. */
+function namedArgs(body: string, types: ArgTypes | undefined): Record<string, unknown> {
+	return parseTagArgs(body, types) ?? parseToolArgs(body);
+}
 
 /** A fenced `{"name": …, "arguments": …}` block. The fence delimits it, so a regex suffices. */
 const FENCED_CALL = /```(?:json|tool_call|tool_code)?\s*\n?(\{[\s\S]*?\})\s*\n?```/g;
@@ -443,8 +524,9 @@ const BARE_CALL_START = /\{\s*"(?:name|tool|tool_name|function)"\s*:/g;
  * in legitimate answers about JSON, so they are accepted only when the name is a tool that
  * really exists this run.
  */
-export function extractTextToolCalls(content: string, known: ReadonlySet<string>): { calls: ToolCall[]; text: string; unparsed?: number } {
-	if (!content.includes('{') && !content.includes('<function=')) {
+export function extractTextToolCalls(content: string, known: ReadonlySet<string>, schema?: (tool: string) => ArgTypes | undefined): { calls: ToolCall[]; text: string; unparsed?: number } {
+	const marked = CALL_MARKER.test(content);
+	if (!marked && !content.includes('{')) {
 		return { calls: [], text: content };
 	}
 	const found: TextCall[] = [];
@@ -455,7 +537,11 @@ export function extractTextToolCalls(content: string, known: ReadonlySet<string>
 	for (const pattern of WRAPPERS) {
 		pattern.lastIndex = 0;
 		for (let m = pattern.exec(content); m; m = pattern.exec(content)) {
-			const call = toCall(m[1]);
+			if (hasNamedCall(m[1])) {
+				// The named form inside (Qwen3-Coder) is found on its own below, one per call.
+				continue;
+			}
+			const call = glmCall(m[1], schema) ?? toCall(m[1]);
 			if (call) {
 				found.push({ call, start: m.index, end: m.index + m[0].length });
 			} else {
@@ -463,13 +549,19 @@ export function extractTextToolCalls(content: string, known: ReadonlySet<string>
 			}
 		}
 	}
-	NAMED_WRAPPER.lastIndex = 0;
-	for (let m = NAMED_WRAPPER.exec(content); m; m = NAMED_WRAPPER.exec(content)) {
-		found.push({
-			call: { id: '', name: m[1], args: parseToolArgs(m[2]) },
-			start: m.index,
-			end: m.index + m[0].length,
-		});
+	for (const pattern of NAMED_WRAPPERS) {
+		pattern.lastIndex = 0;
+		for (let m = pattern.exec(content); m; m = pattern.exec(content)) {
+			// `<invoke name=…>` is also ordinary XML in some build files, so it must name a real tool.
+			if (/invoke/.test(m[0].slice(0, 40)) && !m[0].startsWith('<function=') && !known.has(m[1])) {
+				continue;
+			}
+			found.push({
+				call: { id: '', name: m[1], args: namedArgs(m[2], schema?.(m[1])) },
+				start: m.index,
+				end: m.index + m[0].length,
+			});
+		}
 	}
 	FENCED_CALL.lastIndex = 0;
 	for (let m = FENCED_CALL.exec(content); m; m = FENCED_CALL.exec(content)) {
@@ -490,6 +582,9 @@ export function extractTextToolCalls(content: string, known: ReadonlySet<string>
 		}
 	}
 	if (!found.length) {
+		// An opening tag that never closed is an attempted call too, unless it is quoted as code
+		// in an answer about the format.
+		unparsed ||= CALL_MARKER.test(content.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, '')) ? 1 : 0;
 		return unparsed ? { calls: [], text: content, unparsed } : { calls: [], text: content };
 	}
 
@@ -514,8 +609,23 @@ export function extractTextToolCalls(content: string, known: ReadonlySet<string>
 	text += content.slice(at);
 	return {
 		calls: kept.map((entry, i) => ({ ...entry.call, id: entry.call.id || `text_call_${i}` })),
-		text: text.trim(),
+		text: (marked ? text.replace(CONTAINER_TAGS, '') : text).trim(),
 	};
+}
+
+/** Whether a wrapper's body holds one of the {@link NAMED_WRAPPERS} forms. */
+function hasNamedCall(body: string): boolean {
+	return NAMED_WRAPPERS.some(pattern => { pattern.lastIndex = 0; return pattern.test(body); });
+}
+
+/** GLM's body: the bare tool name on the first line, then `<arg_key>`/`<arg_value>` pairs. */
+function glmCall(body: string, schema?: (tool: string) => ArgTypes | undefined): ToolCall | undefined {
+	const m = /^([a-zA-Z0-9_.-]+)\s*(<arg_key>[\s\S]*)?$/.exec(body.trim());
+	if (!m) {
+		return undefined;
+	}
+	const args = m[2] ? parseTagArgs(m[2], schema?.(m[1])) : {};
+	return args && { id: '', name: m[1], args };
 }
 
 /** Reads a `{name, arguments}` object into a {@link ToolCall}, or undefined if it isn't one. */

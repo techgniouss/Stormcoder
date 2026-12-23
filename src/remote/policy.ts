@@ -39,6 +39,7 @@ export const REMOTE_ALLOWED: readonly string[] = [
 	'stopAll',
 	'setProvider',
 	'setModel',
+	'setEffort',
 	'listModels',
 	'listSkills',
 	'setSkill',
