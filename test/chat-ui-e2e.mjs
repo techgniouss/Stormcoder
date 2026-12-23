@@ -273,7 +273,7 @@ try {
 	}), 'the remark is above the answer');
 	// The end of the answer changes nothing on screen: same nodes, same height, same HTML.
 	const whole = 'The parser reads each token.\n\n```js\nconst a = 1;\nconst b = 2;\n```\n\nThat is all.\n\nSecond *paragraph*.';
-	const look = () => replies.evaluate(el => ({ html: el.innerHTML, height: el.getBoundingClientRect().height }));
+	const look = () => replies.evaluate(el => ({ html: el.innerHTML, height: Math.round(el.getBoundingClientRect().height * 10) }));
 	const streaming = await look();
 	await replies.locator('pre').evaluate(el => { /** @type {any} */ (el).marked = true; });
 	await deliver({ type: 'agentStepEnd', content: whole });

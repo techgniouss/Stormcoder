@@ -174,7 +174,6 @@
 			panel.innerHTML = '';
 			return;
 		}
-		const mark = s => s === 'completed' ? '●' : s === 'in_progress' ? '◐' : '○';
 		const said = s => s === 'completed' ? 'Done' : s === 'in_progress' ? 'In progress' : 'To do';
 		const statuses = items.map(t => TODO_STATUSES.includes(t.status) ? t.status : 'pending');
 		const done = statuses.filter(s => s === 'completed').length;
@@ -186,7 +185,7 @@
 		if (todoToggled !== cur().id) { todoToggled = ''; }
 		panel.innerHTML = `<details${open ? ' open' : ''}><summary class="todo-title"><span class="todo-count">${done} of ${items.length}</span>`
 			+ `<span class="todo-now">${escapeHtml(finished ? 'All done' : now ? now.content : 'Tasks')}</span></summary><ul class="todo-list">`
-			+ items.map((t, i) => `<li class="todo-item todo-${statuses[i]}"><span class="todo-icon" aria-hidden="true">${mark(statuses[i])}</span><span class="sr-only">${said(statuses[i])}: </span><span>${escapeHtml(t.content)}</span></li>`).join('')
+			+ items.map((t, i) => `<li class="todo-item todo-${statuses[i]}"><span class="todo-icon" aria-hidden="true"></span><span class="sr-only">${said(statuses[i])}: </span><span>${escapeHtml(t.content)}</span></li>`).join('')
 			+ '</ul></details>';
 		panel.classList.remove('hidden');
 	}
@@ -1671,7 +1670,7 @@
 		change.addEventListener('click', () => {
 			bar.remove();
 			els.input.placeholder = 'What should change in the plan?';
-			els.input.focus();
+			els.input.focus({ preventScroll: true });
 		});
 		bar.append(build, change);
 		addToTranscript(bar);
@@ -1707,11 +1706,13 @@
 	let lastScroll = { top: 0, height: 0 };
 	els.messages.addEventListener('scroll', () => {
 		const m = els.messages;
-		const near = m.scrollHeight - m.scrollTop - m.clientHeight <= FOLLOW_SLACK;
+		const gap = m.scrollHeight - m.scrollTop - m.clientHeight;
 		// Any move up is the reader leaving, however small; content that got shorter is not a move.
 		const up = m.scrollTop < lastScroll.top - 1 && m.scrollHeight >= lastScroll.height;
+		const down = m.scrollTop > lastScroll.top + 1;
 		lastScroll = { top: m.scrollTop, height: m.scrollHeight };
-		if (up) { followOutput = false; } else if (near) { followOutput = true; } else { followOutput = false; }
+		// Coming back needs a move down (or the very end): an event without a move changes nothing.
+		if (up || gap > FOLLOW_SLACK) { followOutput = false; } else if (down || gap <= 2) { followOutput = true; }
 		if (followOutput) { jumpEl.classList.add('hidden'); }
 	}, { passive: true });
 	els.messages.addEventListener('wheel', e => {
@@ -1731,6 +1732,7 @@
 			return;
 		}
 		els.messages.scrollTop = els.messages.scrollHeight;
+		lastScroll = { top: els.messages.scrollTop, height: els.messages.scrollHeight };
 		followOutput = true;
 		jumpEl.classList.add('hidden');
 	}
@@ -1763,7 +1765,7 @@
 		},
 		// A card blocks the run on the user, so it is brought into view even mid-scroll.
 		scroll: () => scrollToBottom(true),
-		focusComposer: () => els.input.focus(),
+		focusComposer: () => els.input.focus({ preventScroll: true }),
 		// Only when nothing is in use: the user may be in the middle of a word somewhere.
 		mayTakeFocus: () => !document.activeElement || document.activeElement === document.body,
 		modKey: /Mac|iPhone|iPad/.test(navigator.platform) ? 'Cmd' : 'Ctrl',
@@ -3495,7 +3497,7 @@
 		if (s && s.queue.length) { s.queuePaused = true; renderQueueChips(); }
 		vscode.postMessage({ type: 'stop', sessionId: activeSessionId });
 		// Stop goes away with the run; without this, focus would fall off the page with it.
-		els.input.focus();
+		els.input.focus({ preventScroll: true });
 	}
 
 	function renderQueueChips() {
@@ -4922,7 +4924,7 @@
 
 	els.micButton.addEventListener('click', () => { if (dictation) { stopDictation(false); } else { void startDictation(); } });
 	document.addEventListener('keydown', e => { if (e.key === 'Escape' && dictation) { e.preventDefault(); stopDictation(true); } }, true);
-	els.sendButton.addEventListener('click', () => { send(); els.input.focus(); });
+	els.sendButton.addEventListener('click', () => { send(); els.input.focus({ preventScroll: true }); });
 	els.stopButton.addEventListener('click', stopActiveRun);
 	els.input.addEventListener('input', () => { autoSize(); updateSlashMenu(); updateMentionMenu(); });
 	els.input.addEventListener('click', updateMentionMenu);
@@ -5023,7 +5025,7 @@
 		if (at instanceof HTMLInputElement && at.closest('.prompt-card')) {
 			// Writing in a card: Esc only leaves its box.
 			e.preventDefault();
-			els.input.focus();
+			els.input.focus({ preventScroll: true });
 			return;
 		}
 		if (prompts.key(activeSessionId, 'deny')) { e.preventDefault(); return; }
