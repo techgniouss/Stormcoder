@@ -5,7 +5,7 @@
 
 import { isEffort } from '../providers/effort';
 import { boundEvents } from './events';
-import { newTurnId } from './store';
+import { modelText, newTurnId } from './store';
 import { ChatMode, HistoryEntry, SessionDeps, SessionMemento, SessionState, SessionWorktree, TranscriptEntry } from './types';
 
 /** Workspace-state key all chats used to be saved under together; read once to move them to files of their own (see `chatFiles.ts`). */
@@ -38,7 +38,7 @@ export function messagesForState(
 	const out: TranscriptEntry[] = [];
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const m = messages[i];
-		if (!m.images?.length) {
+		if (!Array.isArray(m.images) || !m.images.length) {
 			out.push(m);
 			continue;
 		}
@@ -125,7 +125,21 @@ export const INTERRUPTED_NOTICE = 'This run was interrupted: Stormcoder closed b
 export function restoredMessages(messages: unknown): TranscriptEntry[] {
 	return (Array.isArray(messages) ? messages as unknown[] : [])
 		.filter((m): m is TranscriptEntry => !!m && typeof m === 'object' && typeof (m as { content?: unknown }).content === 'string')
-		.map(m => typeof m.id === 'string' && m.id ? m : { ...m, id: newTurnId() });
+		.map(m => {
+			// Damaged pictures would fail every later save, of all chats.
+			const pictures = m.images === undefined || (Array.isArray(m.images) && m.images.every(i => typeof i?.data === 'string'));
+			const entry = pictures ? m : { ...withoutImages(m), ...(Array.isArray(m.images) ? { images: m.images.filter(i => typeof i?.data === 'string') } : {}) };
+			return typeof entry.id === 'string' && entry.id ? entry : { ...entry, id: newTurnId() };
+		});
+}
+
+/** A saved chat's summary and how many of its turns that stands for: never more than there are, or the next message would be taken for summarized too. */
+export function restoredCompaction(s: { readonly compactSummary?: string; readonly compactedUpTo?: number }, messages: readonly TranscriptEntry[]): { compactSummary?: string; compactedUpTo?: number } {
+	const upTo = Number.isInteger(s.compactedUpTo) && s.compactedUpTo! > 0 ? s.compactedUpTo! : 0;
+	return {
+		compactSummary: typeof s.compactSummary === 'string' ? s.compactSummary : undefined,
+		compactedUpTo: upTo ? Math.min(upTo, messages.filter(m => modelText(m) !== undefined).length) : s.compactedUpTo === 0 ? 0 : undefined,
+	};
 }
 
 /**
@@ -164,8 +178,7 @@ export function restoredSession(s: PersistedSession): SessionState {
 		title: typeof s.title === 'string' ? s.title : '',
 		messages,
 		queue: Array.isArray(s.queue) ? s.queue.filter(q => typeof q === 'string') : [],
-		compactSummary: s.compactSummary,
-		compactedUpTo: s.compactedUpTo,
+		...restoredCompaction(s, messages),
 		mode: s.mode,
 		provider: s.provider,
 		model: s.model,

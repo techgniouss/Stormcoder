@@ -2218,6 +2218,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				if (message.historyId && this.sessionStore.deleteHistory(message.historyId)) {
 					this.forgetEngineChat(message.historyId);
 					this.dropCheckpoints(message.historyId, true);
+					this.chatFiles.forgetOld(message.historyId);
 					this.persistSessionState();
 					this.cleanPages();
 					this.postHistory();

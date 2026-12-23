@@ -35,7 +35,7 @@ const INTERRUPTED_NOTE: Record<NonNullable<TranscriptEntry['interrupted']>, stri
 };
 
 /** One entry as the model gets it: its text, or undefined when the model never sees it (a notice, a tool card, a step with no words). */
-function modelText(m: TranscriptEntry): string | undefined {
+export function modelText(m: TranscriptEntry): string | undefined {
 	if (m.kind) {
 		return undefined;
 	}

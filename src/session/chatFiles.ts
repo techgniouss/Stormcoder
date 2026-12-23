@@ -7,7 +7,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { FileOps, readJson, writeFileAtomic } from './jsonFile';
-import { PersistedSession, persistedSession, restoredMessages, restoredSession, restoredWorktree } from './persistence';
+import { PersistedSession, persistedSession, restoredCompaction, restoredMessages, restoredSession, restoredWorktree } from './persistence';
 import { HistoryEntry, SessionState } from './types';
 
 /**
@@ -22,6 +22,8 @@ import { HistoryEntry, SessionState } from './types';
 
 const INDEX = 'index.json';
 const VERSION = 1;
+/** The copy {@link ChatFiles.keepOldState} makes. */
+const OLD_STATE = 'chats-before-upgrade.json';
 
 /** One chat's file. */
 interface StoredChat extends PersistedSession {
@@ -154,7 +156,7 @@ export class ChatFiles {
 		const messages = chat.running ? restoredSession(chat).messages : restoredMessages(chat.messages);
 		return {
 			...listed(chat), messages,
-			compactSummary: chat.compactSummary, compactedUpTo: chat.compactedUpTo,
+			...restoredCompaction(chat, messages),
 			provider: chat.provider, model: chat.model, worktree: restoredWorktree(chat.worktree),
 		};
 	}
@@ -228,9 +230,43 @@ export class ChatFiles {
 
 	/** Keeps what an older build had saved, untouched, beside the chat files it was moved into. */
 	keepOldState(state: unknown): void {
-		const file = path.join(this.dir, 'chats-before-upgrade.json');
+		const file = path.join(this.dir, OLD_STATE);
 		if (!fs.existsSync(file)) {
 			writeFileAtomic(file, JSON.stringify(state), this.ops);
+		}
+	}
+
+	/** Takes a chat the user deleted out of that copy too, and the copy away once no chat is left in it. */
+	forgetOld(id: string): void {
+		const file = path.join(this.dir, OLD_STATE);
+		const read = readJson(file, this.ops, 200);
+		if (read.status === 'missing') {
+			return;
+		}
+		try {
+			if (read.status !== 'ok') {
+				throw new Error(read.error);
+			}
+			const state = read.value as { sessions?: { sessions?: unknown; history?: unknown } | null; history?: unknown } | null;
+			let found = false;
+			let left = 0;
+			const without = (list: unknown): unknown => {
+				if (!Array.isArray(list)) {
+					return list;
+				}
+				const kept = list.filter(chat => (chat as { id?: unknown } | null)?.id !== id);
+				found ||= kept.length < list.length;
+				left += kept.length;
+				return kept;
+			};
+			const next = { ...state, sessions: state?.sessions && { ...state.sessions, sessions: without(state.sessions.sessions), history: without(state.sessions.history) }, history: without(state?.history) };
+			if (found && left) {
+				writeFileAtomic(file, JSON.stringify(next), this.ops);
+			} else if (found) {
+				fs.rmSync(file, { force: true });
+			}
+		} catch (err) {
+			this.log(`the deleted chat could not be taken out of ${OLD_STATE}: ${String(err)}`);
 		}
 	}
 

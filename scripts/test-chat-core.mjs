@@ -668,12 +668,69 @@ test('chats of an older version move to files of their own once, and a deleted o
 	app.post({ type: 'pinHistory', historyId: 'sold1', pinned: true });
 	app.post({ type: 'deleteHistory', historyId: 'sold2' });
 	await app.wait(m => m.type === 'history' && m.history.length === 1);
+	const copy = JSON.parse(fs.readFileSync(path.join(dir, 'chats-before-upgrade.json'), 'utf8'));
+	assert.deepEqual([copy.sessions.sessions, copy.sessions.history, copy.history].map(l => l.map(c => c.id)), [['sopen'], ['sold1'], ['sold1']], 'a deleted chat leaves the copy too, and nothing else does');
 	await app.controller.shutdown();
 	// The list is only a shortcut: without it everything is found again from the chats.
 	fs.writeFileSync(path.join(dir, 'index.json'), '{broken');
 	const again = await start({ port: model.port, dirs: app.work });
 	assert.deepEqual(again.last('history').history.map(h => [h.id, h.title, h.pinned, h.count]), [['sold1', 'Zebra hunt', true, 2]]);
 	assert.deepEqual(again.last('sessions').sessions.map(s => s.id), ['sopen']);
+	model.close();
+});
+
+test('a chat with damaged pictures or counts opens, and keeps no other chat from being saved', async () => {
+	const model = await mock(() => 'answer');
+	const app = await start({ port: model.port });
+	const chat = app.id();
+	await app.ask('first');
+	const dir = app.chatFiles();
+	await app.controller.shutdown();
+	const file = path.join(dir, `chat-${chat}.json`);
+	const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+	saved.messages[0].images = 'broken';
+	saved.messages[1].images = [null, { data: 5 }, { mimeType: 'image/png', data: 'AAAA' }];
+	saved.compactSummary = 'what was said before';
+	saved.compactedUpTo = 99;
+	fs.writeFileSync(file, JSON.stringify(saved));
+
+	const again = await start({ port: model.port, dirs: app.work });
+	assert.deepEqual(spoken(await again.transcript(chat)), ['user: first', 'assistant: answer']);
+	await again.ask('second', { sessionId: chat });
+	assert.match(saidTo(model.seen.at(-1)), /what was said before[^]*second/, 'the new message is not taken for one that was summarized');
+	again.post({ type: 'createSession', activate: true, mode: 'ask' });
+	const other = (await again.wait(m => m.type === 'sessions' && m.activeSessionId !== chat)).activeSessionId;
+	await again.ask('in another chat', { sessionId: other });
+	await again.controller.shutdown();
+	const texts = id => JSON.parse(fs.readFileSync(path.join(dir, `chat-${id}.json`), 'utf8')).messages.filter(m => m.role === 'user').map(m => m.content);
+	assert.deepEqual([texts(chat), texts(other)], [['first', 'second'], ['in another chat']]);
+	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'index.json'), 'utf8')).open.map(s => s.id), [chat, other]);
+	model.close();
+});
+
+test('Undo in one chat is not put down to a command another chat is running', async () => {
+	const steps = [];
+	const model = await mock(() => steps.shift() ?? 'done');
+	const app = await start({ port: model.port, files: { 'a.txt': 'one\n' } });
+	const first = app.id();
+	app.post({ type: 'createSession', activate: true, mode: 'agent' });
+	const second = (await app.wait(m => m.type === 'sessions' && m.activeSessionId !== first)).activeSessionId;
+	const text = () => fs.readFileSync(path.join(app.project, 'a.txt'), 'utf8');
+	steps.push({ tool: { name: 'edit_file', args: { path: 'a.txt', oldText: 'one', newText: 'ONE' } } });
+	const { runId } = await app.ask('edit', { sessionId: first, mode: 'agent' });
+	fs.writeFileSync(path.join(app.project, 'wait.cjs'), 'const fs = require("fs"); fs.writeFileSync("c.txt", "x"); const t = setInterval(() => { if (fs.existsSync("go")) { clearInterval(t); } }, 20);');
+	steps.push({ tool: { name: 'run_command', args: { command: 'node wait.cjs' } } });
+	const running = app.ask('run it', { sessionId: second, mode: 'agent' });
+	while (!fs.existsSync(path.join(app.project, 'c.txt'))) { await sleep(20); }
+	app.post({ type: 'undoRun', sessionId: first, runId });
+	await app.wait(m => m.type === 'checkpoint' && m.sessionId === first);
+	assert.equal(text(), 'one\n');
+	fs.writeFileSync(path.join(app.project, 'go'), '');
+	const other = await running;
+	app.post({ type: 'undoRun', sessionId: second, runId: other.runId });
+	await app.wait(m => m.type === 'checkpoint' && m.sessionId === second);
+	assert.ok(!fs.existsSync(path.join(app.project, 'c.txt')));
+	assert.equal(text(), 'one\n', 'the first chat\'s change stays undone');
 	model.close();
 });
 
