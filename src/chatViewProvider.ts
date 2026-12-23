@@ -12,7 +12,7 @@ import { thinkingStyle } from './providers/anthropic';
 import { streamBudgeted } from './agent/budgetedStream';
 import { describeRestore, FileWrite, RunCheckpoint } from './agent/checkpoint';
 import { CommandTracker } from './agent/workspaceSnapshot';
-import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, shouldCompact } from './agent/compaction';
+import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, hasTurnsToCompact, shouldCompact } from './agent/compaction';
 import { contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
 import { contextWindowFor, requestBudgets } from './agent/contextWindow';
 import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, RunOrigin } from './agent/guardrails';
@@ -4283,8 +4283,8 @@ ${context.content}` }
 			signal: controller.signal,
 		};
 		const trimBudget = this.configuredContextTokens(model, params.maxTokens, providerId);
-		if (!canCompact(assembled, 2)) {
-			say('This conversation is already short, so there is nothing to compact yet.');
+		if (!hasTurnsToCompact(assembled, 2)) {
+			say('Not enough conversation to compact yet.');
 			return;
 		}
 		say('Compacting this conversation…');
@@ -4298,7 +4298,9 @@ ${context.content}` }
 			return { text: stripThinking(text), truncated };
 		}, 2, Math.max(1_000, trimBudget - SUMMARY_MAX_TOKENS));
 		if (!res) {
-			say('Could not compact the conversation (the summarizer failed). Nothing was changed.');
+			say(canCompact(assembled, 2)
+				? 'Could not compact the conversation (the summarizer failed). Nothing was changed.'
+				: 'This conversation is already short: a summary would not make it shorter. Nothing was changed.');
 			return;
 		}
 		const summary = res.summary.content;

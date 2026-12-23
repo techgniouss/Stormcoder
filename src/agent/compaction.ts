@@ -138,10 +138,19 @@ export function shouldCompact(
  * step, each one ending in a summary that had to be thrown away. `pin` stays, so it is not counted.
  */
 export function canCompact(messages: ChatMessage[], keepHead?: number, pin?: ChatMessage): boolean {
-	const start = keepHead === undefined ? firstTurnEnd(messages) : Math.min(Math.max(keepHead, 0), messages.length);
-	const end = compactableEnd(messages);
-	return start >= 0 && end - start >= MIN_COMPACTABLE
-		&& estimateMessagesTokens(messages.slice(start, end).filter(m => m !== pin)) > SUMMARY_MAX_TOKENS;
+	return hasTurnsToCompact(messages, keepHead)
+		&& estimateMessagesTokens(messages.slice(headEnd(messages, keepHead), compactableEnd(messages)).filter(m => m !== pin)) > SUMMARY_MAX_TOKENS;
+}
+
+/** The count alone, for someone who asked to compact: a short chat may still come out shorter. */
+export function hasTurnsToCompact(messages: ChatMessage[], keepHead?: number): boolean {
+	const start = headEnd(messages, keepHead);
+	return start >= 0 && compactableEnd(messages) - start >= MIN_COMPACTABLE;
+}
+
+/** Index just past the turns that are never summarized; -1 when there is no turn to protect. */
+function headEnd(messages: ChatMessage[], keepHead?: number): number {
+	return keepHead === undefined ? firstTurnEnd(messages) : Math.min(Math.max(keepHead, 0), messages.length);
 }
 
 /**
@@ -232,7 +241,7 @@ export async function compactMessages(
 	maxInputTokens?: number,
 	pin?: ChatMessage,
 ): Promise<Compacted | undefined> {
-	const start = keepHead === undefined ? firstTurnEnd(messages) : Math.min(Math.max(keepHead, 0), messages.length);
+	const start = headEnd(messages, keepHead);
 	if (start < 0) {
 		return undefined;
 	}
