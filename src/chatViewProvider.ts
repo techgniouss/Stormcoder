@@ -5523,11 +5523,6 @@ ${context.content}` }
 		}
 	}
 
-	/** How many chats have a run going, for whoever is about to close the app or the project. */
-	runningChats(): number {
-		return this.activeRequests.size;
-	}
-
 	/**
 	 * Records a `send`'s config/run bookkeeping into the session store, once `providerId`/
 	 * `model` are resolved. `handleSend` already guarantees the session exists (it calls

@@ -10,6 +10,15 @@ import { asBoolean, commandTextOf, isVerificationCommand, normalizeToolCall } fr
 const MAX_DIGEST_CHARS = 3_000;
 /** Characters of a command's output (its tail, where errors land) kept per line. */
 const OUTPUT_TAIL_CHARS = 200;
+/** Characters kept of a question, of its answer, and of what the user said when refusing a step. */
+const SAID_CHARS = 300;
+/** How a tool result starts when the user refused the step: the built-in tools, MCP calls and the harness bridge. */
+const REFUSED = /^The user (?:denied|declined) /;
+
+/** One line of at most {@link SAID_CHARS} characters. */
+function said(text: string): string {
+	return text.replace(/\s+/g, ' ').trim().slice(0, SAID_CHARS);
+}
 
 /**
  * Condenses one run's tool calls into a short digest of what was read, changed and run.
@@ -31,7 +40,9 @@ export class WorkLog {
 	record(raw: ToolCall, result: string, isError: boolean): void {
 		const call = normalizeToolCall(raw);
 		const path = typeof call.args.path === 'string' ? call.args.path : '';
-		const flag = isError ? ' (failed)' : '';
+		// What the user decided is a constraint on the work to come, so it is kept in their words.
+		const refused = isError && REFUSED.test(result);
+		const flag = refused ? ' (refused by the user)' : isError ? ' (failed)' : '';
 		let line: string | undefined;
 		if (call.name === 'run_command' && !asBoolean(call.args.background) && isVerificationCommand(commandTextOf(call.args))) {
 			this.lastVerify = commandTextOf(call.args).replace(/\s+/g, ' ').trim().slice(0, 60);
@@ -69,18 +80,27 @@ export class WorkLog {
 				line = `globbed ${String(call.args.pattern ?? '').slice(0, 60)}${flag}`;
 				break;
 			case 'run_command': {
-				const out = result.trim().slice(-OUTPUT_TAIL_CHARS).replace(/\s+/g, ' ');
+				const out = refused ? '' : result.trim().slice(-OUTPUT_TAIL_CHARS).replace(/\s+/g, ' ');
 				line = `ran \`${commandTextOf(call.args).slice(0, 120)}\`${flag}${out ? ` → …${out}` : ''}`;
 				break;
 			}
 			case 'fetch_url':
 				line = `fetched ${String(call.args.url ?? '').slice(0, 100)}${flag}`;
 				break;
+			case 'ask_user':
+				if (!isError) {
+					line = `asked "${said(String(call.args.question ?? call.args.prompt ?? call.args.text ?? ''))}" → ${said(result.replace(/^The user answered: /, 'the user answered: '))}`;
+				}
+				break;
 			default:
+				if (refused) {
+					line = `tried ${call.name}${flag}`;
+				}
 				break;
 		}
 		if (line) {
-			this.lines.push(`- ${line}`);
+			const reason = refused ? /\bsaid: ("[\s\S]*"|[\s\S]*)/.exec(result)?.[1] : undefined;
+			this.lines.push(`- ${line}${reason ? `, who said: ${said(reason)}` : ''}`);
 		}
 	}
 

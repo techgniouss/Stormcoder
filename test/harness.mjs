@@ -96,5 +96,11 @@ export async function startHost({ mockPort, settings = {}, files = {}, env = {} 
 		fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), ...patch }));
 		return launch();
 	};
-	return { url, project, data, restart, log: () => log, stop: () => { host.kill(); fs.rmSync(work, { recursive: true, force: true }); } };
+	/** Stops the app. It saves its chats on the way out, so the folder is cleared once it is gone, not under it. */
+	const stop = () => {
+		const clear = () => { try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* a temp folder left behind fails no test */ } };
+		host.once('exit', clear);
+		host.kill();
+	};
+	return { url, project, data, restart, log: () => log, stop };
 }

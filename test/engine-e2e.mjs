@@ -264,6 +264,8 @@ try {
 	// 3. A dangerous command by the harness is stopped by the guardrails, and the model is told why.
 	await send('do something danger');
 	await chat.getByText(/Tool said: .*guardrail/).first().waitFor({ timeout: 30000 });
+	// The run is over only when its strip goes; the project is edited by hand below, and that must not count as this run's work.
+	await chat.locator('.working').first().waitFor({ state: 'detached', timeout: 30000 });
 	assert.equal(mock.seen.length, 5);
 	const toolMessage = mock.seen.at(-1).messages.at(-1);
 	assert.equal(toolMessage.role, 'tool');

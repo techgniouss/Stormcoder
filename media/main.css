@@ -1444,21 +1444,51 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 	background: var(--vscode-list-hoverBackground, rgba(127, 127, 127, 0.1));
 	border-color: var(--vscode-focusBorder, rgba(127, 127, 127, 0.5));
 }
-.history-info { min-width: 0; }
+.history-info {
+	flex: 1;
+	min-width: 0;
+	padding: 0;
+	border: 0;
+	background: none;
+	color: inherit;
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+}
 .history-info strong {
 	display: block;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
 }
-.history-meta {
+.history-meta, .history-snippet {
+	display: block;
 	font-size: 0.8em;
 	color: var(--vscode-descriptionForeground);
 	margin-top: 2px;
 }
-/* Delete shows on the row being pointed at (or focused), so a list of chats reads as a list,
-   not as a column of delete buttons. */
-.history-delete {
+/* The words around a search hit: two lines at most, so a row stays a row. */
+.history-snippet {
+	display: -webkit-box;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 2;
+	overflow: hidden;
+	overflow-wrap: anywhere;
+}
+#historySearch, .history-rename {
+	width: 100%;
+	box-sizing: border-box;
+	font: inherit;
+	color: var(--vscode-input-foreground);
+	background: var(--vscode-input-background);
+	border: 1px solid var(--vscode-input-border, var(--vscode-panel-border, transparent));
+	border-radius: 6px;
+	padding: 6px 9px;
+}
+#historySearch { margin: 8px 0; }
+/* Pin, rename and delete show on the row being pointed at (or focused), so a list of chats reads
+   as a list, not as columns of buttons. */
+.history-action {
 	flex: 0 0 auto;
 	display: inline-flex;
 	align-items: center;
@@ -1474,10 +1504,31 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 	opacity: 0;
 	transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
 }
-.history-row:hover .history-delete, .history-delete:focus-visible { opacity: 1; }
-.history-delete:hover {
+.history-row:hover .history-action, .history-row:focus-within .history-action, .history-row.pinned .history-pin { opacity: 1; }
+.history-row.pinned .history-pin { color: var(--vscode-foreground); }
+.history-action:hover {
 	background: var(--vscode-toolbar-hoverBackground);
-	color: var(--vscode-errorForeground, #f66);
+	color: var(--vscode-foreground);
+}
+.history-delete:hover { color: var(--vscode-errorForeground, #f66); }
+@media (hover: none) {
+	.history-action { opacity: 1; }
+}
+
+/* ---- What a turn carried, and where a reply was cut short ---- */
+.message-attachments {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px 12px;
+	margin-top: 6px;
+	font-size: 0.85em;
+	color: var(--vscode-descriptionForeground);
+	overflow-wrap: anywhere;
+}
+.message-cut {
+	margin-top: 6px;
+	font-size: 0.85em;
+	color: var(--vscode-descriptionForeground);
 }
 
 /* ---- Recent chats on the empty screen ---- */
@@ -2087,7 +2138,7 @@ details[open] > .tool-summary::before,
 	margin-top: 8px;
 }
 .notice-actions button { padding: 4px 12px; font-size: 0.85em; font-weight: 500; }
-.notice-actions .notice-retry { border-color: var(--vscode-focusBorder, currentColor); }
+.notice-actions .notice-retry, .notice-actions .notice-continue { border-color: var(--vscode-focusBorder, currentColor); }
 /* A paused queue: the note shares the dashed queue chip, with two inline actions. */
 .queue-paused {
 	height: auto;

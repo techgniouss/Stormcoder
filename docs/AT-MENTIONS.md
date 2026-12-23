@@ -14,8 +14,8 @@ Typing `@` in the chat box opens a list of the project's files. Typing narrows i
 - **Insertion.** The token is replaced by `@relative/path ` so the transcript reads naturally and the agent can
   still find the file by name if the content was not attached.
 - **Sending.** The webview sends `mentions: [paths]`, only the paths whose `@path` is still in the text, so deleting
-  the text removes the attachment. Only the desktop composer's sends carry mentions (not queued or steered text,
-  which keeps the `@path` words for the agent to act on).
+  the text removes the attachment. Only the desktop composer's messages carry mentions. A message queued during a
+  run keeps its own until it is sent, and text that names files, or has an attachment, is queued rather than steered.
 - **Merging.** The host reads each file and adds it to the turn's attached context, after any context already
   attached (a pasted block, the active file).
 
