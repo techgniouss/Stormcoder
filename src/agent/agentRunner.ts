@@ -721,6 +721,9 @@ export class AgentRunner {
 			ask: question => waited(() => approver.ask(question)),
 			recordWrite: approver.recordWrite ? write => approver.recordWrite!(write) : undefined,
 			showPage: approver.showPage ? page => approver.showPage!(page) : undefined,
+			owner: approver.owner,
+			watchCommand: approver.watchCommand ? root => approver.watchCommand!(root) : undefined,
+			commandUnwatched: approver.commandUnwatched ? () => approver.commandUnwatched!() : undefined,
 		};
 		this.guardrails = opts?.guardrails ?? loadGuardrails();
 		this.depth = opts?.depth ?? 0;

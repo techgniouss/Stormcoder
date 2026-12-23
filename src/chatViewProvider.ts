@@ -492,6 +492,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 */
 	private readonly checkpoints = new Map<string, RunRecord[]>();
 
+	/** Per run, why some of what its commands changed cannot be undone, for the notice at its end. */
+	private readonly undoGaps = new Map<string, Set<string>>();
+
 	/** Watches the folder around commands, so `/undo` covers what they changed. Created on first use. */
 	private commandTracker?: CommandTracker;
 
@@ -1507,7 +1510,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		const list = this.checkpoints.get(sessionId) ?? [];
 		let entry = list.find(c => c.runId === runId);
 		if (!entry) {
-			entry = { runId, checkpoint: new RunCheckpoint(), missed: new Set() };
+			entry = { runId, checkpoint: new RunCheckpoint() };
 			list.push(entry);
 			list.splice(0, Math.max(0, list.length - MAX_CHECKPOINTS_PER_SESSION));
 			this.checkpoints.set(sessionId, list);
@@ -1531,7 +1534,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		);
 		const watch = await tracker.start(root.fsPath, sessionId);
 		if (!watch) {
-			this.runRecordIfAny(sessionId, runId)?.missed.add('the folder could not be watched');
+			this.noteUndoGap(runId, 'the folder could not be watched');
 			return undefined;
 		}
 		return async () => {
@@ -1540,22 +1543,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				const file = vscode.Uri.joinPath(root, c.path).fsPath;
 				return !this.recentWrites.some(w => w.sessionId !== sessionId && w.file === file && w.at >= watch.startedAt);
 			});
-			if (!mine.length && !found.untracked) {
-				return undefined;
-			}
-			const record = this.runRecord(sessionId, runId);
 			for (const c of mine) {
-				record.checkpoint.recordCommand({ uri: vscode.Uri.joinPath(root, c.path), path: c.path, before: c.before, after: c.after });
+				this.runRecord(sessionId, runId).checkpoint.recordCommand({ uri: vscode.Uri.joinPath(root, c.path), path: c.path, before: c.before, after: c.after });
 			}
 			if (found.untracked) {
-				record.missed.add(found.note ?? 'some files could not be kept');
+				this.noteUndoGap(runId, found.note ?? 'some files could not be kept');
 			}
 			return mine.length ? `[files this command changed: ${mine.slice(0, 12).map(c => c.after === undefined ? `${c.path} (deleted)` : c.path).join(', ')}${mine.length > 12 ? `, and ${mine.length - 12} more` : ''}]` : undefined;
 		};
 	}
 
-	private runRecordIfAny(sessionId: string, runId: string): RunRecord | undefined {
-		return this.checkpoints.get(sessionId)?.find(c => c.runId === runId);
+	/** Remembers that Undo will not cover everything run `runId`'s commands changed, and why. */
+	noteUndoGap(runId: string, why: string): void {
+		this.undoGaps.set(runId, (this.undoGaps.get(runId) ?? new Set()).add(why));
 	}
 
 	/**
@@ -1574,6 +1574,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	/** Names the files a finished run changed and how to take them back. Silent when it changed none. */
 	private announceCheckpoint(sessionId: string, runId: string, post: SessionPost, commandsTracked = true): void {
 		const entry = this.checkpoints.get(sessionId)?.find(c => c.runId === runId);
+		const gaps = [...this.undoGaps.get(runId) ?? []];
+		this.undoGaps.delete(runId);
 		if (!entry || entry.checkpoint.isEmpty) {
 			return;
 		}
@@ -1581,7 +1583,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		const named = files.length > 20 ? `${files.slice(0, 20).join(', ')}, and ${files.length - 20} more` : files.join(', ');
 		const limits = !commandsTracked || vscode.workspace.getConfiguration('stormcoder').get<boolean>('agent.undoCommands') === false
 			? ' (changes made by commands it ran are not tracked)'
-			: entry.missed.size ? ` (not everything its commands changed can be undone: ${[...entry.missed].join('; ')})` : '';
+			: gaps.length ? ` (not everything its commands changed can be undone: ${gaps.join('; ')})` : '';
 		post({
 			type: 'info',
 			message: `This run changed ${files.length} file(s): ${named}. Press Undo or send /undo to restore them${limits}.`,
@@ -1611,7 +1613,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			return;
 		}
 		const list = this.checkpoints.get(sessionId) ?? [];
-		const index = runId ? list.findIndex(c => c.runId === runId) : list.length - 1;
+		const latest = [...list].reverse().find(c => !c.checkpoint.isEmpty);
+		const index = runId ? list.findIndex(c => c.runId === runId) : latest ? list.indexOf(latest) : -1;
 		// Not spliced out up front: an entry whose restore threw, or left files behind, must stay
 		// so the user can try again instead of losing the only way back.
 		const entry = index >= 0 ? list[index] : undefined;
@@ -5757,8 +5760,6 @@ ${CHAT_APP_HTML}
 interface RunRecord {
 	readonly runId: string;
 	readonly checkpoint: RunCheckpoint;
-	/** Why some of what its commands changed cannot be undone, for the notice. */
-	readonly missed: Set<string>;
 }
 
 /**
@@ -5811,6 +5812,10 @@ class SessionApprover implements ToolApprover {
 
 	watchCommand(root: vscode.Uri): Promise<(() => Promise<string | undefined>) | undefined> {
 		return this.view.watchRunCommand(this.sessionId, this.runId, root);
+	}
+
+	commandUnwatched(): void {
+		this.view.noteUndoGap(this.runId, 'a command went on in the background, where its changes are not tracked');
 	}
 
 	recordWrite(write: FileWrite): void {

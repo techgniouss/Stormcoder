@@ -547,6 +547,8 @@ export interface ToolApprover {
 	 * The text returned, if any, tells the model which files those were. Optional, like the rest.
 	 */
 	watchCommand?(root: vscode.Uri): Promise<(() => Promise<string | undefined>) | undefined>;
+	/** Called when a command goes on in the background, where nothing watches what it changes. */
+	commandUnwatched?(): void;
 }
 
 export interface ToolResult {
@@ -2605,6 +2607,7 @@ async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, ap
 		throw new DOMException('Aborted', 'AbortError');
 	}
 	if (background) {
+		approver.commandUnwatched?.();
 		return startBackgroundCommand(dir, command, shell.path ?? true, g, limits?.owner);
 	}
 	// Looking at the folder costs a moment, so not for commands known to change nothing.
@@ -2619,6 +2622,9 @@ async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, ap
 		throw err;
 	}
 	const note = await changed?.().catch(() => undefined);
+	if (result.backgroundId) {
+		approver.commandUnwatched?.();
+	}
 	return note ? { ...result, result: `${result.result}\n\n${note}` } : result;
 }
 

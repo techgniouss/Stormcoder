@@ -24,11 +24,35 @@ jobs:
       - run: node test/custom-e2e.mjs
       - run: node test/memory-e2e.mjs
       - run: node test/remote-e2e.mjs
+      - run: node test/commands-e2e.mjs
       - run: node test/android-shell.mjs
       - run: xvfb-run -a node test/electron-smoke.mjs
       - run: xvfb-run -a node test/bench-appkeys.mjs
       - name: Relay worker tests
         run: cd openvs-relay && npm ci && node scripts/run-tests.mjs
+  # Shells, process trees, line endings and file locks behave differently on Windows, where most
+  # people run the app. These suites need no browser.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: node scripts/build-tests.mjs
+      - name: Commands, Undo and long runs
+        shell: bash
+        run: |
+          failed=0
+          for t in shell run-command command-undo checkpoint long-runs context compaction tool-conformance guardrail-defaults mcp-stdio mcp-http provider-messages rate-limits; do
+            node "scripts/test-$t.mjs" || { echo "::error::test-$t failed"; failed=1; }
+          done
+          node test/commands-e2e.mjs || { echo "::error::commands-e2e failed"; failed=1; }
+          exit $failed
   # The Android project cannot be built by `npm test`, so this is the only place a resource or
   # Gradle error shows up before a person builds it.
   android:

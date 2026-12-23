@@ -84,6 +84,17 @@ async function play(steps, opts = {}, approver = {}) {
 	assert.strictEqual(get('notes.md'), 'agent version 2\nthe user added this\nand this\n');
 }
 
+// 1b. The host's folder watch wraps each command that may change files, through the runner.
+{
+	const seen = [];
+	await play([
+		does(call('run_command', { command: 'node -e "1"' })), does(call('run_command', { command: 'git status' })),
+		does(call('run_command', { command: 'node -e "2"', background: true })), says('Done.'),
+	], {}, { watchCommand: async uri => { seen.push(uri.fsPath); return async () => { seen.push('over'); return undefined; }; }, commandUnwatched: () => seen.push('background') });
+	assert.deepStrictEqual(seen, [root, 'over', 'background']);
+	stopBackgroundCommands();
+}
+
 // 2. The user edits the file while the approval card is open: what was approved no longer applies.
 {
 	settings['guardrails.approval'] = 'always';
