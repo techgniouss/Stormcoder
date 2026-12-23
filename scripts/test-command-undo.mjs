@@ -6,6 +6,7 @@
 // real folders, then RunCheckpoint putting the files back byte for byte.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import Module from 'node:module';
 import os from 'node:os';
@@ -22,7 +23,7 @@ const { RunCheckpoint } = await import('../out/agent/checkpoint.js');
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'stormcoder-undo-')));
 const store = path.join(tmp, 'store');
 const trash = [];
-const uri = p => ({ fsPath: p, toString: () => `file://${p}` });
+const uri = p => ({ scheme: 'file', fsPath: p, toString: () => `file://${p}` });
 const diskFs = {
 	readFile: async u => new Uint8Array(fs.readFileSync(u.fsPath)),
 	writeFile: async (u, c) => { fs.mkdirSync(path.dirname(u.fsPath), { recursive: true }); fs.writeFileSync(u.fsPath, c); },
@@ -43,7 +44,7 @@ const repoState = root => {
 	return out;
 };
 const isSecret = rel => /(^|\/)\.env$/.test(rel);
-const tracker = new CommandTracker(store, isSecret);
+const tracker = new CommandTracker(store, () => isSecret);
 /** Runs `change` as if it were a command and returns what the tracker saw, by path. */
 const around = async (root, change, owner = 'chat-1') => {
 	const watch = await tracker.start(root, owner);
@@ -55,9 +56,10 @@ const around = async (root, change, owner = 'chat-1') => {
 const undo = async (root, ...results) => {
 	const cp = new RunCheckpoint();
 	for (const r of results) {
-		for (const c of r.changes) { cp.recordCommand({ uri: uri(path.join(root, c.path)), path: c.path, before: c.before, after: c.after }); }
+		for (const c of r.changes) { cp.recordCommand({ uri: uri(path.join(root, c.path)), path: c.path, before: c.before, after: c.after, mode: c.mode }); }
 	}
-	return { report: await cp.restore(diskFs), cp };
+	const described = cp.describe();
+	return { report: await cp.restore(diskFs), described };
 };
 
 // 1. A repository set up the way Git for Windows sets one up: line endings are converted on the
@@ -105,8 +107,8 @@ const undo = async (root, ...results) => {
 	assert.deepStrictEqual(repoState(root), repoBefore, 'the project\'s own repository is not written');
 
 	trash.length = 0;
-	const { report, cp } = await undo(root, res);
-	assert.deepStrictEqual(cp.describe().filter(d => /\)$/.test(d)).sort(), ['src/gone.ts (deleted)', 'src/new/file.ts (new)']);
+	const { report, described } = await undo(root, res);
+	assert.deepStrictEqual(described.filter(d => /\)$/.test(d)).sort(), ['src/gone.ts (deleted)', 'src/new/file.ts (new)']);
 	assert.deepStrictEqual({ skipped: report.skipped, failed: report.failed, removed: report.removed }, { skipped: [], failed: [], removed: ['src/new/file.ts'] });
 	for (const [p, bytes] of Object.entries(before)) {
 		assert.ok(read(root, p).equals(bytes), `${p} came back byte for byte`);
@@ -140,7 +142,9 @@ const undo = async (root, ...results) => {
 	const a = await tracker.start(root, 'chat-a');
 	const b = await tracker.start(root, 'chat-b');
 	put(root, 'src/mixed.txt', 'whose?');
-	assert.deepStrictEqual((await tracker.finish(a)).changes, []);
+	const fa = await tracker.finish(a);
+	assert.deepStrictEqual(fa.changes, []);
+	assert.match(fa.note, /another chat/, 'the first to finish says so too');
 	put(root, 'src/mixed.txt', 'whose now?');
 	const fb = await tracker.finish(b);
 	assert.deepStrictEqual(fb.changes, []);
@@ -158,6 +162,8 @@ const undo = async (root, ...results) => {
 	const res = await around(root, () => { put(root, 'a.txt', 'B'); put(root, 'node_modules/x/index.js', 'dep2'); put(root, 'big.dat', Buffer.alloc(3 * 1_048_576 + 1, 2)); });
 	assert.deepStrictEqual(Object.keys(res.byPath), ['a.txt']);
 	assert.strictEqual(res.untracked, 1);
+	const gone = await around(root, () => fs.rmSync(path.join(root, 'big.dat')));
+	assert.deepStrictEqual([gone.changes, gone.untracked], [[], 1], 'a large file that was deleted is owned up to');
 	await undo(root, res);
 	assert.strictEqual(read(root, 'a.txt').toString(), 'A');
 	assert.ok(!fs.existsSync(path.join(root, '.git')), 'no repository is created in the folder');
@@ -166,6 +172,99 @@ const undo = async (root, ...results) => {
 	const many = await around(root, () => { for (let i = 0; i < 450; i++) { put(root, `gen/${i}.txt`, String(i)); } });
 	assert.deepStrictEqual(many.changes, []);
 	assert.match(many.note, /450 files/);
+}
+
+// 8. Files that were there all along and only became visible are the user's, not the command's.
+{
+	const root = path.join(tmp, 'hidden');
+	fs.mkdirSync(root);
+	git(root, 'init', '-q');
+	put(root, '.gitignore', 'data/\ndist/\n');
+	put(root, 'data/db.sqlite', 'precious');
+	put(root, 'dist/a.js', 'built');
+	put(root, '.env', 'KEY=1');
+	put(root, 'a.ts', 'code\n');
+	put(root, 'vendor/lib/x.c', 'mine');
+	git(path.join(root, 'vendor/lib'), 'init', '-q');
+	await tracker.start(root, 'warm').then(w => tracker.finish(w));
+	await new Promise(r => setTimeout(r, 200));
+	const res = await around(root, () => {
+		fs.rmSync(path.join(root, '.gitignore'));
+		fs.renameSync(path.join(root, 'dist'), path.join(root, 'public'));
+		fs.renameSync(path.join(root, '.env'), path.join(root, 'settings.txt'));
+		fs.rmSync(path.join(root, 'vendor/lib/.git'), { recursive: true });
+		fs.renameSync(path.join(root, 'a.ts'), path.join(root, 'b.ts'));
+		put(root, 'fresh.txt', 'new');
+	});
+	assert.deepStrictEqual(Object.keys(res.byPath).sort(), ['.gitignore', 'a.ts', 'b.ts', 'fresh.txt'], 'a real rename is still the command\'s');
+	assert.match(res.note, /ignored or private before/);
+	const { report } = await undo(root, res);
+	assert.deepStrictEqual(report.removed.sort(), ['b.ts', 'fresh.txt']);
+	assert.strictEqual(read(root, 'a.ts').toString(), 'code\n');
+	for (const [p, text] of [['data/db.sqlite', 'precious'], ['public/a.js', 'built'], ['settings.txt', 'KEY=1'], ['vendor/lib/x.c', 'mine']]) {
+		assert.strictEqual(read(root, p).toString(), text, `${p} is still there`);
+	}
+	// And what was private is not copied by the next look either.
+	const quiet = await around(root, () => put(root, 'settings.txt', 'KEY=2'));
+	assert.deepStrictEqual(quiet.changes, []);
+	assert.strictEqual(quiet.untracked, 1);
+}
+
+// 9. One part of a project open: the ignore rules at its top still count. And never the app's own files.
+{
+	const top = path.join(tmp, 'mono');
+	const root = path.join(top, 'packages/app');
+	put(top, '.gitignore', 'dist/\n*.tokens\n');
+	put(root, 'dist/o.js', 'built');
+	put(root, 'prod.tokens', 'private');
+	put(root, 'x.ts', '1');
+	put(root, 'appdata/storage/log', 'l');
+	git(top, 'init', '-q');
+	const own = new CommandTracker(path.join(root, 'appdata/storage/undo'), () => isSecret, path.join(root, 'appdata'));
+	const watch = await own.start(root, 'c');
+	put(root, 'x.ts', '2'); put(root, 'dist/o.js', 'b2'); put(root, 'appdata/storage/log', 'll');
+	fs.rmSync(path.join(root, 'prod.tokens'));
+	const found = await own.finish(watch);
+	assert.deepStrictEqual(found.changes.map(c => c.path), ['x.ts']);
+	own.dispose();
+}
+
+// 10. A file that cannot be read costs itself, not the folder; permissions come back with the bytes.
+if (process.platform !== 'win32') {
+	const root = path.join(tmp, 'modes');
+	put(root, 'run.sh', '#!/bin/sh\n'); fs.chmodSync(path.join(root, 'run.sh'), 0o755);
+	put(root, 'private.txt', 'p'); fs.chmodSync(path.join(root, 'private.txt'), 0o600);
+	put(root, 'only-mode.sh', 'm'); fs.chmodSync(path.join(root, 'only-mode.sh'), 0o755);
+	put(root, 'locked', 'l'); fs.chmodSync(path.join(root, 'locked'), 0);
+	const res = await around(root, () => {
+		fs.rmSync(path.join(root, 'run.sh'));
+		put(root, 'private.txt', 'q');
+		fs.chmodSync(path.join(root, 'only-mode.sh'), 0o644);
+	});
+	const { report } = await undo(root, res);
+	assert.deepStrictEqual(report.failed, []);
+	const mode = p => (fs.statSync(path.join(root, p)).mode & 0o777).toString(8);
+	assert.deepStrictEqual([mode('run.sh'), mode('private.txt'), mode('only-mode.sh')], ['755', '600', '755']);
+	assert.strictEqual(read(root, 'private.txt').toString(), 'p');
+}
+
+// 11. The user worked on a file between the agent's write and a command: their version comes back.
+{
+	const file = path.join(tmp, 'between.txt');
+	const cp = new RunCheckpoint();
+	cp.record({ uri: uri(file), path: 'between.txt', before: 'A', after: 'B' });
+	cp.recordCommand({ uri: uri(file), path: 'between.txt', before: new TextEncoder().encode('B and mine'), after: undefined });
+	await cp.restore(diskFs);
+	assert.strictEqual(fs.readFileSync(file, 'utf8'), 'B and mine');
+
+	// A write that failed after the old version went to the trash can be tried again.
+	fs.writeFileSync(file, 'made by a command');
+	const again = new RunCheckpoint();
+	again.recordCommand({ uri: uri(file), path: 'between.txt', before: new TextEncoder().encode('old'), after: createHash('sha256').update('made by a command').digest('hex') });
+	const full = { ...diskFs, writeFile: async () => { throw new Error('disk full'); } };
+	assert.deepStrictEqual((await again.restore(full)).failed.length, 1);
+	assert.deepStrictEqual((await again.restore(diskFs)).restored, ['between.txt']);
+	assert.strictEqual(fs.readFileSync(file, 'utf8'), 'old');
 }
 
 // 7. A folder is only watched where git exists, and the store goes when the app does.

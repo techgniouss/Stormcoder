@@ -35,6 +35,12 @@ const FIRST_SYNC_MS = 20_000;
 /** The same for the two looks around each command, so a huge folder never slows every command. */
 const SYNC_MS = 5_000;
 const MAX_GIT_OUTPUT = 64 * 1_048_576;
+/** A folder with more than this to copy is not tracked: the store would be a second copy of it on disk. */
+const MAX_STORE_BYTES = 1_500_000_000;
+/** Failures in a row after which a folder is given up on. One alone can be a file locked for a moment. */
+const MAX_FAILURES = 3;
+/** Clocks and file times are not read at the same instant; this much apart they count as the same. */
+const TIME_SLACK_MS = 50;
 
 /** Folders never looked into, on top of what the project ignores. */
 const EXCLUDED_DIRS = [
@@ -51,6 +57,8 @@ export interface CommandChange {
 	readonly before: Uint8Array | undefined;
 	/** Fingerprint of what the command left; undefined when it deleted the file. */
 	readonly after: string | undefined;
+	/** Permission bits before the command, where the system has them. */
+	readonly mode?: number;
 }
 
 /** What {@link CommandTracker.finish} found. */
@@ -59,6 +67,8 @@ export interface CommandChanges {
 	/** Files that changed but cannot be put back, with the reason in {@link note}. */
 	readonly untracked: number;
 	readonly note?: string;
+	/** The folder holds git repositories of its own, which are never looked into. */
+	readonly nested?: boolean;
 }
 
 /** Fingerprint used to tell whether a file is still what a command left. */
@@ -68,6 +78,9 @@ export function fingerprint(bytes: Uint8Array): string {
 
 /** Whether `rel` names something that must never be copied into the store (keys, `.env`). */
 export type IsSecret = (rel: string) => boolean;
+
+/** A folder that is too big or too slow to track, as opposed to a step that failed this once. */
+class GiveUp extends Error { }
 
 interface GitResult {
 	readonly code: number;
@@ -91,15 +104,38 @@ class Shadow {
 	disabled: string | undefined;
 	/** Files left out (too large, links), with the size and time they had, so only a real change counts. */
 	private readonly skipped = new Map<string, string>();
+	/** Files that were ignored or private and only then became visible. Not copied, and not undone. */
+	private readonly hidden = new Set<string>();
+	/** Permission bits at the last look, which a private index does not keep in full. */
+	private readonly modes = new Map<string, number>();
+	private nested = false;
+	private failures = 0;
+	private stored = 0;
+	/** The project's top folder: its `.gitignore` files count even when only a part of it is open. */
+	private top: string;
 
-	constructor(private readonly root: string, private readonly dir: string, private readonly isSecret: IsSecret) { }
+	constructor(private readonly root: string, private readonly dir: string, private readonly secretTest: () => IsSecret, private readonly appData: string | undefined) {
+		this.top = root;
+	}
 
 	/** Creates the store and takes the first look. Safe to call any number of times. */
 	prepare(): Promise<boolean> {
 		return this.ready ??= this.create().catch(err => {
-			this.disabled = err instanceof Error ? err.message : String(err);
+			this.giveUp(err);
 			return false;
 		});
+	}
+
+	/** Counts a failed look. The folder is given up on, and its store deleted, once trying again makes no sense. */
+	failed(err: unknown): void {
+		if (err instanceof GiveUp || ++this.failures >= MAX_FAILURES) {
+			this.giveUp(err);
+		}
+	}
+
+	private giveUp(err: unknown): void {
+		this.disabled = err instanceof Error ? err.message : String(err);
+		void fs.promises.rm(this.dir, { recursive: true, force: true }).catch(() => undefined);
 	}
 
 	private async create(): Promise<boolean> {
@@ -112,15 +148,37 @@ class Shadow {
 		// Bytes in, bytes out: no line-ending, encoding or filter conversion, whatever the project says.
 		// This file outranks every `.gitattributes` in the tree.
 		await fs.promises.writeFile(path.join(this.dir, 'info', 'attributes'), '* -text -filter -ident -working-tree-encoding -eol -diff -merge\n');
+		await this.findTop();
 		const own = await this.projectExcludes();
-		await fs.promises.writeFile(path.join(this.dir, 'info', 'exclude'), `${EXCLUDED_DIRS.map(d => `${d}/`).join('\n')}\n${own}`);
+		await fs.promises.writeFile(path.join(this.dir, 'info', 'exclude'), `${EXCLUDED_DIRS.map(d => `${d}/`).join('\n')}\n${this.appDataExclude()}${own}`);
 		await this.sync(FIRST_SYNC_MS);
 		return true;
 	}
 
+	/** Finds the top of the project the folder is part of, unless that project ignores the folder. */
+	private async findTop(): Promise<void> {
+		const found = await this.project(['rev-parse', '--show-toplevel']);
+		const top = found?.code === 0 ? found.stdout.toString('utf8').trim() : '';
+		if (top && (await this.project(['check-ignore', '-q', '.']))?.code !== 0) {
+			this.top = path.resolve(top);
+		}
+	}
+
+	/** The app's own files, when the open folder is above them (the home folder): never something a command changed. */
+	private appDataExclude(): string {
+		const rel = this.appData && path.relative(this.top, this.appData);
+		return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? `/${rel.split(path.sep).join('/').replace(/[*?[\]\\!# ]/g, '\\$&')}/\n` : '';
+	}
+
+	/** A question to the project's own repository. Undefined when it could not be asked. */
+	private project(args: string[]): Promise<GitResult | undefined> {
+		// Started from the store, never from the project: Windows would run a `git.exe` lying in it.
+		return runGit(['-C', this.root, ...args], this.dir, cleanEnv(), SYNC_MS).catch(() => undefined);
+	}
+
 	/** The project's own `.git/info/exclude`, which its `.gitignore` files do not include. */
 	private async projectExcludes(): Promise<string> {
-		const r = await runGit(['rev-parse', '--git-path', 'info/exclude'], this.root, cleanEnv(), SYNC_MS).catch(() => undefined);
+		const r = await this.project(['rev-parse', '--git-path', 'info/exclude']);
 		if (!r || r.code !== 0) {
 			return '';
 		}
@@ -128,10 +186,10 @@ class Shadow {
 	}
 
 	private git(args: string[], timeout: number, input?: string): Promise<GitResult> {
-		return runGit(['--literal-pathspecs', '-c', 'core.bare=false', '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
+		return runGit(['-C', this.root, '--literal-pathspecs', '-c', 'core.bare=false', '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
 			'-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.longpaths=true', '-c', 'core.quotePath=false',
 			'-c', `core.hooksPath=${path.join(this.dir, 'no-hooks')}`, ...args],
-			this.root, { ...cleanEnv(), GIT_DIR: this.dir, GIT_WORK_TREE: this.root }, timeout, input);
+			this.dir, { ...cleanEnv(), GIT_DIR: this.dir, GIT_WORK_TREE: this.top }, timeout, input);
 	}
 
 	/** Paths whose content on disk may differ from the index: changed, deleted and new files. */
@@ -141,9 +199,13 @@ class Shadow {
 			throw new Error('git ls-files failed');
 		}
 		const seen = new Set<string>();
+		const isSecret = this.secretTest();
+		this.nested = false;
 		for (const rel of r.stdout.toString('utf8').split('\0')) {
 			// A nested repository is listed as `name/`; what is inside belongs to it.
-			if (rel && !rel.endsWith('/') && !rel.includes('\n') && !this.isSecret(rel)) {
+			if (rel.endsWith('/')) {
+				this.nested = true;
+			} else if (rel && !rel.includes('\n') && !isSecret(rel)) {
 				seen.add(rel);
 			}
 		}
@@ -155,21 +217,61 @@ class Shadow {
 		const list = paths ?? await this.candidates(timeout);
 		const keep: string[] = [];
 		const drop: string[] = [];
-		for (const rel of list) {
-			const info = await fs.promises.lstat(path.join(this.root, rel)).catch(() => undefined);
-			if (!info || (info.isFile() && info.size <= MAX_FILE_BYTES)) {
-				keep.push(rel);
-				this.skipped.delete(rel);
-				continue;
-			}
+		const skip = (rel: string, info: fs.Stats) => {
 			// A file that grew past the limit leaves the index, so an old version is never put back over it.
 			if (!this.skipped.has(rel)) {
 				drop.push(rel);
 			}
 			this.skipped.set(rel, stampOf(info));
+			this.modes.delete(rel);
+		};
+		for (const rel of list) {
+			const info = await fs.promises.lstat(path.join(this.root, rel)).catch(() => undefined);
+			if (!info) {
+				this.hidden.delete(rel);
+			}
+			if (info && (this.hidden.has(rel) || !info.isFile() || info.size > MAX_FILE_BYTES)) {
+				skip(rel, info);
+				continue;
+			}
+			keep.push(rel);
+			this.skipped.delete(rel);
+			if (info) {
+				this.modes.set(rel, info.mode & 0o777);
+				this.stored += info.size;
+			} else {
+				this.modes.delete(rel);
+			}
+		}
+		if (this.stored > MAX_STORE_BYTES) {
+			throw new GiveUp('the folder is too large');
 		}
 		await this.updateIndex(['--force-remove'], drop, timeout);
-		await this.updateIndex(['--add', '--remove', '--replace'], keep, timeout);
+		try {
+			await this.updateIndex(['--add', '--remove', '--replace'], keep, timeout);
+		} catch (err) {
+			if (err instanceof GiveUp) {
+				throw err;
+			}
+			// One file that cannot be read (no permission, or locked by another program) fails them all.
+			drop.length = 0;
+			const readable: string[] = [];
+			for (const rel of keep) {
+				const file = path.join(this.root, rel);
+				const info = await fs.promises.lstat(file).catch(() => undefined);
+				if (info && !await canRead(file)) {
+					skip(rel, info);
+				} else {
+					readable.push(rel);
+				}
+			}
+			if (readable.length === keep.length) {
+				throw err;
+			}
+			await this.updateIndex(['--force-remove'], drop, timeout);
+			await this.updateIndex(['--add', '--remove', '--replace'], readable, timeout);
+		}
+		this.failures = 0;
 	}
 
 	private async updateIndex(flags: string[], paths: string[], timeout: number): Promise<void> {
@@ -183,9 +285,10 @@ class Shadow {
 	}
 
 	/** Everything that differs from the last {@link sync}, with the bytes from before. */
-	async changes(): Promise<CommandChanges> {
+	async changes(since: number): Promise<CommandChanges> {
 		const list: string[] = [];
 		let untracked = 0;
+		let hidden = 0;
 		for (const rel of await this.candidates(SYNC_MS)) {
 			const known = this.skipped.get(rel);
 			const info = known === undefined ? undefined : await fs.promises.lstat(path.join(this.root, rel)).catch(() => undefined);
@@ -196,12 +299,21 @@ class Shadow {
 				list.push(rel);
 			}
 		}
+		// Left out of the index, so git does not list it when it is gone.
+		for (const rel of [...this.skipped.keys()]) {
+			if (!await fs.promises.lstat(path.join(this.root, rel)).catch(() => undefined)) {
+				this.skipped.delete(rel);
+				untracked++;
+			}
+		}
+		const { nested } = this;
 		if (list.length > MAX_CHANGED_FILES) {
 			await this.sync(FIRST_SYNC_MS, list);
-			return { changes: [], untracked: list.length, note: `it changed ${list.length} files, more than Undo keeps` };
+			return { changes: [], untracked: list.length, nested, note: `it changed ${list.length} files, more than Undo keeps` };
 		}
 		const before = await this.indexed(list);
 		const changes: CommandChange[] = [];
+		const older: CommandChange[] = [];
 		for (const rel of list) {
 			if (this.skipped.has(rel)) {
 				continue;
@@ -215,13 +327,36 @@ class Shadow {
 				continue;
 			}
 			const after = now && fingerprint(now);
+			const mode = process.platform === 'win32' ? undefined : this.modes.get(rel);
 			// Only touched, or there and gone again before anyone looked.
-			if ((old && fingerprint(old)) !== after) {
-				changes.push({ path: rel, before: old, after });
+			if ((old && fingerprint(old)) === after && (!info || mode === undefined || mode === (info.mode & 0o777))) {
+				continue;
+			}
+			const change = { path: rel, before: old, after, mode };
+			if (!old && info && info.birthtimeMs > 0 && info.birthtimeMs < since - TIME_SLACK_MS) {
+				older.push(change);
+			} else {
+				changes.push(change);
+			}
+		}
+		// "New", yet older than the command. Moved here from a path that is gone now, it is still the
+		// command's doing. Otherwise it was there all along and the command only made it visible (it
+		// changed `.gitignore`, or renamed an ignored folder), and undoing that must not throw it away.
+		const moved = new Set(changes.filter(c => c.after === undefined && c.before).map(c => fingerprint(c.before!)));
+		for (const change of older) {
+			if (change.after !== undefined && moved.has(change.after)) {
+				changes.push(change);
+			} else {
+				this.hidden.add(change.path);
+				hidden++;
 			}
 		}
 		await this.sync(SYNC_MS, list);
-		return { changes, untracked, note: untracked ? 'some files were too large to keep, or not ordinary files' : undefined };
+		const notes = [
+			...(untracked ? ['some files were too large to keep, or not ordinary files'] : []),
+			...(hidden ? ['some files were ignored or private before'] : []),
+		];
+		return { changes, untracked: untracked + hidden, nested, note: notes.join('; ') || undefined };
 	}
 
 	/**
@@ -283,8 +418,12 @@ export class CommandTracker {
 	private readonly queues = new Map<string, Promise<unknown>>();
 	private swept = false;
 
-	/** @param store Folder the private repositories go in; created on first use. */
-	constructor(private readonly store: string, private readonly isSecret: IsSecret = () => false) { }
+	/**
+	 * @param store Folder the private repositories go in; created on first use.
+	 * @param secretTest Asked once per look, so the test it returns can be built once for many files.
+	 * @param appData The app's own folder, left out when the open folder is above it.
+	 */
+	constructor(private readonly store: string, private readonly secretTest: () => IsSecret = () => () => false, private readonly appData?: string) { }
 
 	/** Takes the first look at `root` ahead of time, so the first command does not wait for it. */
 	warm(root: string): void {
@@ -302,7 +441,7 @@ export class CommandTracker {
 				await shadow.sync(SYNC_MS);
 				return { id: await shadow.head() };
 			} catch (err) {
-				shadow.disabled = err instanceof Error ? err.message : String(err);
+				shadow.failed(err);
 				return undefined;
 			}
 		});
@@ -322,16 +461,17 @@ export class CommandTracker {
 
 	/** What changed since {@link start}. Never throws: a failure is reported as nothing to undo. */
 	async finish(watch: Watch): Promise<CommandChanges> {
-		const none = (note: string): CommandChanges => ({ changes: [], untracked: 0, note });
+		const none = (note: string): CommandChanges => ({ changes: [], untracked: 1, note });
 		const shadow = this.shadow(watch.root);
 		try {
 			return await this.queued(watch.root, async () => {
-				const found = await shadow.changes();
+				const found = await shadow.changes(watch.startedAt);
+				if (watch.shared) {
+					// Said even when nothing is left to see: the other command's look may have taken it in.
+					return none('another chat was running a command in this folder at the same time');
+				}
 				if (!found.changes.length && !found.untracked) {
 					return found;
-				}
-				if (watch.shared) {
-					return { changes: [], untracked: found.changes.length + found.untracked, note: 'another chat was running a command in this folder at the same time' };
 				}
 				// A checkout, commit, merge or reset moved the project to another commit. Putting the files
 				// back would leave them out of step with it; git itself is the way to undo that.
@@ -341,7 +481,7 @@ export class CommandTracker {
 				return found;
 			});
 		} catch (err) {
-			shadow.disabled = err instanceof Error ? err.message : String(err);
+			shadow.failed(err);
 			return none('the folder could not be compared');
 		} finally {
 			this.active.delete(watch);
@@ -363,7 +503,7 @@ export class CommandTracker {
 		if (!found) {
 			this.sweep();
 			const key = createHash('sha256').update(process.platform === 'win32' ? root.toLowerCase() : root).digest('hex').slice(0, 16);
-			found = new Shadow(root, path.join(this.store, String(process.pid), key), this.isSecret);
+			found = new Shadow(root, path.join(this.store, String(process.pid), key), this.secretTest, this.appData);
 			this.shadows.set(root, found);
 		}
 		return found;
@@ -396,6 +536,16 @@ export class CommandTracker {
 		const next = (this.queues.get(root) ?? Promise.resolve()).then(work, work);
 		this.queues.set(root, next.catch(() => undefined));
 		return next;
+	}
+}
+
+/** Whether the file can be opened for reading right now. */
+async function canRead(file: string): Promise<boolean> {
+	try {
+		await (await fs.promises.open(file, 'r')).close();
+		return true;
+	} catch {
+		return false;
 	}
 }
 
@@ -443,7 +593,7 @@ function runGit(args: string[], cwd: string, env: NodeJS.ProcessEnv, timeout: nu
 		child.on('close', code => {
 			clearTimeout(timer);
 			if (failure) {
-				reject(new Error(failure));
+				reject(new GiveUp(failure));
 			} else {
 				resolve({ code: code ?? 1, stdout: Buffer.concat(chunks) });
 			}

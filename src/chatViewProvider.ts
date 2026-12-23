@@ -43,7 +43,7 @@ import { ModelCatalog } from './providers/modelCatalog';
 import { ChatImage, ChatMessage, ChatProvider, entrySupportsTools, isAbortError, modelSupportsVision, streamChatWithContinuation } from './providers/types';
 import { defaultChromeProfilePath } from './providers/webCookie/chromeCookies';
 import { AttachImageChunk, UploadAssembler, readPickedImages, sanitizeInlineImages } from './remote/attachments';
-import { buildMentionContext, isSensitive, mentionable, rankFiles } from './mentions';
+import { buildMentionContext, isSensitive, mentionable, rankFiles, sensitiveTest } from './mentions';
 import { DiffSection, addWorktree, mentionFiles, changedFileDiffs, changedSections, removeWorktree, renderSections, workingTreeSections, worktreeBranchName, worktreeDirty } from './git/repo';
 import { projectFolders } from './projectFolders';
 import { pageIdsIn, prunePages } from './pages/prune';
@@ -493,7 +493,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	private readonly checkpoints = new Map<string, RunRecord[]>();
 
 	/** Per run, why some of what its commands changed cannot be undone, for the notice at its end. */
-	private readonly undoGaps = new Map<string, Set<string>>();
+	private readonly undoGaps = new Map<string, { readonly why: Set<string>; seen: boolean }>();
 
 	/** Watches the folder around commands, so `/undo` covers what they changed. Created on first use. */
 	private commandTracker?: CommandTracker;
@@ -1528,10 +1528,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		if (vscode.workspace.getConfiguration('stormcoder').get<boolean>('agent.undoCommands') === false || root.scheme !== 'file') {
 			return undefined;
 		}
-		const tracker = this.commandTracker ??= new CommandTracker(
-			path.join(this.context.globalStorageUri.fsPath, 'undo'),
-			rel => isSensitive(rel, loadGuardrails().protectedPaths),
-		);
+		const tracker = this.tracker();
 		const watch = await tracker.start(root.fsPath, sessionId);
 		if (!watch) {
 			this.noteUndoGap(runId, 'the folder could not be watched');
@@ -1544,18 +1541,37 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				return !this.recentWrites.some(w => w.sessionId !== sessionId && w.file === file && w.at >= watch.startedAt);
 			});
 			for (const c of mine) {
-				this.runRecord(sessionId, runId).checkpoint.recordCommand({ uri: vscode.Uri.joinPath(root, c.path), path: c.path, before: c.before, after: c.after });
+				this.runRecord(sessionId, runId).checkpoint.recordCommand({ uri: vscode.Uri.joinPath(root, c.path), path: c.path, before: c.before, after: c.after, mode: c.mode });
 			}
 			if (found.untracked) {
-				this.noteUndoGap(runId, found.note ?? 'some files could not be kept');
+				this.noteUndoGap(runId, found.note ?? 'some files could not be kept', true);
+			}
+			if (found.nested) {
+				this.noteUndoGap(runId, 'folders that are git repositories of their own are not covered');
 			}
 			return mine.length ? `[files this command changed: ${mine.slice(0, 12).map(c => c.after === undefined ? `${c.path} (deleted)` : c.path).join(', ')}${mine.length > 12 ? `, and ${mine.length - 12} more` : ''}]` : undefined;
 		};
 	}
 
-	/** Remembers that Undo will not cover everything run `runId`'s commands changed, and why. */
-	noteUndoGap(runId: string, why: string): void {
-		this.undoGaps.set(runId, (this.undoGaps.get(runId) ?? new Set()).add(why));
+	private tracker(): CommandTracker {
+		const storage = this.context.globalStorageUri.fsPath;
+		return this.commandTracker ??= new CommandTracker(path.join(storage, 'undo'), () => sensitiveTest(loadGuardrails().protectedPaths), path.dirname(storage));
+	}
+
+	/** Has the folder looked at while the model is still thinking, so the run's first command need not wait for it. */
+	private warmCommandUndo(): void {
+		const root = vscode.workspace.workspaceFolders?.[0]?.uri;
+		if (root?.scheme === 'file' && vscode.workspace.getConfiguration('stormcoder').get<boolean>('agent.undoCommands') !== false) {
+			this.tracker().warm(root.fsPath);
+		}
+	}
+
+	/** Remembers that Undo will not cover everything run `runId`'s commands changed, and why. `seen`: something did change that is not covered. */
+	noteUndoGap(runId: string, why: string, seen = false): void {
+		const gaps = this.undoGaps.get(runId) ?? { why: new Set<string>(), seen: false };
+		gaps.why.add(why);
+		gaps.seen ||= seen;
+		this.undoGaps.set(runId, gaps);
 	}
 
 	/**
@@ -1574,9 +1590,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	/** Names the files a finished run changed and how to take them back. Silent when it changed none. */
 	private announceCheckpoint(sessionId: string, runId: string, post: SessionPost, commandsTracked = true): void {
 		const entry = this.checkpoints.get(sessionId)?.find(c => c.runId === runId);
-		const gaps = [...this.undoGaps.get(runId) ?? []];
+		const gap = this.undoGaps.get(runId);
+		const gaps = [...gap?.why ?? []];
 		this.undoGaps.delete(runId);
 		if (!entry || entry.checkpoint.isEmpty) {
+			if (gap?.seen && commandsTracked) {
+				post({ type: 'info', message: `Undo cannot take back what this run's commands changed: ${gaps.join('; ')}.` });
+			}
 			return;
 		}
 		const files = entry.checkpoint.describe();
@@ -4448,6 +4468,7 @@ ${context.content}` }
 
 			if (mode === 'agent') {
 				const maxSteps = this.configuredMaxSteps();
+				this.warmCommandUndo();
 				await this.mcp.ensureStarted();
 				const approver = this.approverFor(sessionId, runId, controller.signal);
 				const orchestrator = new AutoOrchestrator(this.registry, this.router, approver, maxSteps, this.mcp,
@@ -4949,6 +4970,7 @@ ${context.content}` }
 		guardrails: Guardrails,
 	): Promise<RunResult> {
 		const maxSteps = this.configuredMaxSteps();
+		this.warmCommandUndo();
 		// The runner names the connected MCP tools in each request itself, and only while their
 		// schemas are offered — see `AgentRunner.outgoing`.
 		await this.mcp.ensureStarted();

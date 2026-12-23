@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { promises as fsp } from 'fs';
 import * as vscode from 'vscode';
 import { fingerprint } from './workspaceSnapshot';
 
@@ -25,6 +26,8 @@ export interface CommandWrite {
 	readonly before: Uint8Array | undefined;
 	/** Fingerprint of the bytes the command left; undefined when it deleted the file. */
 	readonly after: string | undefined;
+	/** Permission bits before the command, where the system has them. */
+	readonly mode?: number;
 }
 
 /** What {@link RunCheckpoint.restore} did, per file. */
@@ -67,6 +70,7 @@ export class RunCheckpoint {
 		after: string | undefined;
 		/** A command changed it, so the version being replaced is kept in the trash. */
 		byCommand: boolean;
+		mode?: number;
 	}>();
 
 	/** Records a write. The first write to a file fixes its "before"; every later one moves its "after". */
@@ -79,20 +83,26 @@ export class RunCheckpoint {
 			before: earlier ? earlier.before : write.before === undefined ? undefined : new TextEncoder().encode(write.before),
 			after: fingerprint(new TextEncoder().encode(write.after)),
 			byCommand: earlier?.byCommand ?? false,
+			mode: earlier?.mode,
 		});
 	}
 
-	/** Records what a command did to a file. As with {@link record}, the first "before" is the one kept. */
+	/**
+	 * Records what a command did to a file. As with {@link record}, the first "before" is the one
+	 * kept, unless the file was no longer what the run had left: someone else worked on it in
+	 * between, and their version is the one that must come back.
+	 */
 	recordCommand(write: CommandWrite): void {
 		const key = write.uri.toString();
 		const earlier = this.files.get(key);
-		const before = earlier ? earlier.before : write.before;
+		const ours = earlier && (write.before && fingerprint(write.before)) === earlier.after;
+		const before = ours ? earlier.before : write.before;
 		if (before === undefined && write.after === undefined) {
 			// Created by this run and deleted by it again: nothing is left to undo.
 			this.files.delete(key);
 			return;
 		}
-		this.files.set(key, { uri: write.uri, path: write.path, before, after: write.after, byCommand: true });
+		this.files.set(key, { uri: write.uri, path: write.path, before, after: write.after, byCommand: true, mode: ours ? earlier.mode ?? write.mode : write.mode });
 	}
 
 	/** Whether the run changed any file through its file tools. */
@@ -115,7 +125,7 @@ export class RunCheckpoint {
 	 */
 	async restore(fs: CheckpointFs = vscode.workspace.fs): Promise<RestoreReport> {
 		const report = { restored: [] as string[], removed: [] as string[], skipped: [] as string[], failed: [] as string[] };
-		for (const file of this.files.values()) {
+		for (const [key, file] of [...this.files]) {
 			let current: string | undefined;
 			try {
 				current = fingerprint(await fs.readFile(file.uri));
@@ -131,12 +141,22 @@ export class RunCheckpoint {
 					await fs.delete(file.uri, { useTrash: true });
 					report.removed.push(file.path);
 				} else {
-					if (file.byCommand && file.after !== undefined) {
-						await fs.delete(file.uri, { useTrash: true });
+					// Only its permissions changed: there is nothing to rewrite.
+					if (file.after !== fingerprint(file.before)) {
+						if (file.byCommand && file.after !== undefined) {
+							await fs.delete(file.uri, { useTrash: true });
+							// Should the write fail (a full disk), trying again has to find the file gone, not "changed".
+							file.after = undefined;
+						}
+						await fs.writeFile(file.uri, file.before);
 					}
-					await fs.writeFile(file.uri, file.before);
+					if (file.mode !== undefined && file.uri.scheme === 'file') {
+						await fsp.chmod(file.uri.fsPath, file.mode).catch(() => undefined);
+					}
 					report.restored.push(file.path);
 				}
+				// Done with: a second try, after another file failed, must not take this one for changed since.
+				this.files.delete(key);
 			} catch (err) {
 				report.failed.push(`${file.path} (${err instanceof Error ? err.message : String(err)})`);
 			}
