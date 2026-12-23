@@ -4,7 +4,8 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { ToolCall } from '../providers/types';
-import { STILL_RUNNING_PREFIX, asBoolean, commandTextOf, isVerificationCommand, normalizeToolCall } from './tools';
+import { TodoItem, parseTodoUpdate } from '../persona/todos';
+import { PIPED_CHECK_PREFIX, STILL_RUNNING_PREFIX, asBoolean, commandTextOf, isDocument, isVerificationCommand, normalizeToolCall } from './tools';
 
 /** Most characters the digest keeps; the oldest lines are dropped first. */
 const MAX_DIGEST_CHARS = 3_000;
@@ -36,16 +37,22 @@ export class WorkLog {
 	private lastVerify = '';
 	private lastVerifyFailed = false;
 
+	/** The run's checklist as it last was. */
+	private todos: readonly TodoItem[] = [];
+
 	/** Records one finished top-level tool call. */
 	record(raw: ToolCall, result: string, isError: boolean): void {
 		const call = normalizeToolCall(raw);
+		if (call.name === 'update_todos' && !isError) {
+			this.todos = parseTodoUpdate(call.args).items ?? this.todos;
+		}
 		const path = typeof call.args.path === 'string' ? call.args.path : '';
 		// What the user decided is a constraint on the work to come, so it is kept in their words.
 		const refused = isError && REFUSED.test(result);
 		const flag = refused ? ' (refused by the user)' : isError ? ' (failed)' : '';
 		let line: string | undefined;
-		// A check that went on in the background has not passed or failed yet.
-		const check = call.name === 'run_command' && !asBoolean(call.args.background) && !result.startsWith(STILL_RUNNING_PREFIX)
+		// A check that went on in the background has not passed or failed yet, and one whose exit code was lost in a pipe never says.
+		const check = call.name === 'run_command' && !asBoolean(call.args.background) && !result.startsWith(STILL_RUNNING_PREFIX) && !result.includes(PIPED_CHECK_PREFIX)
 			&& isVerificationCommand(commandTextOf(call.args));
 		if (check) {
 			this.lastVerify = commandTextOf(call.args).replace(/\s+/g, ' ').trim().slice(0, 60);
@@ -54,8 +61,10 @@ export class WorkLog {
 		if (!isError) {
 			if ((call.name === 'write_file' || call.name === 'edit_file' || call.name === 'edit_notebook') && path) {
 				this.changed.add(path);
-				this.verifiedSinceWrite = false;
-				this.lastVerifyFailed = false;
+				if (!isDocument(path)) {
+					this.verifiedSinceWrite = false;
+					this.lastVerifyFailed = false;
+				}
 			} else if (check) {
 				this.verifiedSinceWrite = true;
 			}
@@ -133,6 +142,9 @@ export class WorkLog {
 		if (text.length > MAX_DIGEST_CHARS) {
 			text = `- … earlier activity omitted\n${text.slice(text.length - MAX_DIGEST_CHARS).replace(/^[^\n]*\n/, '')}`;
 		}
-		return text;
+		// Items left open are what "continue" has to go on with.
+		return this.todos.some(t => t.status !== 'completed')
+			? `${text}${text ? '\n' : ''}- checklist when the run ended:\n${this.todos.map(t => `  - [${t.status}] ${t.content}`).join('\n')}`
+			: text;
 	}
 }

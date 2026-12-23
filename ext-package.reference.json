@@ -934,6 +934,11 @@
           "default": [],
           "description": "%config.agent.sandboxWritablePaths%"
         },
+        "stormcoder.agent.passProviderKeys": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.agent.passProviderKeys%"
+        },
         "stormcoder.agent.undoCommands": {
           "type": "boolean",
           "default": true,

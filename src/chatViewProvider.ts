@@ -30,6 +30,7 @@ import * as path from 'path';
 import { McpManager } from './mcp/manager';
 import { activeSkillsPrompt, selectEngineSkills, writeSkillsPlugin } from './engine/engineSkills';
 import { supportsNativeSignIn } from './oauth';
+import { todosToResume } from './persona/todos';
 import { buildEnvContext } from './persona/envContext';
 import { modeDoctrine, personaBase } from './persona/prompts';
 import { smallTalkKind } from './persona/smallTalk';
@@ -5723,7 +5724,9 @@ ${context.content}` }
 		// Stragglers from an earlier run in this tab only — a correction typed while this
 		// run was assembling its prompt was meant for this run, and is drained below.
 		this.dropForeignSteering(sessionId, runId);
+		const todos = todosToResume(this.sessionStore.getSession(sessionId)?.todos, messages);
 		const runner = new AgentRunner(provider, this.approverFor(sessionId, runId, params.signal), maxSteps, {
+			todos,
 			mcp: this.mcp,
 			guardrails,
 			maxContextTokens: this.configuredContextTokens(params.model, params.maxTokens, provider.info.id),
@@ -5739,7 +5742,7 @@ ${context.content}` }
 			...this.compactPromptOptions(provider, params.model, post, compactSystem),
 		});
 		let stepThinking: ThinkingStreamParser | undefined;
-		post({ type: 'todos', items: [] });
+		post({ type: 'todos', items: todos });
 		const workLog = new WorkLog();
 		// The agent reads from disk, so a save by the user is a change it cannot otherwise
 		// see: its repeat-read guard would answer the re-read with "nothing has changed

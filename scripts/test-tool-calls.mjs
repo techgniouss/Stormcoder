@@ -118,6 +118,13 @@ const KNOWN = new Set(['read_file', 'list_dir', 'search_files', 'glob_files', 'w
 		cases.map(([, want]) => want));
 }
 
+// 6b. An everyday word that is also a tool's other name is a call only when it comes with arguments.
+{
+	const known = new Set(['glob', 'read_file']);
+	assert.deepStrictEqual(extractTextToolCalls('```json\n{"name": "glob", "version": "1.0.0"}\n```', known).calls, []);
+	assert.strictEqual(extractTextToolCalls('{"name": "glob", "arguments": {"pattern": "*.ts"}}', known).calls.length, 1);
+}
+
 // 7. An unrecognized name is left as-is, so executeTool can name the real tools rather
 //    than this layer guessing.
 {
