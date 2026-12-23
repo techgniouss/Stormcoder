@@ -59,6 +59,8 @@ export interface HostEnvironment {
 	/** Stores the HTML a webview should load. */
 	setViewHtml(view: ViewId, html: string): void;
 	openExternal(url: string): Promise<boolean>;
+	/** Opens a file in the user's code editor at a line, or (`reveal`) shows it in the file manager. */
+	openFile?(file: string, how: { line?: number; reveal?: boolean }): Promise<boolean>;
 	readClipboard(): Promise<string>;
 	writeClipboard(text: string): Promise<void>;
 	/** Moves a file or folder to the OS trash. Optional: without it, `useTrash` deletes are permanent. */

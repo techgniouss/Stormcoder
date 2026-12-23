@@ -270,6 +270,10 @@ export function redactForRemote(message: Record<string, unknown> & { type: strin
 	if (message.type === 'toolStart' && 'args' in clone) {
 		clone.args = scrubValue(clone.args);
 	}
+	// The edit's diff is drawn on the desktop only; a phone asks for the changes when it wants them.
+	if (message.type === 'toolEnd') {
+		delete clone.diff;
+	}
 	if (message.type === 'toolEnd' && 'result' in clone) {
 		clone.result = scrubValue(clone.result);
 	}

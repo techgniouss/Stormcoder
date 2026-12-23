@@ -55,6 +55,14 @@ export interface TranscriptAttachment {
 	readonly content?: string;
 }
 
+/** One file a run changed, as its row in the chat shows it. */
+export interface ChangedFile {
+	readonly path: string;
+	readonly created?: boolean;
+	readonly added?: number;
+	readonly removed?: number;
+}
+
 /**
  * Something that happened during a run and is shown in the transcript without being part of the
  * conversation: a tool call (with a bounded copy of its result), an Auto phase starting, or how
@@ -71,7 +79,15 @@ export type TranscriptEvent =
 		isError?: boolean;
 		running?: boolean;
 		stopped?: boolean;
+		/** What a file write changed, for its row in the chat: the (bounded) diff and the exact line counts. */
+		diff?: string;
+		added?: number;
+		removed?: number;
 	}
+	/** A run ended; `ms` is how long it took. */
+	| { readonly type: 'run'; readonly ms?: number }
+	/** The files a run changed, and whether that was undone since. */
+	| { readonly type: 'changes'; readonly runId: string; readonly files: readonly ChangedFile[]; undone?: boolean }
 	| { readonly type: 'phase'; readonly label?: string; readonly provider?: string; readonly model?: string; readonly source?: string }
 	| { readonly type: 'prompt'; readonly id: string; readonly summary: string; readonly subject: string; readonly detail: string };
 

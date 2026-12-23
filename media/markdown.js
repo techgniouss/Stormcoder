@@ -88,6 +88,24 @@
 	}
 
 	/**
+	 * Reads "src/client.ts", "src/client.ts:42", "src/client.ts:42-50" or "src/client.ts#L42" as a
+	 * file and a line. Only a guess from the shape: the host says whether such a file exists
+	 * before anything is made clickable. Undefined for addresses, versions, plain words.
+	 * @param {string} text
+	 * @returns {{ path: string, line?: number } | undefined}
+	 */
+	function fileTarget(text) {
+		const m = /^((?:[a-z]:[\\/])?[^\s:*?"<>|#`]+?)(?:(?::|#L)(\d{1,7})(?:(?:-L?|:)\d{1,7})?)?$/i.exec(String(text).trim());
+		if (!m || m[1].length > 400 || /^[a-z][a-z0-9+.-]*:\/\//i.test(text)) { return undefined; }
+		const path = m[1];
+		const name = path.split(/[\\/]/).pop() || '';
+		// A dotted name with a letter in its extension, or a path with a folder in it and a line.
+		if (!/\.[a-z][\w-]*$/i.test(name) && !(m[2] && /[\\/]/.test(path)) && !/^(?:Makefile|Dockerfile|LICENSE)$/.test(name)) { return undefined; }
+		if (/[(){}=;,]/.test(path)) { return undefined; }
+		return m[2] ? { path, line: Number(m[2]) } : { path };
+	}
+
+	/**
 	 * Renders one line of inline markdown: code spans, links, bold, italic, strikethrough.
 	 *
 	 * Every construct that produces HTML parks it in `tokens` and leaves a placeholder
@@ -102,11 +120,17 @@
 		/** @param {string} html */
 		const hold = html => `${TOK_OPEN}${tokens.push(html) - 1}${TOK_CLOSE}`;
 
+		let source = String(text).replace(/[\u0000\u0001]/g, '');
+		// `\*` is a literal star, except in a line that holds a Windows path, where the backslash is
+		// part of what the reader needs to see (`src\*.ts`).
+		if (!/\w\\\w/.test(source)) {
+			source = source.replace(/\\([*_`~])(?![.\\]\w)/g, (_m, ch) => hold(ch));
+		}
 		// Code spans come out of the RAW text, before escaping: their content is literal, so
 		// nothing inside one may be read as markdown.
 		// U+0000/U+0001 delimit the placeholders below; literal ones in the input would be
 		// mistaken for them and splice in the wrong token (or undefined).
-		let out = String(text).replace(/[\u0000\u0001]/g, '').replace(/`([^`\n]+)`/g, (_m, code) => hold(`<code>${escapeHtml(code)}</code>`));
+		let out = source.replace(/`([^`\n]+)`/g, (_m, code) => hold(`<code>${escapeHtml(code)}</code>`));
 		out = escapeHtml(out);
 
 		// Explicit links first, so the autolinker below never sees a URL that already has an
@@ -118,7 +142,10 @@
 		out = out.replace(/(!?)\[([^\]\n]*)\]\(\s*((?:[^\s()]|\([^\s()]*\))+)\s*\)/g, (m, bang, label, url) => {
 			const href = safeHref(url);
 			if (!href) {
-				return m;
+				const file = bang || /^(?:javascript|data|vbscript):/i.test(url) ? undefined : fileTarget(url);
+				if (!file) { return m; }
+				// Text for now; the chat turns it into a link once the host has found the file.
+				return hold(`<span class="file-ref" data-path="${file.path}"${file.line ? ` data-line="${file.line}"` : ''}>${label.trim() || url}</span>`);
 			}
 			const text_ = label.trim() || href;
 			// The label is what the reader sees and the href is where the click goes; a label
@@ -134,8 +161,13 @@
 		out = out.replace(/(^|[\s(])(https?:\/\/(?:[^\s<>()]|\([^\s<>()]*\))*(?:[^\s<>().,;:!?'"]|\([^\s<>()]*\)))/g,
 			(_m, lead, url) => `${lead}${hold(`<a href="${url}">${url}</a>`)}`);
 
-		out = out.replace(/\*\*([^*\n]+)\*\*/g, (_m, s) => hold(`<strong>${s}</strong>`));
-		out = out.replace(/__([^_\n]+)__/g, (_m, s) => hold(`<strong>${s}</strong>`));
+		/** Italic inside bold: `**bold with *italic* in it**`. @param {string} s */
+		const inner = s => s.replace(/(^|[^\w*])\*(?!\s)([^*\n]+?)(?<!\s)\*(?![\w*])/g, (_m, lead, t) => `${lead}${hold(`<em>${t}</em>`)}`)
+			.replace(/(^|[^\w_])_(?!\s)([^_\n]+?)(?<!\s)_(?![\w_])/g, (_m, lead, t) => `${lead}${hold(`<em>${t}</em>`)}`);
+		out = out.replace(/\*\*(?=\S)((?:[^*\n]|\*[^*\s](?:[^*\n]*[^*\s])?\*)+?)\*\*(?!\*)/g, (_m, s) => hold(`<strong>${inner(s)}</strong>`));
+		out = out.replace(/(?<![\w_])__(?=\S)([^_\n]+)__(?![\w_])/g,
+			// `__init__` in prose is Python's name, not the word "init" in bold.
+			(m, s) => /^[a-z0-9]+$/.test(s) ? hold(m) : hold(`<strong>${s}</strong>`));
 		out = out.replace(/~~([^~\n]+)~~/g, (_m, s) => hold(`<del>${s}</del>`));
 		// Italic runs last and is the fussiest: `*` must not match a bullet or a bare
 		// multiplication sign, and `_` must not match inside snake_case identifiers, which
@@ -153,6 +185,16 @@
 		}
 		TOKEN_RE.lastIndex = 0;
 		return out;
+	}
+
+	/**
+	 * A table cell: inline markdown, and `<br>` as the line break models use there (a cell has no
+	 * other way to hold two lines). A break inside a code span is left as text.
+	 * @param {string} cell
+	 */
+	function cellHtml(cell) {
+		const marked = cell.replace(/\u0004/g, '').replace(/(`[^`]*`)|\s*<br\s*\/?>\s*/gi, (_m, code) => code || '\u0004');
+		return renderInline(marked).replace(/\u0004/g, '<br />');
 	}
 
 	/**
@@ -181,7 +223,7 @@
 		/** @param {string[]} row @param {string} tag */
 		const rowHtml = (row, tag) => '<tr>' + row.map((cell, i) => {
 			const style = align[i] ? ` style="text-align:${align[i]}"` : '';
-			return `<${tag}${style}>${renderInline(cell)}</${tag}>`;
+			return `<${tag}${style}>${cellHtml(cell)}</${tag}>`;
 		}).join('') + '</tr>';
 
 		let end = start + 2;
@@ -225,8 +267,10 @@
 	 * The blank line a model writes around a block is the same gap by another route, so a
 	 * blank line only becomes a break between two lines of prose (see `blockAdjacent`).
 	 * @param {string} text
+	 * @param {string[]} [codes] code blocks lifted out by renderProse
+	 * @param {number} [depth] how many quotes this text is inside
 	 */
-	function renderBlocks(text, codes = []) {
+	function renderBlocks(text, codes = [], depth = 0) {
 		const lines = String(text).split('\n');
 		let html = '';
 		/**
@@ -254,9 +298,6 @@
 				html += `${top.liOpen ? '</li>' : ''}</${top.tag}>`;
 			}
 		};
-		/** Blockquote depth currently open. */
-		let quoted = false;
-		const closeQuote = () => { if (quoted) { html += '</blockquote>'; quoted = false; } };
 
 		for (let i = 0; i < lines.length; i++) {
 			const line = lines[i];
@@ -266,14 +307,13 @@
 				const indent = code[1].replace(/\t/g, '    ').length;
 				// A fence indented under a list item belongs to that item, inside its <li>.
 				if (indent >= 2 && stack.length) { closeLists(indent - 1); } else { closeLists(); }
-				closeQuote();
 				html += codes[Number(code[2])] ?? '';
 				continue;
 			}
 
 			const table = renderTable(lines, i);
 			if (table) {
-				closeLists(); closeQuote();
+				closeLists();
 				html += table.html;
 				i = table.end - 1;
 				continue;
@@ -282,11 +322,12 @@
 			const quote = QUOTE.exec(line);
 			if (quote) {
 				closeLists();
-				if (!quoted) { html += '<blockquote>'; quoted = true; }
-				html += quote[1].trim() ? renderInline(quote[1]) + '<br />' : '<br />';
+				// The quoted lines are a small document of their own: lists, code and headings work in it.
+				const inside = [quote[1]];
+				for (let next; i + 1 < lines.length && (next = QUOTE.exec(lines[i + 1])); i++) { inside.push(next[1]); }
+				html += `<blockquote>${depth < 6 ? renderProse(inside.join('\n'), depth + 1) : inside.map(l => renderInline(l) + '<br />').join('')}</blockquote>`;
 				continue;
 			}
-			closeQuote();
 
 			if (HR.test(line) && !stack.length) {
 				closeLists();
@@ -364,7 +405,6 @@
 			}
 		}
 		closeLists();
-		closeQuote();
 		return html;
 	}
 
@@ -373,8 +413,9 @@
 	 * An unterminated fence — the normal state of a streaming answer — is rendered as code
 	 * to its end, so a block does not flip between prose and code as it arrives.
 	 * @param {string} text
+	 * @param {number} [depth] how many quotes this text is inside
 	 */
-	function renderProse(text) {
+	function renderProse(text, depth = 0) {
 		const lines = String(text).replace(/[\u0002\u0003]/g, '').split('\n');
 		/** @type {string[]} */
 		const codes = [];
@@ -416,7 +457,7 @@
 		}
 		// An unterminated fence — the normal state of a streaming answer — ran to the end
 		// above, so a block does not flip between prose and code as it arrives.
-		return kept.length ? renderBlocks(kept.join('\n'), codes) : '';
+		return kept.length ? renderBlocks(kept.join('\n'), codes, depth) : '';
 	}
 
 	/**
@@ -437,37 +478,133 @@
 	}
 
 	/**
-	 * Renders assistant text, splitting out reasoning blocks first. That split has to come
-	 * before the code-fence pass: reasoning frequently contains ``` of its own, which would
-	 * otherwise pair with a fence in the answer and swallow the text between them.
+	 * Splits prose where one top-level block ends and an unrelated one begins, each part with the
+	 * line breaks its trailing blank lines stand for. Rendering the parts one by one and joining
+	 * them is the same as rendering the whole, which is what lets a streaming answer keep its
+	 * finished blocks on screen and still end up exactly as a reload would draw it.
 	 * @param {string} text
+	 * @returns {{ src: string, gap: number }[]}
 	 */
-	function render(text) {
+	function splitProse(text) {
+		const lines = String(text).split('\n');
+		/** @type {{ src: string, gap: number }[]} */
+		const parts = [];
+		let from = 0;
+		let i = 0;
+		while (i < lines.length) {
+			const open = FENCE_OPEN.exec(lines[i]);
+			if (open && !(open[2][0] === '`' && open[3].includes('`'))) {
+				// Same closing rule as renderProse; an unclosed fence runs to the end.
+				let end = lines.length;
+				for (let j = i + 1; j < lines.length; j++) {
+					const close = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(lines[j]);
+					if (close && close[1][0] === open[2][0] && close[1].length >= open[2].length) { end = j; break; }
+				}
+				i = end + 1;
+				continue;
+			}
+			if (lines[i].trim() !== '' || i === from) { i++; continue; }
+			let next = i;
+			while (next < lines.length && lines[next].trim() === '') { next++; }
+			// Not before what may still belong to the block above: a list item, an indented line, a
+			// quote or a table row.
+			if (next < lines.length && !/^(\s|[-*+]\s|\d+[.)]\s|>|\|)/.test(lines[next])) {
+				const block = startsBlock(lines, next) || FENCE_OPEN.test(lines[next]);
+				parts.push({ src: lines.slice(from, next).join('\n'), gap: block ? 0 : next - i });
+				from = next;
+			}
+			i = next;
+		}
+		if (from < lines.length) { parts.push({ src: lines.slice(from).join('\n'), gap: 0 }); }
+		return parts;
+	}
+
+	/**
+	 * Assistant text as a list of independent pieces, in order. A piece whose `key` is unchanged
+	 * renders the same HTML, so a view can keep the nodes it already drew for it.
+	 *
+	 * Reasoning blocks are split out first, before any code-fence handling: reasoning often
+	 * contains ``` of its own, which would otherwise pair with a fence in the answer and swallow
+	 * the text between them.
+	 * @param {string} text
+	 * @returns {{ key: string, html: () => string }[]}
+	 */
+	function pieces(text) {
+		/** @type {{ key: string, html: () => string }[]} */
+		const out = [];
+		/** @param {string} prose */
+		const addProse = prose => {
+			for (const { src, gap } of splitProse(prose)) {
+				out.push({ key: `p${gap}:${src}`, html: () => {
+					const html = renderProse(src);
+					return html && gap && !BLOCK_END.test(html) ? html + '<br />'.repeat(gap) : html;
+				} });
+			}
+		};
 		let rest = String(text);
-		let html = '';
-		// An empty segment is not blank prose: renderBlocks turns '' into a <br />, so the
-		// usual case — reasoning opening the turn, with nothing before it — used to render a
-		// stray line break above the block and another below every closed one.
 		for (let i = 0; ; i++) {
 			const open = rest.indexOf(THINK_OPEN);
 			if (open === -1) {
-				return html + (rest ? renderProse(rest) : '');
+				if (rest) { addProse(rest); }
+				return out;
 			}
 			// The opener is written "🤔 *Thinking…*" (src/persona/thinking.ts); the face belongs to
 			// the marker, so it goes with it instead of showing as a stray emoji above the line.
 			const before = rest.slice(0, open).replace(/🤔\s*$/, '');
-			if (before.trim()) { html += renderProse(before); }
+			if (before.trim()) { addProse(before); }
 			const after = rest.slice(open + THINK_OPEN.length);
 			const close = after.indexOf(THINK_CLOSE);
 			// No closing marker yet: the block is still streaming (or the stream died in it).
-			html += renderThinking(close === -1 ? after : after.slice(0, close), i);
-			if (close === -1) {
-				return html;
-			}
+			const inner = close === -1 ? after : after.slice(0, close);
+			const index = i;
+			out.push({ key: `t${index}:${inner}`, html: () => renderThinking(inner, index) });
+			if (close === -1) { return out; }
 			rest = after.slice(close + THINK_CLOSE.length);
 		}
 	}
 
+	/**
+	 * Renders assistant text to HTML: its {@link pieces}, joined.
+	 * @param {string} text
+	 */
+	function render(text) {
+		return pieces(text).map(piece => piece.html()).join('');
+	}
+
+	/**
+	 * Renders what the user typed: as typed. Only fenced code is drawn as code; everything else is
+	 * plain text, because pasted Python or a shell comment read as markdown comes out mangled.
+	 * @param {string} text
+	 */
+	function renderPlain(text) {
+		const lines = String(text).split('\n');
+		let html = '';
+		/** @type {string[]} */
+		let plain = [];
+		const flush = () => {
+			const block = plain.join('\n').replace(/^\n+|\s+$/g, '');
+			if (block) { html += `<div class="plain">${escapeHtml(block)}</div>`; }
+			plain = [];
+		};
+		for (let i = 0; i < lines.length; i++) {
+			const open = FENCE_OPEN.exec(lines[i]);
+			if (!open || (open[2][0] === '`' && open[3].includes('`'))) { plain.push(lines[i]); continue; }
+			let end = i + 1;
+			while (end < lines.length) {
+				const close = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(lines[end]);
+				if (close && close[1][0] === open[2][0] && close[1].length >= open[2].length) { break; }
+				end++;
+			}
+			// A fence that is never closed is a person typing three backticks, not a code block.
+			if (end >= lines.length) { plain.push(lines[i]); continue; }
+			flush();
+			html += renderProse(lines.slice(i, end + 1).join('\n'));
+			i = end;
+		}
+		flush();
+		return html;
+	}
+
 	// @ts-ignore — the webview's own namespace, consumed by main.js and the renderer tests.
-	globalThis.StormMarkdown = { render, escapeHtml, STORM_BOLT_PATH };
+	globalThis.StormMarkdown = { render, renderPlain, pieces, fileTarget, escapeHtml, STORM_BOLT_PATH };
 }());

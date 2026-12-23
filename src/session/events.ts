@@ -56,13 +56,13 @@ export function boundEvents(messages: readonly TranscriptEntry[]): TranscriptEnt
 			out.push(m);
 			continue;
 		}
-		const size = (event.result?.length ?? 0) + (event.args ? JSON.stringify(event.args).length : 0);
+		const size = (event.result?.length ?? 0) + (event.diff?.length ?? 0) + (event.args ? JSON.stringify(event.args).length : 0);
 		if (size <= left) {
 			left -= size;
 			out.push(m);
 		} else {
 			const short = event.args ? Object.fromEntries(Object.entries(event.args).filter(([, v]) => typeof v !== 'string' || v.length <= 200)) : undefined;
-			out.push({ ...m, event: { ...event, args: short, result: event.result === undefined ? undefined : '(the output of this older step was not kept)' } });
+			out.push({ ...m, event: { ...event, args: short, diff: undefined, result: event.result === undefined ? undefined : '(the output of this older step was not kept)' } });
 		}
 	}
 	return out.reverse();

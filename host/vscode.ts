@@ -1562,6 +1562,14 @@ export const env = {
 	language: 'en',
 	get machineId(): string { return crypto.createHash('sha256').update(os.hostname() + os.userInfo().username).digest('hex'); },
 	openExternal: (uri: Uri | string): Thenable<boolean> => host().openExternal(typeof uri === 'string' ? uri : uri.toExternalString()),
+	/**
+	 * Opens a file of the user's in their code editor (at a line), or shows it in the file
+	 * manager. False when the embedder cannot. Not part of the real API: the caller checks the path.
+	 */
+	openFile: async (uri: Uri, how: { line?: number; reveal?: boolean } = {}): Promise<boolean> => {
+		const open = host().openFile;
+		return uri.scheme === 'file' && open ? open(uri.fsPath, how) : false;
+	},
 	asExternalUri: async (uri: Uri): Promise<Uri> => uri,
 	clipboard: {
 		readText: (): Thenable<string> => host().readClipboard(),

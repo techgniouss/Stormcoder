@@ -57,6 +57,65 @@
 		return node;
 	}
 
+	/** Preview lines drawn before "Show all"; a longer change is one click away, never silently cut. */
+	const PREVIEW_LINES = 40;
+	/** Where the host cuts a new file's preview (`write_file`), without a mark of its own. */
+	const HOST_PREVIEW_CHARS = 4000;
+
+	/**
+	 * What kind of diff line this is, as a class suffix.
+	 * @param {string} line
+	 */
+	function diffKind(line) {
+		if (line.startsWith('@@')) { return 'hunk'; }
+		if (line.startsWith('+')) { return 'add'; }
+		if (line.startsWith('-')) { return 'del'; }
+		return line.startsWith('… [') ? 'note' : 'ctx';
+	}
+
+	/**
+	 * A diff or a plain preview, one element per line so added and removed lines are coloured.
+	 * Past `limit` lines the rest waits behind a "Show all" button that says how many there are.
+	 * Shared with the edit rows in the transcript (main.js).
+	 * @param {string} text
+	 * @param {{ language?: string, limit?: number, className?: string }} [opts]
+	 */
+	function previewView(text, opts = {}) {
+		const isDiff = opts.language === 'diff';
+		const lines = String(text).split('\n');
+		const limit = opts.limit ?? PREVIEW_LINES;
+		const box = el('div', 'diff-view');
+		const pre = el('pre', `${opts.className || 'prompt-preview'} prompt-lang-${opts.language || 'text'}`);
+		/** @param {number} from @param {number} to */
+		const draw = (from, to) => {
+			for (let i = from; i < to; i++) {
+				// The newline stays in the text, so a copied selection is the diff itself.
+				pre.appendChild(el('span', isDiff ? `diff-line diff-${diffKind(lines[i])}` : 'diff-line', lines[i] + (i < lines.length - 1 ? '\n' : '')));
+			}
+		};
+		// A handful of lines over the limit is drawn: a button to reveal three lines is only in the way.
+		const first = lines.length > limit + 5 ? limit : lines.length;
+		draw(0, first);
+		box.appendChild(pre);
+		if (first < lines.length) {
+			const more = el('button', 'diff-more', `Show all ${lines.length} lines`);
+			more.setAttribute('type', 'button');
+			more.addEventListener('click', () => {
+				if (more.hidden) { return; }
+				more.hidden = true;
+				draw(first, lines.length);
+			});
+			box.appendChild(more);
+		}
+		if (!isDiff && String(text).length === HOST_PREVIEW_CHARS) {
+			box.appendChild(el('div', 'diff-cut', 'The preview stops here. The file is longer than this.'));
+		}
+		return box;
+	}
+
+	/** How long a new card ignores presses: long enough that a key or click already on its way misses it. */
+	const GUARD_MS = 500;
+
 	/**
 	 * Creates the prompt-card controller.
 	 *
@@ -66,16 +125,27 @@
 	 *   scroll?: () => void,
 	 *   activeSessionId?: () => string,
 	 *   focusComposer?: () => void,
+	 *   mayTakeFocus?: () => boolean,
+	 *   guardMs?: number,
+	 *   now?: () => number,
+	 *   later?: (fn: () => void, ms: number) => void,
+	 *   modKey?: string,
 	 * }} deps
 	 */
 	function create(deps) {
 		const scroll = deps.scroll || (() => { });
+		const guardMs = deps.guardMs ?? GUARD_MS;
+		const now = deps.now || (() => Date.now());
+		const later = deps.later || ((fn, ms) => { if (typeof setTimeout === 'function') { setTimeout(fn, ms); } });
+		const modKey = deps.modKey || 'Ctrl';
 		/**
 		 * Unanswered requests, keyed by prompt id, each with the node currently showing it.
 		 * Holding the request (not just the node) is what lets a card be redrawn after the
 		 * transcript is rebuilt; holding the node is what lets it be retired without a
 		 * DOM query.
-		 * @type {Map<string, { request: PromptRequest, card: any }>}
+		 * `armedAt` is when the card starts taking answers; `decide` is an approval's own answer
+		 * function, for the keyboard.
+		 * @type {Map<string, { request: PromptRequest, card: any, armedAt?: number, decide?: (act: 'allow' | 'always' | 'deny') => void }>}
 		 */
 		const open = new Map();
 
@@ -100,9 +170,62 @@
 			// Keep a record of what was decided, not just that something was: "Allowed: Run npm test".
 			const subject = request.type === 'askRequest' ? request.question : request.title;
 			card.appendChild(el('div', 'prompt-resolved', subject ? `${summary}: ${subject}` : summary));
+			const isDiff = request.previewLanguage === 'diff';
+			const command = isDiff ? '' : previewHead(request);
+			// "Allowed: Run a command?" says nothing a day later; the command itself does.
+			if (command) { card.appendChild(el('code', 'prompt-resolved-command', command)); }
 			const first = String(request.detail || '').split('\n').find(line => line.trim());
 			if (first) { card.appendChild(el('div', 'prompt-resolved-detail', first.trim())); }
+			if (request.preview && (isDiff || String(request.preview).trim() !== command)) {
+				const record = el('details', 'prompt-record');
+				record.appendChild(el('summary', 'tool-summary', 'What was asked'));
+				record.appendChild(previewView(request.preview, { language: request.previewLanguage, limit: Infinity }));
+				card.appendChild(record);
+			}
 			return true;
+		}
+
+		/**
+		 * The first line with text in a prompt's preview (the command, the address), shortened.
+		 * @param {PromptRequest} request
+		 */
+		function previewHead(request) {
+			const line = String(request.preview || '').split('\n').find(l => l.trim()) || '';
+			const flat = line.trim();
+			return flat.length > 200 ? flat.slice(0, 199) + '…' : flat;
+		}
+
+		/**
+		 * Whether a card takes answers yet. For its first moments it does not: a card appears in
+		 * the middle of whatever the user was doing, and a click or key already on its way must
+		 * not approve something nobody has read.
+		 * @param {string} id
+		 */
+		function armed(id) {
+			const entry = open.get(id);
+			return !!entry && now() >= (entry.armedAt || 0);
+		}
+
+		/**
+		 * Holds a card's buttons for the guard time, then lets them go.
+		 * @param {PromptRequest} request
+		 * @param {any[]} buttons
+		 */
+		function arm(request, buttons) {
+			const entry = open.get(request.id);
+			if (!entry || guardMs <= 0) { return; }
+			entry.armedAt = now() + guardMs;
+			for (const button of buttons) { button.disabled = true; }
+			later(() => { for (const button of buttons) { button.disabled = false; } }, guardMs);
+		}
+
+		/**
+		 * Gives a new card focus only when nothing else is being used: never while a text box
+		 * (the composer, above all) has it, and never onto a button that would answer the card.
+		 * @param {any} card
+		 */
+		function offerFocus(card) {
+			if (deps.mayTakeFocus && deps.mayTakeFocus()) { card.focus?.({ preventScroll: true }); }
 		}
 
 		/**
@@ -128,7 +251,9 @@
 			// A card that blocks the run is an alert: announced when it appears, and focusable.
 			card.setAttribute('role', 'alertdialog');
 			card.setAttribute('tabindex', '-1');
-			card.setAttribute('aria-label', String(request.title || request.question || 'The agent needs your answer'));
+			const title = String(request.title || request.question || 'The agent needs your answer');
+			const head = request.type === 'askRequest' || request.previewLanguage === 'diff' ? '' : previewHead(request);
+			card.setAttribute('aria-label', head ? `${title} ${head}` : title);
 			open.set(request.id, { request, card });
 			deps.container.appendChild(card);
 			return card;
@@ -142,20 +267,24 @@
 				card.appendChild(el('div', 'prompt-detail', request.detail));
 			}
 			if (request.preview) {
-				const pre = el('pre', `prompt-preview prompt-lang-${request.previewLanguage || 'text'}`, request.preview);
-				card.appendChild(pre);
+				card.appendChild(previewView(request.preview, { language: request.previewLanguage }));
 			}
 			const actions = el('div', 'prompt-actions');
-			/** @type {any} */
-			let primary;
+			/** @type {any[]} */
+			const buttons = [];
 			const feedback = textInput('prompt-feedback', 'Optional: tell the agent what to do instead…');
 
 			/** @param {'allow'|'always'|'deny'} act */
-			const decide = act => answer(
-				request.id,
-				{ approved: act !== 'deny', always: act === 'always', feedback: String(feedback.value || '').trim() },
-				act === 'deny' ? 'Denied' : act === 'always' ? 'Allowed (and for the rest of this run)' : 'Allowed',
-			);
+			const decide = act => {
+				if (!armed(request.id)) { return; }
+				answer(
+					request.id,
+					{ approved: act !== 'deny', always: act === 'always', feedback: String(feedback.value || '').trim() },
+					act === 'deny' ? 'Denied' : act === 'always' ? 'Allowed (and for the rest of this run)' : 'Allowed',
+				);
+			};
+			const entry = open.get(request.id);
+			if (entry) { entry.decide = decide; }
 
 			for (const [act, label, extra] of /** @type {[('allow'|'always'|'deny'), string, string][]} */ ([
 				['allow', 'Allow', 'prompt-primary'],
@@ -164,19 +293,25 @@
 			])) {
 				const button = el('button', `prompt-btn ${extra}`.trim(), label);
 				button.setAttribute('data-act', act);
+				button.setAttribute('type', 'button');
+				if (act !== 'always') { button.setAttribute('aria-keyshortcuts', act === 'allow' ? 'Control+Enter' : 'Escape'); }
 				button.addEventListener('click', () => decide(act));
-				if (act === 'allow') { primary = button; }
+				buttons.push(button);
 				actions.appendChild(button);
 			}
+			// Keys that nobody types by accident: Enter alone sends a message, so it never allows.
+			actions.appendChild(el('span', 'prompt-keys', `${modKey}+Enter allows, Esc denies`));
 			card.appendChild(actions);
 			// Enter in the feedback box denies: the text only changes that answer, and
 			// giving a reason is precisely why someone types there.
 			feedback.addEventListener('keydown', e => {
-				if (e.key === 'Enter') { e.preventDefault?.(); decide('deny'); }
+				if (e.isComposing || e.keyCode === 229) { return; }
+				if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) { e.preventDefault?.(); decide('deny'); }
 			});
 			card.appendChild(feedback);
+			arm(request, buttons);
 			scroll();
-			primary?.focus?.();
+			offerFocus(card);
 			return card;
 		}
 
@@ -210,7 +345,7 @@
 			/** @param {string} text */
 			const submit = text => {
 				const value = String(text || '').trim();
-				if (!value) { return; }
+				if (!value || !armed(request.id)) { return; }
 				// A multi-select answer goes out as an array too, so a label that itself contains a
 				// comma cannot be split apart; `answer` stays a string for hosts that read only that.
 				const picked = multi && chosen.size && value === [...chosen].join(', ');
@@ -222,6 +357,7 @@
 				const label = String(option && option.label || '');
 				if (!label) { continue; }
 				const button = el('button', 'prompt-option');
+				button.setAttribute('type', 'button');
 				if (multi) { button.setAttribute('aria-pressed', chosen.has(label) ? 'true' : 'false'); }
 				button.appendChild(el('span', 'prompt-option-label', label));
 				if (option.description) {
@@ -243,15 +379,18 @@
 			actions.appendChild(answerBox);
 			const send = el('button', 'prompt-btn prompt-primary', 'Send');
 			send.setAttribute('data-act', 'send');
+			send.setAttribute('type', 'button');
 			send.addEventListener('click', () => submit(answerBox.value));
 			actions.appendChild(send);
 			card.appendChild(actions);
 			answerBox.addEventListener('keydown', e => {
+				if (e.isComposing || e.keyCode === 229) { return; }
 				if (e.key === 'Enter') { e.preventDefault?.(); submit(answerBox.value); }
 			});
 			if (chosen.size) { syncChoices(); }
+			arm(request, [...buttons.map(b => b.button), send]);
 			scroll();
-			(buttons[0]?.button ?? answerBox).focus?.();
+			offerFocus(card);
 			return card;
 		}
 
@@ -300,6 +439,27 @@
 					: 'Cancelled: the run was stopped.';
 				retire(id, summary, 'prompt-answered');
 			},
+			/**
+			 * Answers the oldest approval card on screen from the keyboard. Returns whether there
+			 * was one, so the key is not also read as something else (Esc stops a run otherwise);
+			 * during the guard time it is swallowed without answering.
+			 * @param {string} sessionId
+			 * @param {'allow' | 'deny'} act
+			 */
+			key(sessionId, act) {
+				for (const { request, card, decide } of open.values()) {
+					if (card && decide && (!request.sessionId || request.sessionId === sessionId)) {
+						decide(act);
+						return true;
+					}
+				}
+				return false;
+			},
+			/**
+			 * Whether a chat has a card waiting for its user, drawn or not.
+			 * @param {string} sessionId
+			 */
+			waiting(sessionId) { return [...open.values()].some(({ request }) => request.sessionId === sessionId); },
 			/** @param {string} id */
 			has(id) { return open.has(id); },
 			/** How many prompts are still waiting; used by the tests. */
@@ -308,5 +468,5 @@
 	}
 
 	// @ts-ignore — the webview's own namespace, consumed by main.js and the card tests.
-	globalThis.StormPrompts = { create };
+	globalThis.StormPrompts = { create, previewView };
 }());

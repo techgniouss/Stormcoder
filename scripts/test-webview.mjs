@@ -316,7 +316,7 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 		...captures(tools, /^\t*name: '([a-z_]+)',$/gm),
 		...captures(todos, /^\t*name: '([a-z_]+)',$/gm),
 	]);
-	const labelled = captures(main, /^\s*case '([a-z_]+)': return /gm);
+	const labelled = captures(fs.readFileSync(url('../media/toolGroups.js'), 'utf8'), /case '([a-z]+_[a-z_]+)':/g);
 	assert.ok(labelled.includes('ask_user'), 'the question tool is labelled in the transcript');
 	const unknown = labelled.filter(t => !declared.has(t));
 	assert.deepStrictEqual(unknown, [], 'the webview labels tools that no longer exist');
@@ -386,7 +386,7 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 // stragglers, so the "undone" reply arriving after a newer run started would be discarded.
 {
 	assert.match(main, /type: 'undoRun', sessionId: s\.id, runId: undo\.runId/);
-	assert.match(host, /type: 'checkpoint', checkpointRunId: runId, files/);
+	assert.match(host, /type: 'checkpoint', checkpointRunId: runId, files, stats/);
 	assert.match(host, /type: 'checkpoint', sessionId, checkpointRunId: entry\.runId, files: remaining/);
 	assert.match(host, /case 'undoRun':[\s\S]{0,120}undoLastRun\(message\.sessionId, origin, message\.runId\)/);
 }

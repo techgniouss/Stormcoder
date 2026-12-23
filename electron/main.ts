@@ -23,6 +23,7 @@ import { folderArgument } from './launchArgs';
 import { buildMenu } from './menu';
 import { createNetFetch } from './netFetch';
 import { captureWindowState, MIN_HEIGHT, MIN_WIDTH, restoreWindowState, WindowState } from './windowState';
+import { openLocalFile } from './openFile';
 import { UpdateService, UpdaterBackend } from '../host/updater';
 import * as extension from '../src/extension';
 
@@ -536,6 +537,7 @@ if (!app.requestSingleInstanceLock()) {
 			// A session of its own: the engine's requests share no cookies or cache with the window.
 			fetch: createNetFetch(net, () => session.fromPartition('stormcoder-engine', { cache: false })),
 			openExternal: async url => { await shell.openExternal(url); return true; },
+			openFile: openLocalFile,
 			readClipboard: async () => clipboard.readText(),
 			writeClipboard: async text => clipboard.writeText(text),
 			trashItem: file => shell.trashItem(file),

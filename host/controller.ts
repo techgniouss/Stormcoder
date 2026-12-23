@@ -28,6 +28,8 @@ export interface ControllerOptions {
 	/** Delivers a message to the shell page. */
 	send(channel: string, payload: unknown): void;
 	openExternal(url: string): Promise<boolean>;
+	/** Opens a file in the user's code editor at a line, or (`reveal`) shows it in the file manager. */
+	openFile?(file: string, how: { line?: number; reveal?: boolean }): Promise<boolean>;
 	readClipboard(): Promise<string>;
 	writeClipboard(text: string): Promise<void>;
 	/** Moves a path to the OS trash (used for `useTrash` deletes). */
@@ -286,6 +288,7 @@ export class Controller {
 				this.toRenderer('view:reload', { view });
 			},
 			openExternal: url => /^(https?:\/\/|mailto:)/i.test(url) ? this.opts.openExternal(url) : Promise.resolve(false),
+			openFile: this.opts.openFile,
 			readClipboard: this.opts.readClipboard,
 			writeClipboard: this.opts.writeClipboard,
 			trash: this.opts.trashItem,

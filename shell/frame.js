@@ -372,6 +372,12 @@
 	const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? 'Cmd' : 'Ctrl';
 	const COPY_ICON = 'M5.5 5.5h7v8h-7zM3.5 10.5v-8h7';
 	const CHECK_ICON = 'M3.5 8.5l3 3 6-7';
+	const CTX = {
+		copy: COPY_ICON, plus: 'M8 3v10M3 8h10', close: 'M4 4l8 8M12 4l-8 8', all: 'M3 3h10v10H3zM5.5 6h5M5.5 8h5M5.5 10h3',
+		quote: 'M3.5 3.5v9M6.5 5h6M6.5 8h6M6.5 11h4',
+		edit: 'M3 13l1-3.5 7-7 2.5 2.5-7 7zM9.5 4l2.5 2.5',
+		branch: 'M5 2.5v7M5 12.5a1.5 1.5 0 1 0 0 .01zM11 3.5a1.5 1.5 0 1 0 0 .01zM11 5v1.5a2.5 2.5 0 0 1-2.5 2.5H5',
+	};
 	/** @param {string} d */
 	function actionIcon(d) {
 		const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -408,9 +414,19 @@
 		return (body.dataset.raw !== undefined ? body.dataset.raw : body.innerText).trim();
 	}
 
-	/** Adds a hover copy button to each message that does not have one. */
+	/**
+	 * Whether the chat would let this prompt be edited and sent again (media/main.js canEditPrompt).
+	 * @param {number} index
+	 */
+	function canEdit(index) {
+		const query = { query: true, index, allowed: false };
+		if (Number.isInteger(index)) { window.dispatchEvent(new CustomEvent('stormcoder-edit-prompt', { detail: query })); }
+		return query.allowed;
+	}
+
+	/** Adds the hover buttons (copy, and edit on the user's own prompts) to each message without them. */
 	function decorateMessages() {
-		for (const msg of document.querySelectorAll('#messages > .message')) {
+		for (const msg of document.querySelectorAll('#messages .message')) {
 			if (msg.querySelector(':scope > .msg-actions') || msg.classList.contains('info')) { continue; }
 			const bar = document.createElement('div');
 			bar.className = 'msg-actions';
@@ -431,6 +447,18 @@
 				}
 			});
 			bar.appendChild(btn);
+			if (msg instanceof HTMLElement && msg.classList.contains('user') && !msg.classList.contains('agent-message') && !msg.classList.contains('steering')) {
+				const edit = document.createElement('button');
+				edit.type = 'button';
+				edit.className = 'msg-copy';
+				edit.title = 'Edit and send again';
+				edit.setAttribute('aria-label', 'Edit and send again');
+				edit.appendChild(actionIcon(CTX.edit));
+				// Asked on every hover: a run, or a newer build of the chat, can change the answer.
+				msg.addEventListener('pointerenter', () => { edit.hidden = !canEdit(Number(msg.dataset.index)); });
+				edit.addEventListener('click', () => window.dispatchEvent(new CustomEvent('stormcoder-edit-prompt', { detail: { index: Number(msg.dataset.index) } })));
+				bar.appendChild(edit);
+			}
 			msg.appendChild(bar);
 		}
 	}
@@ -442,12 +470,6 @@
 
 	// ------------------------------------------------------------------ context menus
 
-	const CTX = {
-		copy: COPY_ICON, plus: 'M8 3v10M3 8h10', close: 'M4 4l8 8M12 4l-8 8', all: 'M3 3h10v10H3zM5.5 6h5M5.5 8h5M5.5 10h3',
-		quote: 'M3.5 3.5v9M6.5 5h6M6.5 8h6M6.5 11h4',
-		edit: 'M3 13l1-3.5 7-7 2.5 2.5-7 7zM9.5 4l2.5 2.5',
-		branch: 'M5 2.5v7M5 12.5a1.5 1.5 0 1 0 0 .01zM11 3.5a1.5 1.5 0 1 0 0 .01zM11 5v1.5a2.5 2.5 0 0 1-2.5 2.5H5',
-	};
 
 	/**
 	 * Puts `text` into the composer as a Markdown quote at the caret, ready to reply under.
@@ -496,13 +518,8 @@
 				items.push({ label: 'Copy message', icon: CTX.copy, onSelect: () => { if (body) { void copyText(messageSource(/** @type {HTMLElement} */ (body))); } } });
 			}
 			const index = msg instanceof HTMLElement && msg.classList.contains('user') ? Number(msg.dataset.index) : NaN;
-			if (Number.isInteger(index)) {
-				// The chat decides whether this prompt can still be edited (media/main.js canEditPrompt).
-				const query = { query: true, index, allowed: false };
-				window.dispatchEvent(new CustomEvent('stormcoder-edit-prompt', { detail: query }));
-				if (query.allowed) {
-					items.push({ label: 'Edit and resend', icon: CTX.edit, onSelect: () => window.dispatchEvent(new CustomEvent('stormcoder-edit-prompt', { detail: { index } })) });
-				}
+			if (canEdit(index)) {
+				items.push({ label: 'Edit and resend', icon: CTX.edit, onSelect: () => window.dispatchEvent(new CustomEvent('stormcoder-edit-prompt', { detail: { index } })) });
 			}
 			if (msg || pre) {
 				items.push({ type: 'sep' });

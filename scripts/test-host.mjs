@@ -10,7 +10,7 @@ const root = path.resolve(import.meta.dirname, '..');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mj-host-'));
 // One bundle holds both modules, so the shim and the environment it reads share an instance.
 const entry = path.join(tmp, 'entry.ts');
-fs.writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'host/vscode.ts'))};\nexport { configureHost } from ${JSON.stringify(path.join(root, 'host/env.ts'))};\n`);
+fs.writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'host/vscode.ts'))};\nexport { configureHost } from ${JSON.stringify(path.join(root, 'host/env.ts'))};\nexport * as editorLink from ${JSON.stringify(path.join(root, 'host/editorLink.ts'))};\n`);
 await esbuild.build({ entryPoints: [entry], outfile: path.join(tmp, 'host.cjs'), bundle: true, platform: 'node', format: 'cjs', logLevel: 'error' });
 const { createRequire } = await import('node:module');
 const vs = createRequire(import.meta.url)(path.join(tmp, 'host.cjs'));
@@ -232,6 +232,29 @@ assert.equal(got, '/auth-callback');
 	assert.equal(opened.at(-1), url);
 	await vs.env.openExternal(vs.Uri.parse('https://e.example/p').with({ query: 'a=b' }));
 	assert.equal(opened.at(-1), 'https://e.example/p?a=b');
+}
+
+// openFile hands a file to the embedder with its line; a host without that says no, and nothing
+// but a file is ever passed on.
+{
+	assert.equal(await vs.env.openFile(vs.Uri.file(path.join(project, 'src/a.ts')), { line: 3 }), false, 'no embedder support');
+	const asked = [];
+	env.configureHost({ ...baseEnv, openFile: async (file, how) => { asked.push([file, how]); return true; } });
+	assert.equal(await vs.env.openFile(vs.Uri.file(path.join(project, 'src/a.ts')), { line: 3 }), true);
+	assert.equal(await vs.env.openFile(vs.Uri.parse('https://e.example/p')), false);
+	assert.deepEqual(asked, [[vs.Uri.file(path.join(project, 'src/a.ts')).fsPath, { line: 3 }]]);
+	env.configureHost(baseEnv);
+}
+
+// The link an editor is given keeps odd characters inside the file's name, and the fallback
+// shows a file as text: nothing here may run it.
+{
+	const { editorUrl, textEditorCommand } = vs.editorLink;
+	assert.equal(editorUrl('vscode', 'C:\\my proj\\a#b.ts', 42), 'vscode://file/C:/my%20proj/a%23b.ts:42');
+	assert.equal(editorUrl('cursor', '/home/me/100%/x?.js'), 'cursor://file/home/me/100%25/x%3F.js');
+	assert.deepEqual(textEditorCommand('win32', 'C:\\p\\run.bat'), { program: 'notepad.exe', args: ['C:\\p\\run.bat'] });
+	assert.deepEqual(textEditorCommand('darwin', '/p/run.command'), { program: 'open', args: ['-t', '/p/run.command'] });
+	assert.equal(textEditorCommand('linux', '/p/x.desktop'), undefined);
 }
 
 // The input box re-prompts with what was typed after a validation failure.

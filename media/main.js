@@ -33,7 +33,7 @@
 
 	/**
 	 * @typedef {{ role: string, label?: string, provider?: string, model?: string, source?: string }} AutoPhase
-	 * @typedef {{ id?: string, role: 'user'|'assistant'|'tool', content: string, images?: {mimeType:string,data:string}[], attachments?: {label:string}[], kind?: 'info'|'error'|'auto'|'event', event?: any, phases?: AutoPhase[], fromAgentSession?: {id:string,title:string}, steering?: boolean, fromEditor?: boolean, page?: {id:string,title:string}, interrupted?: 'stopped'|'error'|'closed', action?: 'continue', unconfirmed?: boolean }} Msg
+	 * @typedef {{ id?: string, role: 'user'|'assistant'|'tool', content: string, images?: {mimeType:string,data:string}[], attachments?: {label:string}[], kind?: 'info'|'error'|'auto'|'event', event?: any, local?: boolean, phases?: AutoPhase[], fromAgentSession?: {id:string,title:string}, steering?: boolean, fromEditor?: boolean, page?: {id:string,title:string}, interrupted?: 'stopped'|'error'|'closed', action?: 'continue', unconfirmed?: boolean }} Msg
 	 * @typedef {{ label: string, content: string, keep?: boolean }} Attached text attached to the composer; `keep` marks what an edited prompt already had, whose text only the host holds
 	 * @typedef {{ mentions?: string[], images?: {mimeType:string,data:string}[], context?: Attached }} Extras what a queued message carries besides its text
 	 * @typedef {{ content: string, status: 'pending'|'in_progress'|'completed' }} Todo
@@ -83,7 +83,7 @@
 	/** The DOM bubble of the active session's in-flight assistant turn (model of record is `session.pending`). */
 	/** @type {HTMLElement | null} */
 	let activeAssistantBody = null;
-	/** @type {Map<string, { wrap: HTMLElement, out: HTMLElement, details: HTMLDetailsElement, summary: HTMLElement }>} running tool blocks (active session only), keyed by session + call id */
+	/** @type {Map<string, ToolCard>} running tool blocks (active session only), keyed by session + call id */
 	const toolEls = new Map();
 	let toolSeq = 0;
 	/**
@@ -154,6 +154,8 @@
 	/** Known todo statuses; anything else from the host falls back to 'pending'. */
 	const TODO_STATUSES = ['pending', 'in_progress', 'completed'];
 
+	/** The chat whose task list the user opened or closed by hand, so updates leave it alone. */
+	let todoToggled = '';
 	/** Renders the agent's task checklist for the active session (hidden when empty). */
 	function renderTodos() {
 		let panel = document.getElementById('todoPanel');
@@ -161,6 +163,10 @@
 			panel = document.createElement('div');
 			panel.id = 'todoPanel';
 			panel.className = 'todo-panel hidden';
+			// Folded or not is the user's choice once they have made one; see below.
+			panel.addEventListener('click', e => {
+				if (e.target instanceof Element && e.target.closest('summary')) { todoToggled = cur()?.id || ''; }
+			});
 			// The transcript always has a parent in the served markup; bail rather than
 			// throw if that ever stops being true, since a missing checklist is a far
 			// smaller problem than a render path that dies partway through.
@@ -173,13 +179,23 @@
 			panel.innerHTML = '';
 			return;
 		}
-		const icon = s => s === 'completed' ? '●' : s === 'in_progress' ? '◐' : '○';
-		panel.innerHTML = '<div class="todo-title">Tasks</div>' + items.map(t => {
-			const status = TODO_STATUSES.includes(t.status) ? t.status : 'pending';
-			return `<div class="todo-item todo-${status}"><span class="todo-icon">${icon(status)}</span>${escapeHtml(t.content)}</div>`;
-		}).join('');
+		const said = s => s === 'completed' ? 'Done' : s === 'in_progress' ? 'In progress' : 'To do';
+		const statuses = items.map(t => TODO_STATUSES.includes(t.status) ? t.status : 'pending');
+		const done = statuses.filter(s => s === 'completed').length;
+		const now = items[statuses.indexOf('in_progress')];
+		const finished = done === items.length;
+		const old = /** @type {HTMLDetailsElement | null} */ (panel.querySelector('details'));
+		// Open while there is work left, one line once it is all done or the run is over.
+		const open = old && todoToggled === cur().id ? old.open : cur().streaming && !finished;
+		if (todoToggled !== cur().id) { todoToggled = ''; }
+		panel.innerHTML = `<details${open ? ' open' : ''}><summary class="todo-title"><span class="todo-count">${done} of ${items.length}</span>`
+			+ `<span class="todo-now">${escapeHtml(finished ? 'All done' : now ? now.content : 'Tasks')}</span></summary><ul class="todo-list">`
+			+ items.map((t, i) => `<li class="todo-item todo-${statuses[i]}"><span class="todo-icon" aria-hidden="true"></span><span class="sr-only">${said(statuses[i])}: </span><span>${escapeHtml(t.content)}</span></li>`).join('')
+			+ '</ul></details>';
 		panel.classList.remove('hidden');
 	}
+
+	/** @typedef {{ wrap: HTMLElement, out: HTMLElement, details: HTMLDetailsElement, summary: HTMLElement, children: HTMLElement | null }} ToolCard */
 
 	const $ = (id) => /** @type {HTMLElement} */ (document.getElementById(id));
 	const els = {
@@ -375,69 +391,46 @@
 		}
 		// The source, for Copy message: the rendered text loses fences and adds UI labels.
 		body.dataset.raw = text;
-		delete body.dataset.split;
+		delete (/** @type {any} */ (body)).stormPieces;
 	}
 
 	/**
-	 * Index just past the last blank line in `text` that safely ends a top-level block (not
-	 * inside a code fence, and the next line starts a fresh block rather than continuing a
-	 * list, quote or indented block), or -1 when there is none.
-	 * @param {string} text
-	 */
-	function stableCut(text) {
-		let fence = false;
-		let cut = -1;
-		let pos = 0;
-		const lines = text.split('\n');
-		for (let i = 0; i < lines.length - 1; i++) {
-			const line = lines[i];
-			if (/^\s*(```|~~~)/.test(line)) { fence = !fence; }
-			pos += line.length + 1;
-			if (!fence && line.trim() === '' && i > 0 && lines[i - 1].trim() !== '') {
-				const next = lines[i + 1];
-				if (next.trim() !== '' && !/^(\s|[-*+]\s|\d+[.)]\s|>|\|)/.test(next) && !/^\s*(```|~~~)/.test(next)) {
-					cut = pos;
-				}
-			}
-		}
-		return cut;
-	}
-
-	/**
-	 * Streaming repaint: completed top-level blocks are rendered once and kept, only the
-	 * trailing block is re-rendered, so text selection and code scroll positions in finished
-	 * blocks survive. Reasoning blocks (indexed by position) fall back to a full render.
-	 * `commitPending` re-renders the whole turn once at the end.
+	 * Draws `text` into a message body piece by piece (see `StormMarkdown.pieces`): a piece that
+	 * has not changed keeps the nodes already on screen, so only the end of a streaming answer is
+	 * redrawn. Selections, scrolled code and opened reasoning in the finished part survive, code
+	 * blocks can be copied before the answer ends, and what is left at the end is exactly what a
+	 * reload draws, so nothing moves.
 	 * @param {HTMLElement} body
 	 * @param {string} text
 	 */
 	function setStreamingMarkdown(body, text) {
-		const cut = text.includes('*Thinking') ? -1 : stableCut(text);
-		if (cut <= 0) { setBodyMarkdown(body, text); return; }
-		const stable = text.slice(0, cut);
-		let stableEl = /** @type {HTMLElement | null} */ (body.querySelector(':scope > .stream-stable'));
-		let tailEl = /** @type {HTMLElement | null} */ (body.querySelector(':scope > .stream-tail'));
-		if (!stableEl || !tailEl || body.dataset.split !== '1' || !stable.startsWith(body.dataset.stable || '')) {
+		const holder = /** @type {HTMLElement & { stormPieces?: { key: string, nodes: ChildNode[] }[] }} */ (body);
+		let drawn = holder.stormPieces;
+		if (!drawn) {
 			body.innerHTML = '';
-			stableEl = document.createElement('div');
-			stableEl.className = 'stream-stable';
-			tailEl = document.createElement('div');
-			tailEl.className = 'stream-tail';
-			stableEl.style.display = tailEl.style.display = 'contents';
-			body.append(stableEl, tailEl);
-			body.dataset.stable = '';
-			body.dataset.split = '1';
+			drawn = holder.stormPieces = [];
 		}
-		const done = body.dataset.stable || '';
-		if (stable.length > done.length) {
-			// Only the newly completed blocks are added; earlier nodes are not touched.
-			const chunk = document.createElement('div');
-			chunk.style.display = 'contents';
-			chunk.innerHTML = renderMarkdown(stable.slice(done.length));
-			stableEl.appendChild(chunk);
-			body.dataset.stable = stable;
+		const next = StormMarkdown.pieces(text);
+		let same = 0;
+		while (same < next.length && same < drawn.length && drawn[same].key === next[same].key) { same++; }
+		const openThinking = new Set();
+		for (const { nodes } of drawn.splice(same)) {
+			for (const node of nodes) {
+				if (node instanceof HTMLDetailsElement && node.open) { openThinking.add(node.dataset.think); }
+				node.remove();
+			}
 		}
-		tailEl.innerHTML = renderMarkdown(text.slice(cut));
+		for (const { key, html } of next.slice(same)) {
+			const tpl = document.createElement('template');
+			tpl.innerHTML = html();
+			enhanceCodeBlocks(tpl.content);
+			const nodes = Array.from(tpl.content.childNodes);
+			for (const node of nodes) {
+				if (node instanceof HTMLDetailsElement && openThinking.has(node.dataset.think)) { node.open = true; }
+			}
+			body.append(...nodes);
+			drawn.push({ key, nodes });
+		}
 		body.dataset.raw = text;
 	}
 	/**
@@ -518,6 +511,9 @@
 		paperclip: { fill: 'M10.57 2.27a2.75 2.75 0 0 1 3.89 3.89l-6.72 6.72a4.25 4.25 0 0 1-6.01-6.01l6.01-6.01.71.71-6.01 6.01a3.25 3.25 0 1 0 4.6 4.6l6.72-6.72a1.75 1.75 0 1 0-2.48-2.48L4.92 9.34a.75.75 0 0 0 1.06 1.06l5.66-5.66.71.71-5.66 5.66a1.75 1.75 0 0 1-2.48-2.48l6.36-6.36z' },
 		clock: { fill: 'M8 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13zm0 1.3a5.2 5.2 0 1 0 0 10.4A5.2 5.2 0 0 0 8 2.8zm.65 1.7v3.23l2.55 1.53-.67 1.11L7.35 8.6V4.5h1.3z' },
 		sparkle: { fill: 'M8 1l1.5 4L14 6.5 9.5 8 8 12 6.5 8 2 6.5 6.5 5 8 1zm5 9l.75 2 2 .75-2 .75L13 15.5l-.75-2-2-.75 2-.75L13 10z' },
+		globe: { stroke: 'M14.5 8a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0z M1.5 8h13 M8 1.5c2 1.8 3 4 3 6.5s-1 4.7-3 6.5c-2-1.8-3-4-3-6.5s1-4.7 3-6.5z' },
+		chat: { stroke: 'M2 3h12v8H7l-3 2.5V11H2z' },
+		more: { fill: 'M3.5 7a1 1 0 1 1 0 2 1 1 0 0 1 0-2zM8 7a1 1 0 1 1 0 2 1 1 0 0 1 0-2zm4.5 0a1 1 0 1 1 0 2 1 1 0 0 1 0-2z' },
 		file: { stroke: 'M4 1.5h5l3 3v10H4z M9 1.5v3h3' },
 		folder: { stroke: 'M1.5 3.5h4.5l1.5 1.5h7v8.5h-13z' },
 		search: { stroke: 'M11.5 7a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0z M10.3 10.3l4.2 4.2' },
@@ -663,11 +659,29 @@
 
 	/** Set around a `renderAll` that must leave the scroll position alone ("Show earlier"). */
 	let renderKeepScroll = false;
+	/** True while the transcript is being rebuilt: what it draws was there before and does not arrive again. */
+	let rebuilding = false;
+	/** Rebuilds the visible chat from its messages and recorded events. */
 	function renderAll() {
-		const s = cur();
-		const keepScroll = renderKeepScroll;
 		// The whole transcript is about to be rebuilt, `pending` included.
 		cancelStreamRender();
+		// The log is a live region: a rebuild is not news to a screen reader.
+		els.messages.setAttribute('aria-busy', 'true');
+		rebuilding = true;
+		try { drawTranscript(); } finally {
+			rebuilding = false;
+			syncBusy();
+		}
+	}
+
+	/** The transcript is announced when it settles, not on every repaint of a streaming answer. */
+	function syncBusy() {
+		els.messages.setAttribute('aria-busy', String(!!cur()?.streaming));
+	}
+
+	function drawTranscript() {
+		const s = cur();
+		const keepScroll = renderKeepScroll;
 		renderStashChip();
 		if (pendingEdit && (!s || pendingEdit.sessionId !== s.id)) { pendingEdit = null; }
 		renderEditChip();
@@ -792,6 +806,11 @@
 				appendNoticeEl(s, m, at);
 				continue;
 			}
+			if (m.kind === 'info') {
+				const said = appendInfoEl(m.content);
+				if (said) { annotate(said, s, m, at); }
+				continue;
+			}
 			const body = appendMessageEl(m.role, m.content, m.images);
 			if (m.kind) { body.parentElement?.classList.add(m.kind === 'auto' ? 'info' : m.kind); }
 			// Which transcript entry this bubble is, for "Edit and resend" (see beginPromptEdit).
@@ -815,10 +834,12 @@
 		} else {
 			foldToolCards();
 		}
-		renderUndoBar(s);
+		foldWork(s);
+		renderChanges(s);
 		// Re-attach the in-flight assistant bubble when switching back to a streaming tab.
 		if (s.pending !== null) {
-			activeAssistantBody = appendMessageEl('assistant', s.pending);
+			activeAssistantBody = appendMessageEl('assistant', '');
+			setStreamingMarkdown(activeAssistantBody, s.pending);
 			activeAssistantBody.parentElement?.classList.add('streaming');
 			if (s.pending === '') { activeAssistantBody.parentElement?.classList.add('awaiting'); }
 		}
@@ -826,6 +847,8 @@
 		// a strip left over from the tab we just switched away from.
 		if (s.streaming) { startWorking(); } else { stopWorking(); }
 		renderOpenPrompts();
+		renderPlanBar(s);
+		linkFiles();
 		if (!keepScroll) { scrollToBottom(true); }
 	}
 
@@ -871,7 +894,7 @@
 	 */
 	function offerAt(s) {
 		for (let i = s.streaming ? -1 : s.messages.length - 1; i >= 0 && s.messages[i].kind; i--) {
-			if (s.messages[i].kind === 'error' || s.messages[i].action === 'continue') { return i; }
+			if (!s.messages[i].local && (s.messages[i].kind === 'error' || s.messages[i].action === 'continue')) { return i; }
 		}
 		return -1;
 	}
@@ -911,7 +934,7 @@
 		const at = offerAt(s);
 		const m = at >= 0 ? s.messages[at] : undefined;
 		const wrap = m && m.id ? /** @type {HTMLElement | null} */ (els.messages.querySelector(`[data-turn="${CSS.escape(m.id)}"]`)) : null;
-		if (m && wrap) { addNoticeActions(wrap, s, m); keepWorkingLast(); }
+		if (m && wrap) { addNoticeActions(wrap, s, m); }
 	}
 
 	/** Carries on with the task whose run was cut short. @param {Session} s */
@@ -944,6 +967,13 @@
 	function renderEvent(s, ev, cards) {
 		if (ev.kind === 'phase') {
 			appendPhaseHeader(ev.label, ev.provider, ev.model, ev.source);
+		} else if (ev.kind === 'run' || ev.kind === 'changes') {
+			// Drawn by foldWork and renderChanges, which need to know where the run ended.
+			const mark = document.createElement('span');
+			mark.className = 'run-mark';
+			mark.hidden = true;
+			runMarks.set(mark, ev);
+			els.messages.appendChild(mark);
 		} else if (ev.kind === 'node') {
 			// Cards still waiting on an answer are redrawn by `prompts.reattach`; only the
 			// settled ones (and edit bars) are kept as nodes.
@@ -969,6 +999,9 @@
 		t.summary.textContent = 'stopped';
 	}
 
+	/** The recorded event behind each hidden marker `renderEvent` leaves. @type {WeakMap<Element, any>} */
+	const runMarks = new WeakMap();
+
 	/** Longest tool output drawn in full; beyond it the middle is cut (Copy still has it all). */
 	const TOOL_OUT_MAX = 4000;
 	/** @param {string} text */
@@ -979,17 +1012,43 @@
 		return `${head}\n… ${text.length - head.length - tail.length} more chars omitted …\n${tail}`;
 	}
 
+	/** Whether a finished call is an edit whose row shows what changed. @param {any} ev */
+	function isEditRow(ev) {
+		return !ev.isError && typeof ev.diff === 'string' && ev.diff !== '';
+	}
+
+	/**
+	 * "+12 -3" for a changed file, as two coloured numbers.
+	 * @param {number} added
+	 * @param {number} removed
+	 */
+	function lineCounts(added, removed) {
+		const box = document.createElement('span');
+		box.className = 'line-counts';
+		box.innerHTML = `<span class="count-add">+${Number(added) || 0}</span> <span class="count-del">-${Number(removed) || 0}</span>`;
+		return box;
+	}
+
 	/**
 	 * Fills a card from a finished tool event.
-	 * @param {{ wrap: HTMLElement, out: HTMLElement, details: HTMLDetailsElement, summary: HTMLElement }} t
+	 * @param {ToolCard} t
 	 * @param {any} ev
 	 */
 	function finishToolCard(t, ev) {
 		const full = String(ev.result ?? '');
+		const edit = isEditRow(ev);
 		t.wrap.classList.remove('running');
 		t.wrap.classList.toggle('tool-error', !!ev.isError);
+		t.wrap.classList.toggle('tool-edit', edit);
+		if (edit) {
+			t.summary.replaceChildren(lineCounts(ev.added, ev.removed));
+			t.out.replaceWith(StormPrompts.previewView(ev.diff, { language: 'diff', className: 'tool-diff' }));
+			t.wrap.classList.add('has-output');
+			return;
+		}
 		t.out.textContent = clipToolOutput(full);
-		t.summary.textContent = summarizeToolResult(ev.name, full, ev.isError);
+		t.summary.textContent = StormToolGroups.result(ev.name, full, !!ev.isError);
+		t.wrap.classList.toggle('has-output', !!full.trim());
 		// Failures stay open: an error the user has to click to discover is a bug report waiting to happen.
 		t.details.open = !!ev.isError;
 		if (!full || t.details.querySelector(':scope > .tool-out-bar')) { return; }
@@ -1020,52 +1079,220 @@
 	}
 
 	/**
-	 * The Undo bar under the tab's latest run that changed files (see the host's `checkpoint`
-	 * message). Kept on the session in memory only, like the host's own record of what to
-	 * restore, so it goes away on reload exactly when the undo itself stops being possible.
+	 * Draws "Changed 3 files, +86 -12" for every run that changed files, where that run ended: a
+	 * row per file that opens its diff, and, on the latest run while the host can still take it
+	 * back, Undo. The host keeps what to restore in memory only, so Undo goes away on a reload.
+	 * @param {Session} s
 	 */
-	function renderUndoBar(s) {
-		els.messages.querySelector('.undo-bar')?.remove();
-		if (!s.undo || !s.undo.files.length) { return; }
-		const undo = s.undo;
-		const bar = document.createElement('div');
-		bar.className = 'edit-apply undo-bar';
-		const label = document.createElement('span');
-		label.textContent = 'Changed';
-		const list = document.createElement('details');
-		list.className = 'undo-files';
-		const listHead = document.createElement('summary');
-		listHead.textContent = `${undo.files.length} file${undo.files.length === 1 ? '' : 's'}`;
-		const ul = document.createElement('ul');
-		for (const file of undo.files) {
-			const li = document.createElement('li');
-			li.textContent = file;
-			ul.appendChild(li);
+	function renderChanges(s) {
+		els.messages.querySelectorAll('.changes-card').forEach(n => n.remove());
+		const recorded = (sessionEvents.get(s.id) || []).filter(ev => ev.kind === 'changes');
+		if (s.undo && s.undo.files.length && !recorded.some(ev => ev.runId === s.undo?.runId)) {
+			// Known to be undoable, but its record is gone (the saved state was cleared).
+			els.messages.appendChild(changesCard(s, { runId: s.undo.runId, files: s.undo.files.map(path => ({ path: path.replace(/ \(new\)$/, ''), created: / \(new\)$/.test(path) })) }));
 		}
-		list.append(listHead, ul);
-		const button = document.createElement('button');
-		button.type = 'button';
-		button.textContent = 'Undo';
-		button.title = 'Restore these files to how they were before this run';
-		button.addEventListener('click', () => {
-			button.disabled = true;
-			button.textContent = 'Undoing…';
-			vscode.postMessage({ type: 'undoRun', sessionId: s.id, runId: undo.runId });
-		});
-		bar.append(label, list, button);
+		for (const mark of els.messages.querySelectorAll('.run-mark')) {
+			const ev = runMarks.get(mark);
+			if (ev?.kind === 'changes') { mark.after(changesCard(s, ev)); }
+		}
+	}
+
+	/**
+	 * @param {Session} s
+	 * @param {{ runId: string, undone?: boolean, files: { path: string, created?: boolean, added?: number, removed?: number }[] }} ev
+	 */
+	function changesCard(s, ev) {
+		const undoable = !!s.undo && s.undo.runId === ev.runId && s.undo.files.length > 0;
+		const card = document.createElement('div');
+		card.className = 'changes-card' + (undoable ? ' undo-bar' : '');
+		const head = document.createElement('div');
+		head.className = 'changes-head';
+		const title = document.createElement('span');
+		title.className = 'changes-title';
+		title.textContent = `${ev.undone ? 'Undone: changes to' : 'Changed'} ${ev.files.length} file${ev.files.length === 1 ? '' : 's'}`;
+		head.appendChild(title);
+		const counted = ev.files.every(f => typeof f.added === 'number');
+		if (counted && !ev.undone) {
+			head.appendChild(lineCounts(ev.files.reduce((n, f) => n + (f.added || 0), 0), ev.files.reduce((n, f) => n + (f.removed || 0), 0)));
+		}
+		const actions = document.createElement('span');
+		actions.className = 'changes-actions';
+		if (undoable && s.undo) {
+			const undo = s.undo;
+			const button = document.createElement('button');
+			button.type = 'button';
+			button.className = 'quiet-button';
+			button.textContent = 'Undo';
+			button.title = 'Put these files back as they were before this run. Changes made by commands it ran are not tracked.';
+			button.addEventListener('click', () => {
+				button.disabled = true;
+				button.textContent = 'Undoing…';
+				vscode.postMessage({ type: 'undoRun', sessionId: s.id, runId: undo.runId });
+			});
+			actions.appendChild(button);
+		}
 		// Inside the desktop shell the chat is a frame; the shell owns the Changes view.
-		if (window.parent !== window) {
+		if (window.parent !== window && !ev.undone) {
 			const review = document.createElement('button');
 			review.type = 'button';
+			review.className = 'quiet-button';
 			review.textContent = 'Review changes';
 			review.title = 'See what changed, then stage, commit and push';
-			review.addEventListener('click', () => {
-				window.parent.postMessage({ mj: 'openChanges', files: undo.files }, location.origin);
-			});
-			bar.append(review);
+			review.addEventListener('click', () => openChanges(ev.files.map(f => f.path)));
+			actions.appendChild(review);
 		}
-		els.messages.appendChild(bar);
+		head.appendChild(actions);
+		card.appendChild(head);
+		if (ev.undone) { return card; }
+		const SHOWN = 8;
+		const list = document.createElement('ul');
+		list.className = 'changes-files';
+		const row = f => {
+			const li = document.createElement('li');
+			const open = document.createElement('button');
+			open.type = 'button';
+			open.className = 'changes-file';
+			const name = document.createElement('span');
+			name.className = 'changes-path';
+			// The folder part gives way first in a narrow window, so the file's own name stays.
+			const cut = f.path.lastIndexOf('/') + 1;
+			const dir = document.createElement('span');
+			dir.className = 'changes-dir';
+			dir.textContent = f.path.slice(0, cut);
+			const base = document.createElement('span');
+			base.className = 'changes-base';
+			base.textContent = f.path.slice(cut);
+			name.append(dir, base);
+			open.append(name);
+			if (f.created) {
+				const tag = document.createElement('span');
+				tag.className = 'changes-new';
+				tag.textContent = 'new';
+				open.append(tag);
+			}
+			if (typeof f.added === 'number') { open.append(lineCounts(f.added, f.removed || 0)); }
+			open.title = `Show what changed in ${f.path}`;
+			open.addEventListener('click', () => openFileRef(f.path, undefined, true));
+			open.dataset.path = f.path;
+			li.appendChild(open);
+			return li;
+		};
+		for (const f of ev.files.slice(0, SHOWN)) { list.appendChild(row(f)); }
+		if (ev.files.length > SHOWN) {
+			const li = document.createElement('li');
+			const more = document.createElement('button');
+			more.type = 'button';
+			more.className = 'changes-file changes-more';
+			more.textContent = `${ev.files.length - SHOWN} more`;
+			more.addEventListener('click', () => { li.replaceWith(...ev.files.slice(SHOWN).map(row)); });
+			li.appendChild(more);
+			list.appendChild(li);
+		}
+		card.appendChild(list);
+		return card;
 	}
+
+	/** Opens the shell's Changes view on these files. @param {string[]} files */
+	function openChanges(files) {
+		window.parent.postMessage({ mj: 'openChanges', files }, location.origin);
+	}
+
+	// ---- Files named in the chat ----------------------------------------------------
+	// `src/client.ts:42` in an answer, a file link, the path on a tool row: a link once the host
+	// has said that the file is in the project. Click opens its diff when this chat changed it,
+	// the user's editor otherwise; right-click, or the menu key, offers both and its folder.
+
+	/** What the host has said about each path in each chat: its name in the project, or '' for not a file. @type {Map<string, string>} */
+	const knownFiles = new Map();
+	const fileKey = path => (cur()?.id || '') + SEP + path;
+
+	/** Asks about the paths on screen that have not been looked up, and links the ones that have. */
+	function linkFiles() {
+		const s = cur();
+		if (!s || SETTINGS_ONLY) { return; }
+		/** @type {Set<string>} */
+		const ask = new Set();
+		/** @param {HTMLElement} el @param {string} path @param {number} [line] */
+		const consider = (el, path, line) => {
+			const known = knownFiles.get(fileKey(path));
+			if (known === undefined) { ask.add(path); return; }
+			if (!known || el.classList.contains('file-link')) { return; }
+			el.classList.add('file-link');
+			el.dataset.path = known;
+			if (line) { el.dataset.line = String(line); }
+			el.tabIndex = 0;
+			el.setAttribute('role', 'link');
+			el.title = `Open ${known}${line ? ` at line ${line}` : ''}`;
+		};
+		for (const el of /** @type {NodeListOf<HTMLElement>} */ (els.messages.querySelectorAll('.message.assistant:not(.streaming) .body code:not(pre code):not(.file-link)'))) {
+			const target = StormMarkdown.fileTarget(el.textContent || '');
+			if (target) { consider(el, target.path, target.line); }
+		}
+		for (const el of /** @type {NodeListOf<HTMLElement>} */ (els.messages.querySelectorAll('.file-ref:not(.file-link)'))) {
+			if (el.dataset.path && !el.closest('.streaming')) { consider(el, el.dataset.path, Number(el.dataset.line) || undefined); }
+		}
+		if (ask.size) {
+			const paths = [...ask].slice(0, 200);
+			// Unknown until answered; marked now so the same question is not asked on every redraw.
+			for (const path of paths) { knownFiles.set(fileKey(path), ''); }
+			vscode.postMessage({ type: 'fileRefs', sessionId: s.id, paths });
+		}
+	}
+
+	/** Files this chat's runs changed, by path. @param {Session} s */
+	function changedPaths(s) {
+		return new Set((sessionEvents.get(s.id) || []).filter(ev => ev.kind === 'changes' && !ev.undone).flatMap(ev => ev.files.map(f => f.path)));
+	}
+
+	/**
+	 * @param {string} path
+	 * @param {number} [line]
+	 * @param {boolean} [diff] the diff is wanted, whatever is known about the file
+	 */
+	function openFileRef(path, line, diff = false) {
+		const s = cur();
+		if (!s) { return; }
+		if (window.parent !== window && (diff || changedPaths(s).has(path))) { openChanges([path]); return; }
+		vscode.postMessage({ type: 'openFile', sessionId: s.id, path, line, where: 'editor' });
+	}
+
+	/** @param {HTMLElement} el @param {any} anchor */
+	function openFileMenu(el, anchor) {
+		const s = cur();
+		const path = el.dataset.path || '';
+		const menu = /** @type {any} */ (window).StormMenu;
+		if (!s || !menu || !path) { return false; }
+		const line = Number(el.dataset.line) || undefined;
+		const items = [];
+		if (window.parent !== window && changedPaths(s).has(path)) { items.push({ label: 'Show changes', onSelect: () => openChanges([path]) }); }
+		items.push({ label: line ? `Open in editor at line ${line}` : 'Open in editor', onSelect: () => vscode.postMessage({ type: 'openFile', sessionId: s.id, path, line, where: 'editor' }) });
+		items.push({ label: 'Show in folder', onSelect: () => vscode.postMessage({ type: 'openFile', sessionId: s.id, path, where: 'folder' }) });
+		items.push({ label: 'Copy path', onSelect: () => { void copyToClipboard(path); } });
+		menu.open({ anchor, placement: anchor instanceof Element ? 'bottom-start' : 'point', items, minWidth: 200, ariaLabel: path });
+		return true;
+	}
+
+	/** @param {Event} e @returns {HTMLElement | null} */
+	const fileLinkOf = e => e.target instanceof Element ? /** @type {HTMLElement | null} */ (e.target.closest('.file-link, .changes-file[data-path]')) : null;
+	els.messages.addEventListener('click', e => {
+		const el = fileLinkOf(e);
+		if (!el || !el.classList.contains('file-link')) { return; }
+		// On a tool row the path sits in the row's own summary, which would open or close too.
+		e.preventDefault();
+		e.stopPropagation();
+		openFileRef(el.dataset.path || '', Number(el.dataset.line) || undefined);
+	});
+	els.messages.addEventListener('keydown', e => {
+		const el = fileLinkOf(e);
+		if (!el) { return; }
+		if ((e.key === 'Enter' || e.key === ' ') && el.classList.contains('file-link')) { e.preventDefault(); openFileRef(el.dataset.path || '', Number(el.dataset.line) || undefined); }
+		if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) { e.preventDefault(); openFileMenu(el, el); }
+	});
+	// Before the shell's own message menu (shell/frame.js listens on the document).
+	els.messages.addEventListener('contextmenu', e => {
+		const el = fileLinkOf(e);
+		if (el && openFileMenu(el, { x: e.clientX, y: e.clientY })) { e.preventDefault(); e.stopPropagation(); }
+	});
 
 	/**
 	 * A page the agent wrote (`show_page`), shown in the transcript. The frame is sealed: no
@@ -1108,8 +1335,7 @@
 			head.appendChild(grow);
 			wrap.appendChild(frame);
 		}
-		els.messages.appendChild(wrap);
-		keepWorkingLast();
+		addToTranscript(wrap);
 		return wrap;
 	}
 
@@ -1131,7 +1357,13 @@
 		roleEl.textContent = role === 'user' ? 'You' : 'Assistant';
 		const body = document.createElement('div');
 		body.className = 'body';
-		setBodyMarkdown(body, content);
+		if (role === 'user') {
+			// What the user typed is shown as typed, not read as markdown.
+			body.innerHTML = StormMarkdown.renderPlain(content);
+			body.dataset.raw = content;
+		} else {
+			setBodyMarkdown(body, content);
+		}
 		if (images && images.length) {
 			const gallery = document.createElement('div');
 			gallery.className = 'message-images';
@@ -1151,8 +1383,47 @@
 		enhanceCodeBlocks(body);
 		wrap.appendChild(roleEl);
 		wrap.appendChild(body);
-		els.messages.appendChild(wrap);
-		keepWorkingLast();
+		addToTranscript(wrap);
+		return body;
+	}
+
+	/**
+	 * Adds an element at the end of the transcript. The working strip stays below it by its flex
+	 * order, not by being moved, and only something new plays the entrance: rebuilding the
+	 * transcript, or something leaving it, makes nothing already read fade in again.
+	 * @param {HTMLElement} el
+	 * @param {Element | null} [before]
+	 */
+	function addToTranscript(el, before = null) {
+		if (!rebuilding) {
+			el.classList.add('enter');
+			el.addEventListener('animationend', e => { if (e.target === el) { el.classList.remove('enter'); } });
+		}
+		els.messages.insertBefore(el, before);
+	}
+
+	/** The host's token count for a finished run: small print, so it goes inside the folded work. @param {string} text */
+	function isRunLedger(text) {
+		return /^Run finished in .+ estimated input tokens /.test(text);
+	}
+
+	/**
+	 * An information line in the transcript.
+	 * @param {string} content
+	 * @param {Element | null} [before]
+	 */
+	function appendInfoEl(content, before = null) {
+		// Said by the "Changed files" card, with the counts and the Undo button themselves.
+		if (/^This run changed \d+ file\(s\): .* \/undo to restore them/s.test(content)) { return null; }
+		const wrap = document.createElement('div');
+		wrap.className = 'message assistant info' + (isRunLedger(content) ? ' run-ledger' : '');
+		const body = document.createElement('div');
+		body.className = 'body';
+		setBodyMarkdown(body, content);
+		wrap.appendChild(body);
+		els.messages.querySelector('.empty')?.remove();
+		els.messages.classList.remove('is-empty');
+		addToTranscript(wrap, before);
 		return body;
 	}
 	/**
@@ -1181,8 +1452,9 @@
 	 * @param {Session} s
 	 * @param {Msg} m
 	 * @param {number} at
+	 * @param {Element | null} [before]
 	 */
-	function appendNoticeEl(s, m, at) {
+	function appendNoticeEl(s, m, at, before) {
 		els.messages.querySelector('.empty')?.remove();
 		els.messages.classList.remove('is-empty');
 		const wrap = document.createElement('div');
@@ -1214,8 +1486,7 @@
 			}
 			wrap.appendChild(actions);
 		}
-		els.messages.appendChild(wrap);
-		keepWorkingLast();
+		addToTranscript(wrap, before);
 		return wrap;
 	}
 
@@ -1245,42 +1516,52 @@
 	}
 
 	/**
-	 * Renders a tool-call card. `container`, when given, is a sub-agent's `.tool-children`
-	 * group (see `childrenContainer`) rather than the top-level transcript — a delegate's
-	 * own tool activity nests under its `spawn_subagent` card instead of appearing as an
-	 * unrelated top-level event.
+	 * Renders a tool call as one row: icon, what it did, a muted result, and a chevron when there
+	 * is output to open. `container`, when given, is a sub-agent's `.tool-children` group (see
+	 * `childrenContainer`) rather than the top-level transcript, so a delegate's own tool activity
+	 * nests under its `spawn_subagent` row.
+	 * @returns {ToolCard}
 	 */
 	function appendToolEl(name, args, container) {
 		const wrap = document.createElement('div');
 		wrap.className = 'tool running';
 		wrap.dataset.tool = String(name);
-		const head = document.createElement('div');
-		head.className = 'tool-head';
-		head.innerHTML = icon(toolIcon(name), 13);
-		const headText = document.createElement('span');
-		headText.textContent = toolLabel(name, args);
-		head.appendChild(headText);
 		const details = document.createElement('details');
-		const summary = document.createElement('summary');
-		summary.className = 'tool-summary';
+		const head = document.createElement('summary');
+		head.className = 'tool-head';
+		head.innerHTML = icon(/** @type {keyof typeof ICONS} */ (StormToolGroups.icon(name)), 14);
+		const label = document.createElement('span');
+		label.className = 'tool-label';
+		const what = StormToolGroups.target(name, args);
+		if (what.path) {
+			const file = document.createElement('span');
+			file.className = 'file-ref';
+			file.dataset.path = what.path;
+			if (what.line) { file.dataset.line = String(what.line); }
+			file.textContent = what.text;
+			label.append(what.verb + ' ', file);
+		} else {
+			label.textContent = StormToolGroups.label(name, args);
+		}
+		label.title = StormToolGroups.label(name, args);
+		const summary = document.createElement('span');
+		summary.className = 'tool-result';
 		summary.textContent = 'running…';
-		// A tool call is the longest wait in a run, so it gets an animated mark too — drawn from
-		// the same rotating set as the working indicator, otherwise the bolt was the only
-		// glyph a user ever saw (the four only rotated in the brief empty-bubble window).
-		// An <svg> holds no text nodes, so summary.textContent stays exactly 'running…',
-		// which the stop/cleanup path at 'stopped' compares against.
+		// A tool call is the longest wait in a run, so it gets an animated mark too. An <svg> holds
+		// no text, so summary.textContent stays exactly 'running…', which the stop path compares.
 		const mark = document.createElement('span');
 		mark.className = 'tool-glyph';
+		mark.setAttribute('aria-hidden', 'true');
 		mark.innerHTML = pickToolGlyph();
 		summary.insertBefore(mark, summary.firstChild);
+		head.append(label, summary);
+		// Nothing to open until there is output (or a delegate's own calls).
+		head.addEventListener('click', e => { if (!wrap.classList.contains('has-output')) { e.preventDefault(); } });
 		const out = document.createElement('pre');
 		out.className = 'tool-out';
-		details.appendChild(summary);
-		details.appendChild(out);
-		wrap.appendChild(head);
+		details.append(head, out);
 		wrap.appendChild(details);
-		(container || els.messages).appendChild(wrap);
-		keepWorkingLast();
+		if (container) { container.appendChild(wrap); } else { addToTranscript(wrap); }
 		scrollToBottom();
 		return { wrap, out, details, summary, children: null };
 	}
@@ -1308,6 +1589,8 @@
 		return el.classList.contains('tool')
 			&& !el.classList.contains('running')
 			&& !el.classList.contains('tool-error')
+			// An edit is what the user came for: its row, with its counts, stays in view.
+			&& !el.classList.contains('tool-edit')
 			&& !el.querySelector('.tool.running, .tool.tool-error');
 	}
 
@@ -1380,89 +1663,101 @@
 		flush();
 	}
 
-	function summarizeArgs(args) {
-		try {
-			const s = JSON.stringify(args);
-			return s.length > 80 ? s.slice(0, 77) + '…' : s;
-		} catch { return ''; }
+	/**
+	 * Folds what each finished run did, from the prompt to its answer, into one line ("Worked for
+	 * 2m 14s, 18 steps") that opens again, so the answer stands next to the question. Failed calls,
+	 * errors, pages and approvals still open stay in view below it. A run that ended without an
+	 * answer is left as it is: there the work is all there is to read. So is everything when the
+	 * user asked to see every call (`toolCalls: all`).
+	 * @param {Session} s
+	 */
+	function foldWork(s) {
+		if (toolCallsMode === 'all') { return; }
+		/** @type {HTMLElement[]} */
+		let segment = [];
+		const isPrompt = el => el.classList.contains('message') && el.classList.contains('user')
+			&& !el.classList.contains('steering') && !el.classList.contains('agent-message');
+		const isAnswer = el => el.classList.contains('assistant') && !el.classList.contains('info')
+			&& !el.classList.contains('error') && !el.classList.contains('page');
+		const flush = () => {
+			const els_ = segment;
+			segment = [];
+			if (els_.some(el => el.classList.contains('work-fold'))) { return; }
+			let answer = els_.length - 1;
+			while (answer >= 0 && !isAnswer(els_[answer])) { answer--; }
+			// Work after the last words means they were not the answer (a stopped run).
+			if (answer < 1 || els_.slice(answer + 1).some(el => el.matches('.tool, .tool-group'))) { return; }
+			const work = els_.slice(0, answer);
+			const steps = work.reduce((n, el) => n + (el.classList.contains('tool') ? 1 : 0) + (el.classList.contains('tool-group') ? el.querySelectorAll(':scope > .tool-group-body > .tool').length : 0), 0);
+			const inside = work.filter(el => !el.matches('.tool-error, .message.error, .message.page, .prompt-open, .run-mark'));
+			if (!steps || inside.length < 2) { return; }
+			const run = els_.map(el => runMarks.get(el)).find(ev => ev?.kind === 'run');
+			const failed = work.filter(el => el.classList.contains('tool-error'));
+			const fold = document.createElement('details');
+			fold.className = 'work-fold';
+			const head = document.createElement('summary');
+			head.className = 'tool-summary work-summary';
+			head.textContent = StormToolGroups.workSummary(steps, run?.ms, failed.length);
+			const body = document.createElement('div');
+			body.className = 'work-body';
+			fold.append(head, body);
+			els.messages.insertBefore(fold, els_[0]);
+			body.append(...inside, ...els_.filter(el => el.classList.contains('run-ledger')));
+			// Shut, like every other row: the answer says how it was dealt with.
+			for (const el of failed) { const d = el.querySelector('details'); if (d) { d.open = false; } }
+		};
+		for (const el of /** @type {HTMLElement[]} */ (Array.from(els.messages.children))) {
+			if (el === workingEl || el.classList.contains('changes-card')) { continue; }
+			if (isPrompt(el)) { flush(); } else if (!el.classList.contains('show-earlier')) { segment.push(el); }
+		}
+		// The last run is only folded once it is over.
+		if (!s.streaming) { flush(); }
 	}
 
 	/**
-	 * Human-readable header for a tool call: "Read src/foo.ts" rather than the raw
-	 * call signature with its JSON arguments. Unknown tools (MCP servers contribute
-	 * their own) fall back to the signature form, which is still accurate.
+	 * After a finished plan: build it, or say what to change. A reply that is not a plan (a
+	 * question back, a greeting) gets no bar.
+	 * @param {Session} s
 	 */
-	function toolLabel(name, args) {
-		const a = args || {};
-		const path = typeof a.path === 'string' ? a.path : '';
-		switch (name) {
-			case 'read_file': return `Read ${path}`;
-			case 'list_dir': return `List ${path || '.'}`;
-			case 'search_files': return `Search ${JSON.stringify(a.query ?? '')}${a.glob ? ` in ${a.glob}` : ''}`;
-			case 'glob_files': return `Find ${String(a.pattern ?? '')}`;
-			case 'write_file': return `Write ${path}`;
-			case 'edit_file': return `Edit ${path}`;
-			case 'run_command': return `Run ${trimLabel(String(a.command ?? ''), 80)}${a.cwd ? ` (in ${a.cwd})` : ''}`;
-			case 'update_todos': return 'Update checklist';
-			case 'ask_user': return `Ask: ${trimLabel(String(a.question ?? ''), 70)}`;
-			case 'spawn_subagent': return `Delegate: ${trimLabel(String(a.goal ?? ''), 70)}`;
-			default: return `${name}(${summarizeArgs(a)})`;
-		}
+	function renderPlanBar(s) {
+		els.messages.querySelector('.plan-bar')?.remove();
+		if (s.streaming || s.mode !== 'plan' || (s.runMode && s.runMode !== 'plan') || s.queue.length) { return; }
+		const last = s.messages.filter(m => m.kind !== 'info' && m.kind !== 'auto').at(-1);
+		if (!last || last.role !== 'assistant' || last.kind || !looksLikePlan(last.content)) { return; }
+		const bar = document.createElement('div');
+		bar.className = 'plan-bar';
+		const build = document.createElement('button');
+		build.type = 'button';
+		build.className = 'plan-build';
+		build.textContent = 'Start building';
+		build.title = 'Switch to Agent and carry out this plan';
+		build.addEventListener('click', () => {
+			if (s.streaming) { return; }
+			bar.remove();
+			if (!isAuto()) { ensureAgentModel(); }
+			setMode('agent');
+			sendText('Go ahead and build this plan.', { mode: 'agent' }, s);
+		});
+		const change = document.createElement('button');
+		change.type = 'button';
+		change.className = 'quiet-button';
+		change.textContent = 'Change the plan';
+		change.addEventListener('click', () => {
+			bar.remove();
+			els.input.placeholder = 'What should change in the plan?';
+			els.input.focus({ preventScroll: true });
+		});
+		bar.append(build, change);
+		addToTranscript(bar);
 	}
 
-	/**
-	 * The mark on a tool card: what kind of thing the call does. MCP tools and anything
-	 * unrecognised get the plug — they come from a server, not from this extension.
-	 * @param {string} name
-	 * @returns {keyof typeof ICONS}
-	 */
-	function toolIcon(name) {
-		switch (name) {
-			case 'read_file': return 'file';
-			case 'list_dir': case 'glob_files': return 'folder';
-			case 'search_files': return 'search';
-			case 'write_file': case 'edit_file': return 'pencil';
-			case 'run_command': return 'terminal';
-			case 'update_todos': return 'checklist';
-			case 'ask_user': return 'question';
-			case 'spawn_subagent': return 'branch';
-			case 'fetch_url': return 'search';
-			default: return 'plug';
-		}
+	/** Whether a Plan reply lays out steps, rather than asking something or saying hello. @param {string} text */
+	function looksLikePlan(text) {
+		const answer = text.replace(/\*Thinking…\*[\s\S]*?\n\n---\n\n/g, '');
+		const steps = (answer.match(/^\s*(?:\d+[.)]|[-*+])\s+\S/gm) || []).length;
+		return steps >= 2 && !/\?\s*$/.test(answer.trim());
 	}
 
-	/** Single-line, length-capped version of free-form text for a header label. */
-	function trimLabel(text, max) {
-		const flat = text.replace(/\s+/g, ' ').trim();
-		return flat.length > max ? flat.slice(0, max - 1) + '…' : flat;
-	}
-	/**
-	 * One-line gist of a tool result. The full text stays one click away; a transcript
-	 * that inlines every file the agent read is unreadable.
-	 */
-	function summarizeToolResult(name, result, isError) {
-		const text = String(result);
-		if (isError) {
-			return text.split('\n')[0].slice(0, 120);
-		}
-		const lines = text.split('\n').length;
-		if (name === 'read_file') {
-			return `Read ${lines} line${lines === 1 ? '' : 's'}`;
-		}
-		if (name === 'list_dir') {
-			// The first line is the "Contents of …" header, not an entry.
-			const entries = Math.max(0, lines - 1);
-			return `${entries} ${entries === 1 ? 'entry' : 'entries'}`;
-		}
-		if (name === 'search_files') {
-			return `${lines} match${lines === 1 ? '' : 'es'}`;
-		}
-		if (name === 'glob_files') {
-			return `${lines} file${lines === 1 ? '' : 's'}`;
-		}
-		// write_file/edit_file confirmations are already a single short line.
-		return lines === 1 && text.length <= 120 ? text : `${lines} line${lines === 1 ? '' : 's'} of output`;
-	}
 	/**
 	 * Whether the transcript follows new output. Every token, tool card and notice used to scroll
 	 * to the bottom unconditionally, so scrolling up to re-read something mid-run was undone by
@@ -1482,10 +1777,21 @@
 	jumpEl.addEventListener('click', () => scrollToBottom(true));
 	$('composer').appendChild(jumpEl);
 
+	/** Where the last scroll event left the transcript, and its height then, to tell which way it moved. */
+	let lastScroll = { top: 0, height: 0 };
 	els.messages.addEventListener('scroll', () => {
 		const m = els.messages;
-		followOutput = m.scrollHeight - m.scrollTop - m.clientHeight <= FOLLOW_SLACK;
+		const gap = m.scrollHeight - m.scrollTop - m.clientHeight;
+		// Any move up is the reader leaving, however small; content that got shorter is not a move.
+		const up = m.scrollTop < lastScroll.top - 1 && m.scrollHeight >= lastScroll.height;
+		const down = m.scrollTop > lastScroll.top + 1;
+		lastScroll = { top: m.scrollTop, height: m.scrollHeight };
+		// Coming back needs a move down (or the very end): an event without a move changes nothing.
+		if (up || gap > FOLLOW_SLACK) { followOutput = false; } else if (down || gap <= 2) { followOutput = true; }
 		if (followOutput) { jumpEl.classList.add('hidden'); }
+	}, { passive: true });
+	els.messages.addEventListener('wheel', e => {
+		if (e.deltaY < 0 && els.messages.scrollTop > 0) { followOutput = false; }
 	}, { passive: true });
 
 	/**
@@ -1501,6 +1807,7 @@
 			return;
 		}
 		els.messages.scrollTop = els.messages.scrollHeight;
+		lastScroll = { top: els.messages.scrollTop, height: els.messages.scrollHeight };
 		followOutput = true;
 		jumpEl.classList.add('hidden');
 	}
@@ -1508,7 +1815,7 @@
 	/** Renders a notice bubble in the active session (no host round-trip); Settings has no chat, so there it is a line at the foot of the page. */
 	function showNotice(message, isError) {
 		if (SETTINGS_ONLY) { settingsNotice(message, isError); return; }
-		addNotice(cur(), message, isError);
+		addNotice(cur(), message, isError, { local: true });
 	}
 
 	let settingsNoticeTimer = 0;
@@ -1531,8 +1838,7 @@
 		// Cards append straight into the transcript, which would leave them below the
 		// working strip — the run is still going, so the strip has to stay at the foot.
 		container: { appendChild: node => {
-			els.messages.appendChild(node);
-			keepWorkingLast();
+			addToTranscript(node);
 			// Kept so a card that has been answered is still there after the transcript is rebuilt.
 			const s = cur();
 			if (s) { recordEvent(s, { kind: 'node', node }); }
@@ -1542,10 +1848,14 @@
 		post: m => {
 			if (m && m.type === 'promptResponse') { noteWorkingProgress(); }
 			vscode.postMessage(m);
+			renderTabs();
 		},
 		// A card blocks the run on the user, so it is brought into view even mid-scroll.
 		scroll: () => scrollToBottom(true),
-		focusComposer: () => els.input.focus(),
+		focusComposer: () => els.input.focus({ preventScroll: true }),
+		// Only when nothing is in use: the user may be in the middle of a word somewhere.
+		mayTakeFocus: () => !document.activeElement || document.activeElement === document.body,
+		modKey: /Mac|iPhone|iPad/.test(navigator.platform) ? 'Cmd' : 'Ctrl',
 	});
 
 	/**
@@ -1563,27 +1873,31 @@
 	/**
 	 * Records an info/error notice in a session's transcript (marked `kind` so it is
 	 * never sent back to the model) and renders it when that session is on screen. `from` is the
-	 * host's message when the notice came from there: its transcript holds the same entry.
+	 * host's message when the notice came from there: its transcript holds the same entry. `local`
+	 * marks one said by this view about something the user did here, not about a run: it neither
+	 * ends the turn being streamed nor offers to run it again.
 	 * @param {Session | null | undefined} s
 	 * @param {string} text
 	 * @param {boolean} isError
-	 * @param {{ turnId?: string, action?: 'continue' }} [from]
+	 * @param {{ turnId?: string, action?: 'continue', local?: boolean }} [from]
 	 */
 	function addNotice(s, text, isError, from = {}) {
 		if (!s) { return; }
-		// A turn still streaming is part of the transcript before the notice, or the two swap
-		// places the next time the transcript is rebuilt.
-		if (s.pending !== null) { commitPending(s); }
+		const local = !!from.local;
+		// An error ends the turn, so what was streamed comes before it. Anything else is said in
+		// passing: it goes above the answer being written instead of cutting it (and any open
+		// code block) in two.
+		if (isError && !local && s.pending !== null) { commitPending(s); }
 		/** @type {Msg} */
-		const note = { id: from.turnId || newTurnId(), role: 'assistant', content: text, kind: isError ? 'error' : 'info', action: from.action };
+		const note = { id: from.turnId || newTurnId(), role: 'assistant', content: text, kind: isError ? 'error' : 'info', action: from.action, ...(local ? { local } : {}) };
 		s.messages.push(note);
+		if (isError && !local) { failedRuns.add(s.id); }
 		if (s.id === activeSessionId) {
 			if (isError) {
-				appendNoticeEl(s, note, s.messages.length - 1);
+				appendNoticeEl(s, note, s.messages.length - 1, local ? activeAssistantBody?.parentElement : null);
 			} else {
-				const body = appendMessageEl('assistant', text);
-				body.parentElement?.classList.add('info');
-				annotate(body, s, note, s.messages.length - 1);
+				const body = appendInfoEl(text, activeAssistantBody?.parentElement ?? null);
+				if (body) { annotate(body, s, note, s.messages.length - 1); }
 			}
 			scrollToBottom();
 		}
@@ -1593,6 +1907,25 @@
 	// ---- Chat tabs ---------------------------------------------------------------
 
 	const tabsEl = $('tabs');
+
+	/** Chats whose current or last run reported an error; cleared by looking, or by the next run. @type {Set<string>} */
+	const failedRuns = new Set();
+	/** Chats that finished while another was on screen. @type {Set<string>} */
+	const unreadChats = new Set();
+
+	/**
+	 * What a tab says about its chat: waiting for the user outranks everything, since nothing
+	 * happens there until they come.
+	 * @param {Session} s
+	 * @returns {'waiting' | 'busy' | 'failed' | 'unread' | ''}
+	 */
+	function tabState(s) {
+		if (s.streaming && prompts.waiting(s.id)) { return 'waiting'; }
+		if (s.streaming) { return 'busy'; }
+		if (s.id === activeSessionId || !unreadChats.has(s.id)) { return ''; }
+		return failedRuns.has(s.id) ? 'failed' : 'unread';
+	}
+	const TAB_WORDS = { waiting: 'needs your answer', busy: 'running', failed: 'failed', unread: 'finished' };
 
 	/**
 	 * Opens a new chat tab. The host owns tab creation now — this just asks for one; its
@@ -1694,8 +2027,9 @@
 		for (const s of sessions) {
 			const active = s.id === activeSessionId;
 			const tab = document.createElement('div');
-			tab.className = 'chat-tab' + (active ? ' active' : '') + (s.streaming ? ' busy' : '');
-			tab.title = s.worktree ? `${s.title || 'New chat'} (worktree: ${s.worktree.branch})` : (s.title || 'New chat');
+			const state = tabState(s);
+			tab.className = 'chat-tab' + (active ? ' active' : '') + (state ? ' ' + state : '');
+			tab.title = (s.worktree ? `${s.title || 'New chat'} (worktree: ${s.worktree.branch})` : (s.title || 'New chat')) + (state ? `: ${TAB_WORDS[state]}` : '');
 			tab.dataset.sid = s.id;
 			// Roving tabindex: the selected tab is the one Tab stop; arrows move within the strip.
 			tab.tabIndex = active ? 0 : -1;
@@ -1703,7 +2037,7 @@
 			tab.setAttribute('aria-selected', String(active));
 			// The close control is a real button outside the tab's tab order (Delete on the tab
 			// closes it from the keyboard), not a focusable link nested in role=tab.
-			tab.innerHTML = `<span class="tab-dot"></span><span class="tab-title">${escapeHtml(s.title || 'New chat')}</span>${s.worktree ? '<span class="tab-wt">worktree</span>' : ''}`
+			tab.innerHTML = `<span class="tab-dot" aria-hidden="true"></span><span class="tab-title">${escapeHtml(s.title || 'New chat')}</span>${state ? `<span class="sr-only">, ${TAB_WORDS[state]}</span>` : ''}${s.worktree ? '<span class="tab-wt">worktree</span>' : ''}`
 				+ `<button type="button" class="tab-close" tabindex="-1" title="Close chat (saved to History)" aria-label="Close chat: ${escapeHtml(s.title || 'New chat')}">${icon('close', 12)}</button>`;
 			tab.addEventListener('click', () => switchSession(s.id));
 			tab.addEventListener('keydown', (e) => {
@@ -3434,7 +3768,10 @@
 		const s = cur();
 		if (s) { s.mode = next; }
 		syncModeUI();
-		if (s) { vscode.postMessage({ type: 'setMode', sessionId: s.id, mode: next }); }
+		if (s) {
+			vscode.postMessage({ type: 'setMode', sessionId: s.id, mode: next });
+			renderPlanBar(s);
+		}
 	}
 
 	// ---- Context ----------------------------------------------------------------
@@ -3622,6 +3959,8 @@
 		const s = cur();
 		if (s && s.queue.length) { s.queuePaused = true; renderQueueChips(); }
 		vscode.postMessage({ type: 'stop', sessionId: activeSessionId });
+		// Stop goes away with the run; without this, focus would fall off the page with it.
+		els.input.focus({ preventScroll: true });
 	}
 
 	function renderQueueChips() {
@@ -3849,12 +4188,18 @@
 		return NEUTRAL_GLYPHS.length ? NEUTRAL_GLYPHS[Math.floor(Math.random() * NEUTRAL_GLYPHS.length)] : '';
 	}
 
+	/** When each chat's current run started, for its total time. @type {Map<string, number>} */
+	const runClock = new Map();
+	/** Notes that a chat's run is starting now. @param {string} sessionId */
+	function startRunClock(sessionId) {
+		runClock.set(sessionId, Date.now());
+		failedRuns.delete(sessionId);
+		unreadChats.delete(sessionId);
+	}
+
 	/**
-	 * When the wait now on the clock began. Reset on every sign of progress rather than
-	 * once per run: a run that streams, calls ten tools and streams again is not one wait,
-	 * and reporting it as one produced numbers like "1059s" that say nothing about whether
-	 * anything is stuck. What the user is actually asking the strip is "how long has *this*
-	 * been going", so that is what it counts.
+	 * When the current silence began. Reset on every sign of progress: the "no output" hint is
+	 * about this wait, not about the run, whose own time the strip shows beside the activity.
 	 */
 	let workingSince = 0;
 	/** Whether the provider-queue hint is currently on the strip. */
@@ -3869,9 +4214,9 @@
 	}
 
 	/**
-	 * Restarts the strip's clock — something visibly happened (a token, a tool starting or
-	 * finishing, a new phase). Also retracts the "still queued at the provider" hint, which
-	 * is a claim about silence and is simply false once output is moving again.
+	 * Something visibly happened (a token, a tool starting or finishing, a new phase): the strip
+	 * says what the run is doing now, and takes back the "no output" hint, which is a claim about
+	 * silence and is false once output is moving again.
 	 */
 	function noteWorkingProgress() {
 		if (!workingEl) { return; }
@@ -3880,75 +4225,86 @@
 			workingEl.querySelector('.working-hint')?.remove();
 			workingHintShown = false;
 		}
-	}
-
-	/** Seconds as a clock a human reads at a glance: past a minute, "17m 39s" not "1059s". */
-	function formatElapsed(secs) {
-		if (secs < 60) { return `${secs}s`; }
-		return `${Math.floor(secs / 60)}m ${secs % 60}s`;
-	}
-
-	/** Keeps the strip at the foot of the transcript as bubbles and tool blocks land. */
-	function keepWorkingLast() {
-		if (workingEl && workingEl.parentElement === els.messages && workingEl.nextSibling) {
-			els.messages.appendChild(workingEl);
-		}
+		drawActivity();
 	}
 
 	/**
-	 * Shows the animated working indicator for the visible tab's run.
+	 * What the visible chat's run is doing, in a few words: the card it waits on, the tool that is
+	 * running, the answer being written, or thinking.
+	 */
+	function currentActivity() {
+		const s = cur();
+		if (!s) { return 'Working'; }
+		if (prompts.waiting(s.id)) { return 'Waiting for your answer'; }
+		const running = (sessionEvents.get(s.id) || []).filter(ev => ev.kind === 'tool' && ev.running);
+		const last = running[running.length - 1];
+		if (last) {
+			const more = running.length - 1;
+			return StormToolGroups.activity(last.name, last.args) + (more ? ` and ${more} more` : '');
+		}
+		const text = s.pending || '';
+		return text && !(text.includes('*Thinking…*') && !text.includes('\n\n---\n\n')) ? 'Writing the answer' : 'Thinking';
+	}
+
+	/** Puts the current activity and the run's total time on the strip. */
+	function drawActivity() {
+		if (!workingEl) { return; }
+		const now = currentActivity();
+		const el = /** @type {HTMLElement} */ (workingEl.querySelector('.working-now'));
+		if (el.textContent !== now) { el.textContent = now; el.title = now; }
+		const since = runClock.get(activeSessionId);
+		const ms = since === undefined ? 0 : Date.now() - since;
+		const clock = ms >= 1000 ? StormToolGroups.elapsed(ms) : '';
+		const meta = /** @type {HTMLElement} */ (workingEl.querySelector('.working-meta'));
+		if (meta.textContent !== clock) { meta.textContent = clock; }
+	}
+
+	/**
+	 * Shows the working strip for the visible tab's run: what it is doing, for how long in all,
+	 * and one of the app's own lines with its drawing beside it as the small print.
 	 *
-	 * It is a strip pinned to the foot of the transcript rather than a placeholder inside
-	 * the empty streaming bubble, because that bubble's first token overwrote it about a
-	 * second in — so for the whole rest of a run, the part that actually feels slow, the
-	 * only sign of life left was the caret. The strip lives as long as the run does, so
-	 * the verb and the rotating glyph stay on screen across streaming and tool calls.
+	 * It is a strip at the foot of the transcript rather than a placeholder inside the empty
+	 * streaming bubble, because that bubble's first token overwrote it about a second in. The
+	 * strip lives as long as the run does.
 	 *
-	 * Idempotent: every agent step re-opens a stream, so a second call re-anchors the
-	 * existing strip instead of building a new one. The clock it shows is not this
-	 * function's business — `noteWorkingProgress` owns it, and restarts it per wait.
+	 * Idempotent: every agent step re-opens a stream, so a second call keeps the existing strip.
 	 */
 	function startWorking() {
 		if (workingEl) {
-			// A transcript rebuild (tab switch, history restore) empties #messages and
-			// detaches the strip without the run having ended. Re-attach the same element
-			// rather than building a new one, so the clock keeps counting the wait in
-			// progress instead of restarting from zero every time the user looks away.
+			// A transcript rebuild (tab switch, history restore) empties #messages and detaches the
+			// strip without the run having ended. Re-attach the same element.
 			if (!workingEl.isConnected) { els.messages.appendChild(workingEl); }
-			keepWorkingLast();
+			drawActivity();
 			return;
 		}
 		stopWorking();
 		workingSince = Date.now();
+		if (!runClock.has(activeSessionId)) { runClock.set(activeSessionId, Date.now()); }
 		const el = document.createElement('div');
 		el.className = 'working';
-		// A status region, but the ticking clock is hidden from it so it does not announce every second.
-		el.setAttribute('role', 'status');
-		el.innerHTML = '<span class="working-glyph"></span><span class="working-line"><span class="working-word"></span><span class="working-meta"></span></span>';
+		// The strip is for the eye: its words change every few seconds. A screen reader is told
+		// once that a run started and once that it ended (see `announce`).
+		el.innerHTML = '<span class="working-glyph" aria-hidden="true"></span><span class="working-line"><span class="working-now" aria-hidden="true"></span><span class="working-meta" aria-hidden="true"></span><span class="working-word" aria-hidden="true"></span></span>';
 		els.messages.appendChild(el);
 		workingEl = el;
 		const glyphEl = /** @type {HTMLElement} */ (el.querySelector('.working-glyph'));
 		const wordEl = /** @type {HTMLElement} */ (el.querySelector('.working-word'));
-		const metaEl = /** @type {HTMLElement} */ (el.querySelector('.working-meta'));
-		metaEl.setAttribute('aria-hidden', 'true');
-		glyphEl.setAttribute('aria-hidden', 'true');
 		let word = pickWorkingWord();
 		let glyph = pickGlyph();
 		// Compared against the string we last wrote, not against glyphEl.innerHTML: the DOM
 		// re-serializes the SVG (attribute order, self-closing form), so reading it back
-		// never matches and the glyph was being rewritten every tick — which restarted the
+		// never matches and the glyph was being rewritten every tick, which restarted the
 		// CSS animation each second, so the swing/hover never played through.
 		let drawn = '';
 		const render = () => {
 			const secs = Math.floor((Date.now() - workingSince) / 1000);
 			if (drawn !== glyph) { glyphEl.innerHTML = glyph; drawn = glyph; }
 			wordEl.textContent = `${word}…`;
-			metaEl.textContent = secs >= 8 ? ` ${formatElapsed(secs)}` : '';
+			drawActivity();
 			// Long silence: say so once, without guessing why (it differs by provider). 25s of
-			// *silence*, not of run time — mid-run this used to cry wolf while tool output was
-			// actively scrolling past. An open approval or question card is the other false
-			// positive: there the run is blocked on the user, who is looking at the card.
-			if (secs >= 25 && !workingHintShown && !prompts.size()) {
+			// *silence*, not of run time. An open approval or question card is not silence: there the
+			// run is blocked on the user, who is looking at the card.
+			if (secs >= 25 && !workingHintShown && !prompts.waiting(activeSessionId)) {
 				workingHintShown = true;
 				const hint = document.createElement('span');
 				hint.className = 'working-hint';
@@ -3964,8 +4320,8 @@
 		};
 		render();
 		let ticks = 0;
-		workingTimer = setInterval(() => {
-			// Strip gone (transcript re-rendered out from under it) — self-dispose.
+		workingTimer = window.setInterval(() => {
+			// Strip gone (transcript re-rendered out from under it): self-dispose.
 			if (!el.isConnected) {
 				stopWorking();
 				return;
@@ -3975,6 +4331,14 @@
 			render();
 		}, 1000);
 	}
+
+	/** The one line read out to a screen reader when a run starts, ends, or needs an answer. */
+	const announceEl = document.createElement('div');
+	announceEl.className = 'sr-only';
+	announceEl.setAttribute('role', 'status');
+	document.body.appendChild(announceEl);
+	/** @param {string} text */
+	function announce(text) { announceEl.textContent = text; }
 
 	/** Starts an in-flight assistant turn on a session (DOM bubble only when visible). */
 	function openStream(s) {
@@ -4081,8 +4445,7 @@
 
 	/** Commits a session's in-flight assistant turn into its transcript. */
 	function commitPending(s) {
-		// The queued frame holds tokens that are in `s.pending` but not yet on screen;
-		// enhanceCodeBlocks below reads the rendered DOM, so it has to see them.
+		// The queued frame holds tokens that are in `s.pending` but not yet on screen.
 		flushStreamRender();
 		// Only the visible tab owns the working indicator; a background tab finishing must
 		// not cancel the one running for the active tab. The `streaming` guard matters as
@@ -4098,10 +4461,10 @@
 			const wrap = activeAssistantBody.parentElement;
 			wrap?.classList.remove('streaming');
 			if (s.pending) {
-				// A bubble painted in pieces is rendered whole once, so the finished turn is
-				// exactly what a reload would show (lists and numbering span block cuts).
-				if (activeAssistantBody.dataset.split) { setBodyMarkdown(activeAssistantBody, s.pending); }
-				enhanceCodeBlocks(activeAssistantBody);
+				// Drawn in pieces that together are exactly what a reload would show, so there is
+				// nothing to draw again and nothing moves.
+				setStreamingMarkdown(activeAssistantBody, s.pending);
+				linkFiles();
 			} else {
 				wrap?.remove();
 			}
@@ -4139,9 +4502,11 @@
 		// The new run supersedes the last run's Undo and any Retry on an old error.
 		s.undo = undefined;
 		if (isActiveSend) {
-			els.messages.querySelector('.undo-bar')?.remove();
+			renderChanges(s);
+			els.messages.querySelector('.plan-bar')?.remove();
 			els.messages.querySelectorAll('.notice-actions').forEach(n => n.remove());
 		}
+		startRunClock(s.id);
 		// "Edit and resend": the chat is cut back to just before the prompt being replaced.
 		// The host does the same to its own copy, or refuses and sends the whole transcript back.
 		const cutAt = opts.editTurnId ? s.messages.findIndex(m => m.id === opts.editTurnId) : -1;
@@ -4190,6 +4555,8 @@
 			startWorking();
 		}
 		s.streaming = true;
+		if (isActiveSend) { announce('Working'); }
+		syncBusy();
 		renderTabs();
 		updateComposer();
 		saveState();
@@ -4725,6 +5092,8 @@
 		new ResizeObserver(() => {
 			document.documentElement.style.setProperty('--composer-h', composerEl.offsetHeight + 'px');
 			autoSize();
+			// A growing draft takes room from the transcript; whoever was at its end stays there.
+			if (followOutput) { scrollToBottom(); }
 		}).observe(composerEl);
 	}
 
@@ -5051,7 +5420,7 @@
 
 	els.micButton.addEventListener('click', () => { if (dictation) { stopDictation(false); } else { void startDictation(); } });
 	document.addEventListener('keydown', e => { if (e.key === 'Escape' && dictation) { e.preventDefault(); stopDictation(true); } }, true);
-	els.sendButton.addEventListener('click', send);
+	els.sendButton.addEventListener('click', () => { send(); els.input.focus({ preventScroll: true }); });
 	els.stopButton.addEventListener('click', stopActiveRun);
 	els.input.addEventListener('input', () => { autoSize(); updateSlashMenu(); updateMentionMenu(); });
 	els.input.addEventListener('click', updateMentionMenu);
@@ -5095,14 +5464,76 @@
 			if (e.key === 'Escape') { e.preventDefault(); hideSlashMenu(); return; }
 		}
 		if (e.key === 'Escape' && pendingEdit) { e.preventDefault(); endPromptEdit(); return; }
+		// With something typed, Ctrl+Enter is somebody sending it, not an answer to a card.
+		if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !els.input.value.trim() && prompts.key(activeSessionId, 'allow')) { e.preventDefault(); return; }
+		if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && recallPrompt(e.key === 'ArrowUp' ? -1 : 1)) { e.preventDefault(); return; }
 		if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+	});
+
+	/** Which earlier prompt the box shows, counted back from the newest, and its text; null when it holds the user's own. @type {{ sessionId: string, back: number, text: string } | null} */
+	let recalled = null;
+	/**
+	 * Up in an empty box brings back the prompts sent in this chat, newest first; Down goes the
+	 * other way and ends on an empty box. As soon as a recalled prompt is changed it is a draft
+	 * like any other, and the arrows only move the caret again.
+	 * @param {-1 | 1} step -1 for older
+	 * @returns {boolean} whether the key was used
+	 */
+	function recallPrompt(step) {
+		const s = cur();
+		if (!s || pendingEdit) { return false; }
+		const box = els.input;
+		const holding = !!recalled && recalled.sessionId === s.id && recalled.text === box.value;
+		if (!holding && (box.value !== '' || step > 0)) { return false; }
+		// In a recalled prompt of several lines the arrows walk its lines first.
+		if (holding && box.selectionStart === box.selectionEnd) {
+			const at = box.selectionStart ?? 0;
+			if (step < 0 ? box.value.lastIndexOf('\n', at - 1) !== -1 && at > 0 : box.value.indexOf('\n', at) !== -1) { return false; }
+		}
+		/** @type {string[]} */
+		const sent = [];
+		for (const m of s.messages) {
+			if (m.role === 'user' && !m.kind && !m.fromAgentSession && !m.fromEditor && m.content && m.content !== sent[sent.length - 1]) { sent.push(m.content); }
+		}
+		const back = (holding && recalled ? recalled.back : 0) - step;
+		if (back > sent.length) { return holding; }
+		if (back < 1) {
+			recalled = null;
+			box.value = '';
+		} else {
+			recalled = { sessionId: s.id, back, text: sent[sent.length - back] };
+			box.value = recalled.text;
+		}
+		autoSize();
+		box.setSelectionRange(box.value.length, box.value.length);
+		return true;
+	}
+
+	// Esc, with nothing left to close: denies the approval on screen, else stops the run. Listens
+	// last (bubbling, on the window), so a menu, a dialog, dictation or an open panel that used
+	// the key has already said so with preventDefault.
+	window.addEventListener('keydown', e => {
+		if (SETTINGS_ONLY || e.isComposing || e.keyCode === 229 || e.defaultPrevented) { return; }
+		if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !editableTarget() && prompts.key(activeSessionId, 'allow')) { e.preventDefault(); return; }
+		if (e.key !== 'Escape' || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.repeat) { return; }
+		if (document.querySelector('dialog[open], .sc-menu')) { return; }
+		const at = document.activeElement;
+		if (at instanceof HTMLInputElement && at.closest('.prompt-card')) {
+			// Writing in a card: Esc only leaves its box.
+			e.preventDefault();
+			els.input.focus({ preventScroll: true });
+			return;
+		}
+		if (prompts.key(activeSessionId, 'deny')) { e.preventDefault(); return; }
+		if (cur()?.streaming) { e.preventDefault(); stopActiveRun(); }
 	});
 
 	// ---- Clipboard & editing shortcuts --------------------------------------------
 	// Keystrokes inside the webview are also forwarded to the workbench for keybinding
 	// dispatch, and on some setups that swallows the native clipboard shortcuts before
-	// Chromium's default editing behaviour runs. Implement copy / cut / paste /
-	// select-all / undo / redo here so they always work in the chat box and key fields.
+	// Chromium's default editing behaviour runs. Paste, select-all, undo and redo are handled here
+	// so they always work in the chat box and key fields. Copy and cut are the browser's own: a
+	// script's clipboard write can be refused, and a cut that then removes the text loses it.
 
 	/** The focused editable element (chat box or a settings input), if any. */
 	function editableTarget() {
@@ -5187,22 +5618,6 @@
 		if (key === 'a' && el) {
 			e.preventDefault();
 			el.select();
-		} else if (key === 'c' && !e.shiftKey) {
-			// Works for editable fields and for selected transcript text alike. No
-			// preventDefault: if the default copy also runs it writes the same text.
-			const selected = el
-				? el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)
-				: String(window.getSelection() ?? '');
-			if (selected) { navigator.clipboard?.writeText(selected); }
-		} else if (key === 'x' && !e.shiftKey && el) {
-			e.preventDefault();
-			const start = el.selectionStart ?? 0;
-			const end = el.selectionEnd ?? 0;
-			if (start !== end) {
-				navigator.clipboard?.writeText(el.value.slice(start, end));
-				el.setRangeText('', start, end, 'start');
-				el.dispatchEvent(new Event('input', { bubbles: true }));
-			}
 		} else if (key === 'v' && !e.shiftKey && el) {
 			// Let the native paste run: it fires `paste` with the clipboard's images and text, and needs no
 			// permission. navigator.clipboard.read() is refused in the desktop app ("Read permission
@@ -5243,7 +5658,7 @@
 			const e = m.event || {};
 			const at = messages.length;
 			if (e.type === 'tool') { events.push({ ...e, kind: 'tool', at }); }
-			else if (e.type === 'phase') { events.push({ ...e, kind: 'phase', at }); }
+			else if (e.type === 'phase' || e.type === 'run' || (e.type === 'changes' && Array.isArray(e.files))) { events.push({ ...e, kind: e.type, at }); }
 			else if (e.type === 'prompt') {
 				const node = cards.get(e.id);
 				events.push({ kind: 'node', at, node: node && !node.classList.contains('prompt-open') ? node : settledPrompt(e) });
@@ -5299,6 +5714,7 @@
 		'sessions', 'transcript', 'runStart', 'userTurn', 'commands',
 		// Images for the composer, which the Settings tab does not show.
 		'pickedImages',
+		'fileRefs',
 	];
 
 	window.addEventListener('message', (event) => {
@@ -5498,11 +5914,17 @@
 				if (!s) { break; }
 				if (typeof msg.content === 'string' && msg.content) {
 					if (s.pending === null) { openStream(s); }
+					cancelStreamRender();
 					s.pending = msg.content;
 					if (s.id === activeSessionId && activeAssistantBody) {
 						activeAssistantBody.parentElement?.classList.remove('awaiting');
-						setBodyMarkdown(activeAssistantBody, s.pending);
+						setStreamingMarkdown(activeAssistantBody, msg.content);
 					}
+				} else if (msg.content === '' && s.pending) {
+					// The runner's word for "drop what was streamed": an attempt that failed and is
+					// about to be made again, or a closing reply that only repeats the last one.
+					cancelStreamRender();
+					s.pending = '';
 				}
 				commitPending(s);
 				scrollToBottom();
@@ -5526,6 +5948,7 @@
 					const parent = msg.parentCallId ? toolEls.get(toolKey(s.id, msg.parentCallId)) : undefined;
 					const el = appendToolEl(msg.name, msg.args, parent ? childrenContainer(parent) : undefined);
 					toolEls.set(toolKey(s.id, id), el);
+					linkFiles();
 				}
 				break;
 			}
@@ -5541,6 +5964,7 @@
 					ev.result = String(msg.result ?? '');
 					ev.isError = !!msg.isError;
 					if (msg.name) { ev.name = msg.name; }
+					if (typeof msg.diff === 'string') { ev.diff = msg.diff; ev.added = Number(msg.added) || 0; ev.removed = Number(msg.removed) || 0; }
 				}
 				// Cards are drawn only for the visible tab; a background tab's result is kept
 				// above and shows when the tab is next drawn.
@@ -5554,6 +5978,11 @@
 					finishToolCard(t, ev);
 					toolEls.delete(key);
 					settleToolCard(t.wrap);
+					// A file the call created was not one when the row was first looked up.
+					if (isEditRow(ev)) {
+						for (const f of t.wrap.querySelectorAll('.file-ref')) { knownFiles.delete(fileKey(/** @type {HTMLElement} */ (f).dataset.path)); }
+						linkFiles();
+					}
 					scrollToBottom();
 				}
 				break;
@@ -5566,17 +5995,20 @@
 				if (!s) { break; }
 				commitPending(s);
 				if (s.id === activeSessionId) {
-					noteWorkingProgress();
 					prompts.render(msg);
+					noteWorkingProgress();
 				} else {
 					// Belongs to a background tab: remember it so switching there draws it,
 					// rather than losing a card the run is still blocked on.
 					prompts.track(msg);
 				}
+				renderTabs();
 				break;
 			}
 			case 'promptCancel':
 				prompts.cancel(msg.id, msg.reason);
+				renderTabs();
+				noteWorkingProgress();
 				break;
 			case 'compacted': {
 				const s = sessionFor(msg);
@@ -5612,8 +6044,7 @@
 				recordEvent(s, { kind: 'node', node: bar });
 				if (s.id === activeSessionId) {
 					els.messages.appendChild(bar);
-					keepWorkingLast();
-					scrollToBottom();
+								scrollToBottom();
 				}
 				break;
 			}
@@ -5701,12 +6132,20 @@
 				if (!s) { break; }
 				const files = Array.isArray(msg.files) ? msg.files.map(String) : [];
 				const runId = String(msg.checkpointRunId || '');
+				const known = (sessionEvents.get(s.id) || []).find(ev => ev.kind === 'changes' && ev.runId === runId);
 				if (files.length) {
 					s.undo = { runId, files };
-				} else if (s.undo && s.undo.runId === runId) {
-					s.undo = undefined;
+					if (!known) {
+						const stats = Array.isArray(msg.stats) ? msg.stats.filter(f => f && typeof f.path === 'string')
+							: files.map(f => ({ path: f.replace(/ \(new\)$/, ''), created: / \(new\)$/.test(f) }));
+						const ev = recordEvent(s, { kind: 'changes', runId, files: stats });
+						if (s.id === activeSessionId) { renderEvent(s, ev, new Map()); }
+					}
+				} else {
+					if (s.undo && s.undo.runId === runId) { s.undo = undefined; }
+					if (known) { known.undone = true; }
 				}
-				if (s.id === activeSessionId) { renderUndoBar(s); }
+				if (s.id === activeSessionId) { renderChanges(s); linkFiles(); scrollToBottom(); }
 				break;
 			}
 			case 'todos': {
@@ -5744,6 +6183,8 @@
 				if (!s) { break; }
 				s.streaming = false;
 				for (const m of s.messages) { m.unconfirmed = undefined; }
+				const began = runClock.get(s.id);
+				runClock.delete(s.id);
 				for (const ev of sessionEvents.get(s.id) || []) {
 					if (ev.kind === 'tool' && ev.running) { ev.running = false; ev.stopped = true; }
 				}
@@ -5756,10 +6197,23 @@
 					if (t.summary.textContent === 'running…') { t.summary.textContent = 'stopped'; }
 					toolEls.delete(key);
 				}
-				if (s.id === activeSessionId) { foldToolCards(); }
 				commitPending(s);
+				const ran = recordEvent(s, { kind: 'run', ms: began === undefined ? undefined : Date.now() - began });
+				if (s.id === activeSessionId) {
+					renderEvent(s, ran, new Map());
+					foldToolCards();
+					foldWork(s);
+					renderPlanBar(s);
+					renderTodos();
+					syncBusy();
+					announce(failedRuns.has(s.id) ? 'The run failed' : 'Done');
+					updateComposer();
+					scrollToBottom();
+				} else {
+					unreadChats.add(s.id);
+				}
 				renderTabs();
-				if (s.id === activeSessionId) { updateComposer(); offerAfterRun(s); }
+				if (s.id === activeSessionId) { offerAfterRun(s); }
 				// A queued follow-up starts as soon as the tab is idle again, unless Stop paused the queue.
 				drainQueue(s);
 				break;
@@ -5802,6 +6256,7 @@
 						};
 					});
 				activeSessionId = msg.activeSessionId;
+				unreadChats.delete(activeSessionId);
 				for (const id of [...sessionEvents.keys(), ...composers.keys()]) {
 					if (!sessions.some(x => x.id === id)) { sessionEvents.delete(id); composers.delete(id); }
 				}
@@ -5838,10 +6293,11 @@
 				if (!s) { break; }
 				s.runId = msg.runId;
 				s.runMode = msg.mode;
+				if (!s.streaming) { startRunClock(s.id); }
 				// A new run supersedes the last run's Undo (summarizing the chat is not one).
 				if (!msg.housekeeping) {
 					s.undo = undefined;
-					if (s.id === activeSessionId) { els.messages.querySelector('.undo-bar')?.remove(); }
+					if (s.id === activeSessionId) { renderChanges(s); els.messages.querySelector('.plan-bar')?.remove(); }
 				}
 				// A run this panel didn't start (a paired phone sent it) arrives with nothing set
 				// up locally: without this the tab never showed as running, Stop stayed hidden,
@@ -5903,6 +6359,15 @@
 				slashCommands = Array.isArray(msg.commands) ? msg.commands : [];
 				if (slashMenuOpen()) { updateSlashMenu(); }
 				break;
+			case 'fileRefs': {
+				const s = sessionFor(msg);
+				if (!s || !Array.isArray(msg.files)) { break; }
+				for (const f of msg.files) {
+					if (f && typeof f.path === 'string' && typeof f.file === 'string') { knownFiles.set(s.id + SEP + f.path, f.file); }
+				}
+				if (s.id === activeSessionId) { linkFiles(); }
+				break;
+			}
 			case 'remote':
 				pairing.update(msg);
 				break;

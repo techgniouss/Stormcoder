@@ -638,7 +638,7 @@ export class SessionStore {
 	}
 
 	/** Completes the record of a tool call with its (bounded) result. */
-	finishTool(sessionId: string, callId: string, result: string, isError: boolean): void {
+	finishTool(sessionId: string, callId: string, result: string, isError: boolean, change?: { diff: string; added: number; removed: number }): void {
 		const messages = this.getSession(sessionId)?.messages ?? [];
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const event = messages[i].event;
@@ -646,7 +646,21 @@ export class SessionStore {
 				event.running = undefined;
 				event.result = clipResult(result);
 				event.isError = isError || undefined;
+				if (change) {
+					event.diff = clipResult(change.diff);
+					event.added = change.added;
+					event.removed = change.removed;
+				}
 				return;
+			}
+		}
+	}
+
+	/** Marks a run's file changes as undone, for the card that lists them. */
+	markUndone(sessionId: string, runId: string): void {
+		for (const { event } of this.getSession(sessionId)?.messages ?? []) {
+			if (event?.type === 'changes' && event.runId === runId) {
+				event.undone = true;
 			}
 		}
 	}

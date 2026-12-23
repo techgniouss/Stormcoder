@@ -31,7 +31,8 @@ try {
 	const measure = () => chat.locator('#messages').evaluate(box => {
 		const r = e => { const b = e.getBoundingClientRect(); return { top: b.top, bottom: b.bottom, height: b.height }; };
 		const strip = box.querySelector('.working');
-		const kids = [...box.children].map(e => ({ cls: e.className, ...r(e), shown: getComputedStyle(e).display !== 'none' }));
+		// In the order they are seen: the strip is kept at the foot by its flex order, not by being moved.
+		const kids = [...box.children].map(e => ({ cls: e.className, ...r(e), shown: getComputedStyle(e).display !== 'none' })).sort((a, b) => a.top - b.top);
 		const visible = kids.filter(k => k.shown);
 		const lastBefore = visible.at(-2);
 		return {
