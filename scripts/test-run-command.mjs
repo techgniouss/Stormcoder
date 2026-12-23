@@ -120,7 +120,7 @@ assert.strictEqual(approvals, 0);
 
 // --- Within an agent run (an owner, and somewhere to keep output) ---
 const { OutputStore } = await import('../out/agent/outputStore.js');
-const { SeenFiles, stopBackgroundCommands, stopCommands, takeFinishedCommands } = await import('../out/agent/tools.js');
+const { SeenFiles, stopBackgroundCommands, stopCommands, stopOwnerCommands, takeFinishedCommands } = await import('../out/agent/tools.js');
 const limits = { owner: 'chat-1', outputs: new OutputStore() };
 const inRun = (name, args, l = limits, a = approver, signal) => executeTool({ id: '1', name, args }, a, undefined, l, signal);
 
@@ -218,6 +218,98 @@ if (process.platform !== 'win32') {
 		if (size(file) !== then) { survivors.push(after); }
 	}));
 	assert.deepStrictEqual(survivors, [], 'still running after being stopped this many ms in');
+}
+
+// Everything below plays the part of several chats, each with its own commands.
+const alive = file => {
+	try {
+		const pid = Number(fs.readFileSync(path.join(workspace, file), 'utf8'));
+		process.kill(pid, 0);
+		// Ended but not yet collected by its new parent, as in a container whose first process never does.
+		return !(process.platform === 'linux' && /^State:\s+Z/m.test(fs.readFileSync(`/proc/${pid}/status`, 'utf8')));
+	} catch {
+		return false;
+	}
+};
+const until = async (what, test, ms = 8_000) => { for (let i = 0; i < ms / 50; i++) { if (test()) { return; } await new Promise(r => setTimeout(r, 50)); } throw new Error(`timed out: ${what}`); };
+const script = (name, body) => fs.writeFileSync(path.join(workspace, name), body);
+
+// Stop pressed while the folder is still being looked at: the command never starts.
+{
+	const controller = new AbortController();
+	let finished = false;
+	const slow = { ...approver, watchCommand: () => new Promise(r => setTimeout(() => r(async () => { finished = true; return undefined; }), 600)) };
+	script('proof.js', "require('fs').writeFileSync('proof', '1');");
+	setTimeout(() => controller.abort(), 100);
+	await assert.rejects(inRun('run_command', { command: 'node proof.js' }, limits, slow, controller.signal), err => err?.name === 'AbortError');
+	await until('the watch is ended all the same', () => finished);
+	await new Promise(r => setTimeout(r, 700));
+	assert.strictEqual(fs.existsSync(path.join(workspace, 'proof')), false);
+}
+
+// A watcher that takes the end of its input as "quit" keeps running in the background.
+{
+	script('watch.js', "require('fs').writeFileSync('watch.pid', String(process.pid)); process.stdin.on('end', () => process.exit(0)).resume(); setInterval(() => {}, 1000);");
+	const { backgroundId: id } = await inRun('run_command', { command: 'node watch.js', background: true });
+	await until('it started', () => fs.existsSync(path.join(workspace, 'watch.pid')));
+	await new Promise(r => setTimeout(r, 500));
+	assert.match((await inRun('command_output', { id })).result, /still running/);
+	await inRun('command_output', { id, stop: true });
+	assert.strictEqual(alive('watch.pid'), false, 'and Stop has really ended it by the time it answers');
+}
+
+// What a command leaves running stays within reach: named, stopped by id, and counted while it lives.
+if (process.platform !== 'win32') {
+	script('srv.js', "require('fs').writeFileSync(process.argv[2], String(process.pid)); setInterval(() => {}, 1000);");
+	const { backgroundId: id } = await inRun('run_command', { command: 'node srv.js left.pid & echo up', background: true });
+	await new Promise(r => setTimeout(r, 3_200));
+	assert.match((await inRun('command_output', { id })).result, /exited with code 0; something it started is still running[\s\S]*up/);
+	assert.ok(alive('left.pid'));
+	await inRun('command_output', { id, stop: true });
+	assert.strictEqual(alive('left.pid'), false);
+
+	// Two jobs side by side with nothing waiting for them: their output still arrives.
+	const jobs = await inRun('run_command', { command: '(sleep 4; echo lint ok) & (sleep 4; echo test ok) &' });
+	assert.match(jobs.result, /still running, now as "bg\d+"/);
+	const rest = await inRun('command_output', { id: jobs.leftoverId, waitMs: 20_000 });
+	assert.match(rest.result, /lint ok/);
+	assert.match(rest.result, /test ok/);
+
+	// One that ignores the polite signal, and one that answers it and then hangs.
+	for (const [name, body] of [['deaf', "process.on('SIGTERM', () => {});"], ['chatty', "process.on('SIGTERM', () => console.log('closing'));"]]) {
+		script(`${name}.js`, `${body} require('fs').writeFileSync('${name}.pid', String(process.pid)); setInterval(() => {}, 1000);`);
+		const { backgroundId } = await inRun('run_command', { command: `node ${name}.js`, background: true });
+		await until(`${name} started`, () => fs.existsSync(path.join(workspace, `${name}.pid`)));
+		await inRun('command_output', { id: backgroundId, stop: true });
+		assert.strictEqual(alive(`${name}.pid`), false, `${name} is gone when Stop says so`);
+	}
+}
+
+// Closing a chat ends its commands, and one chat's servers never use up another's.
+{
+	script('idle.js', "require('fs').writeFileSync(process.argv[2], String(process.pid)); setInterval(() => {}, 1000);");
+	const a = { ...limits, owner: 'chat-a' };
+	for (let i = 0; i < 8; i++) { assert.strictEqual((await inRun('run_command', { command: `node idle.js a${i}.pid`, background: true }, a)).isError, false); }
+	assert.match((await inRun('run_command', { command: 'node idle.js a8.pid', background: true }, a)).result, /already running/);
+	const other = await inRun('run_command', { command: 'node idle.js b.pid', background: true }, { ...limits, owner: 'chat-b' });
+	assert.strictEqual(other.isError, false, 'another chat has room of its own');
+	await until('all are up', () => ['b.pid', ...Array.from({ length: 8 }, (_, i) => `a${i}.pid`)].every(f => fs.existsSync(path.join(workspace, f))), 20_000);
+	await stopOwnerCommands('chat-a');
+	await until('the closed chat has nothing left', () => Array.from({ length: 8 }, (_, i) => `a${i}.pid`).every(f => !alive(f)));
+	assert.ok(alive('b.pid'), 'the other chat is untouched');
+	await stopOwnerCommands('chat-b');
+}
+
+// Output that went by unread in the background can still be looked up.
+{
+	script('noisy-late.js', "setTimeout(() => { console.log('FIRST FAIL'); for (let i = 0; i < 3000; i++) { console.log('line ' + i + ' of a long log'); } }, 1500);");
+	settings['agent.commandTimeoutMs'] = 1_000;
+	const { backgroundId } = await inRun('run_command', { command: 'node noisy-late.js' });
+	settings['agent.commandTimeoutMs'] = 60_000;
+	const out = await inRun('command_output', { id: backgroundId, waitMs: 20_000 });
+	const kept = /read_output \{id:"(\w+)"\}/.exec(out.result)?.[1];
+	assert.ok(kept, out.result.slice(0, 300));
+	assert.match((await inRun('read_output', { id: kept, query: 'FIRST FAIL' })).result, /1: FIRST FAIL/);
 }
 
 // The host is asked to watch the folder around commands that may change files, and only those.

@@ -32,5 +32,8 @@ for (const shell of ['pwsh', 'powershell']) {
 	assert.equal(run('node -e "process.exit(7)"; Write-Output done').status, 0, `${shell}: the last command decides, as in any shell`);
 	assert.equal(run('Get-Item ./no-such-file-here').status, 1, `${shell}: a failed cmdlet is a failure`);
 	assert.equal(run('exit 3').status, 3);
+	assert.equal(run('node -e "console.error(1)" 2>&1').status, 0, `${shell}: writing to stderr is not failing`);
+	assert.equal(run('node -e "console.error(1); process.exit(5)" 2>&1').status, 5);
+	assert.equal(run('node -e "1"; Get-Item ./no-such-file-here').status, 1, `${shell}: nor does an earlier success hide a later failure`);
 }
 console.log(`test-shell: all assertions passed (${ran} PowerShell${ran === 1 ? '' : 's'} run for real)`);

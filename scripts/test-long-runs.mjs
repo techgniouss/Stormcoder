@@ -35,6 +35,7 @@ Module._load = function (request, ...rest) {
 };
 const { AgentRunner } = await import('../out/agent/agentRunner.js');
 const { stopBackgroundCommands } = await import('../out/agent/tools.js');
+const { WorkLog } = await import('../out/agent/workLog.js');
 
 const put = (rel, text) => fs.writeFileSync(path.join(root, rel), text);
 const get = rel => fs.readFileSync(path.join(root, rel), 'utf8');
@@ -83,6 +84,35 @@ async function play(steps, opts = {}, approver = {}) {
 	assert.match(results[2].result, /changed since you last read it/);
 	assert.deepStrictEqual(results.slice(3).map(r => r.isError), [false, false, false], 'its own writes are not "changed since"');
 	assert.strictEqual(get('notes.md'), 'agent version 2\nthe user added this\nand this\n');
+}
+
+// 1a. A small edit goes into the newer version, but does not count as having seen it: a full rewrite
+//     from memory is still refused, in this message and in the chat's next one.
+{
+	put('plan.md', 'title\nbody\n');
+	const { results } = await play([
+		does(call('read_file', { path: 'plan.md' })),
+		() => { put('plan.md', 'title\nbody\nUSER LINE\n'); return does(call('edit_file', { path: 'plan.md', oldText: 'title', newText: 'Title' })); },
+		does(call('write_file', { path: 'plan.md', content: 'Title\nbody v2\n' })),
+	]);
+	assert.deepStrictEqual(results.map(r => r.isError), [false, false, true]);
+	assert.strictEqual(get('plan.md'), 'Title\nbody\nUSER LINE\n');
+
+	await play([does(call('write_file', { path: 'later.md', content: 'v1\n' }))]);
+	put('later.md', 'v1\nmine\n');
+	const next = await play([does(call('write_file', { path: 'later.md', content: 'v2\n' }))]);
+	assert.strictEqual(next.results[0].isError, true, 'the chat remembers across messages');
+	const other = await play([does(call('write_file', { path: 'later.md', content: 'v2\n' }))], {}, { owner: 'another chat' });
+	assert.strictEqual(other.results[0].isError, false);
+
+	// A notebook edited by the user while the approval card is open is left as they made it.
+	const nb = text => `${JSON.stringify({ cells: [{ cell_type: 'code', metadata: {}, source: [text], outputs: [], execution_count: null }], nbformat: 4, nbformat_minor: 4 }, null, 1)}\n`;
+	put('n.ipynb', nb('a = 1'));
+	settings['guardrails.approval'] = 'always';
+	const card = await play([does(call('edit_notebook', { path: 'n.ipynb', cell: 0, source: 'a = 2' }))], {}, { confirm: async () => { put('n.ipynb', nb('a = 1 # mine')); return { approved: true }; } });
+	settings['guardrails.approval'] = 'yolo';
+	assert.strictEqual(card.results[0].isError, true);
+	assert.match(get('n.ipynb'), /# mine/);
 }
 
 // 1b. The host's folder watch wraps each command that may change files, through the runner.
@@ -147,6 +177,23 @@ async function play(steps, opts = {}, approver = {}) {
 		says('All tests pass.'),
 	]);
 	assert.ok(early.requests.at(-1).some(m => /never ran a command to check them/.test(m.content)), 'the agent is asked to check');
+
+	// Files changed through an MCP tool after the tests started: those tests checked something older.
+	const mcp = { tools: () => [{ name: 'mcp__fs__write', description: 'w', parameters: { type: 'object', properties: {} } }], isReadOnly: () => false, call: async () => ({ result: 'written', isError: false }) };
+	const older = await play([
+		does(call('write_file', { path: 'code.js', content: '3' })),
+		does(call('run_command', { command: 'npm test' })),
+		does(call('mcp__fs__write', {})),
+		async () => { await wait(4_500); return does(call('list_dir', { path: '.' })); },
+		says('All tests pass.'),
+	], { mcp });
+	assert.ok(older.requests.at(-1).some(m => /never ran a command to check them/.test(m.content)), 'an older check does not count');
+
+	// The journal does not record a check that only moved to the background as passed.
+	const log = new WorkLog();
+	log.record({ id: '1', name: 'write_file', args: { path: 'code.js', content: '3' } }, 'Wrote', false);
+	log.record({ id: '2', name: 'run_command', args: { command: 'npm test' } }, results[1].result, false);
+	assert.strictEqual(log.verified(), false);
 	settings['agent.commandTimeoutMs'] = 60_000;
 	stopBackgroundCommands();
 }
