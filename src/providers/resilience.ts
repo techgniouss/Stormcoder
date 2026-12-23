@@ -3,24 +3,23 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { ProviderError, ProviderErrorKind, retryAfterMsOf } from './errors';
 import type { ProviderRegistry } from './registry';
 
-/**
- * A 401 (bad/expired key), 403 (forbidden — often a quota/entitlement refusal dressed up as
- * a permission error, e.g. Qwen's `AccessDenied.Unpurchased`) or 429 (rate limit) — the three
- * HTTP statuses {@link describeHttpError} already renders distinctly and that a *different*
- * API key has a real chance of surviving. Matched against the message text rather than a
- * status code because providers throw `Error`, not a typed HTTP failure — see
- * `describeHttpError`'s wording ("authentication failed (HTTP 401", "HTTP 403", "rate limited
- * (HTTP 429") in `providers/types.ts`.
- */
+/** The failures a *different* credential has a real chance of surviving. */
+const KEY_KINDS: ReadonlySet<ProviderErrorKind> = new Set(['auth', 'forbidden', 'billing', 'plan-limit', 'rate-limit']);
+
+/** The same, read off the wording, for the failures that reach a caller as text. */
 const KEY_FAILURE = /\bhttp (401|402|403|429)\b|\b(?:usage_limit_reached|rate_limit_exceeded|insufficient_quota|resource_exhausted)\b|credit balance is too low|exceeded your current quota/i;
 
-/** Whether `message` names one of the three statuses a different stored API key has a real
- * chance of surviving. Exported so `agent/agentRunner.ts` can apply the same rule to a
- * mid-step failure without duplicating the regex — see {@link AgentOptions.onKeyFailure}. */
-export function isKeyFailure(message: string): boolean {
-	return KEY_FAILURE.test(message);
+/** Whether a failure is about the credential (refused, out of credit, limited), so another stored
+ * one might work. Exported so `agent/agentRunner.ts` can apply the same rule to a mid-step
+ * failure — see {@link AgentOptions.onKeyFailure}. */
+export function isKeyFailure(failure: unknown): boolean {
+	if (failure instanceof ProviderError && KEY_KINDS.has(failure.kind)) {
+		return true;
+	}
+	return KEY_FAILURE.test(failure instanceof Error ? failure.message : String(failure ?? ''));
 }
 
 /**
@@ -49,28 +48,33 @@ export async function withProviderResilience<T>(
 ): Promise<T> {
 	const attempted = new Set<string>();
 	// Snapshot the pool: additions during a run must not make retries unbounded.
-	const limit = typeof registry.getAccounts === 'function' ? Math.max(1, (await registry.getAccounts(providerId)).length) * 2 : 100;
+	const accounts = typeof registry.getAccounts === 'function' ? Math.max(1, (await registry.getAccounts(providerId)).length) : 50;
+	const limit = accounts * 2;
 	let failure: unknown;
 	// One wait, for a pool whose every key is merely rate limited: the shortest Retry-After any of
 	// them named is the soonest one can work again, so sitting it out beats failing the request.
-	let waited = false;
+	// A single key has none to take turns with, and the transport already waited for it.
+	let waited = accounts < 2;
 	let shortestWaitMs = Infinity;
+	const sitOut = async (): Promise<boolean> => {
+		if (waited || !canRetry() || !Number.isFinite(shortestWaitMs) || signal?.aborted) {
+			return false;
+		}
+		waited = true;
+		attempted.clear();
+		await new Promise<void>(resolve => {
+			const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+			const timer = setTimeout(done, shortestWaitMs);
+			signal?.addEventListener('abort', done, { once: true });
+		});
+		return !signal?.aborted;
+	};
 	for (let attempt = 0; attempt < limit; attempt++) {
-		const apiKey = (await registry.getApiKey(providerId)) ?? '';
+		const apiKey = (await registry.getApiKey(providerId, model)) ?? '';
 		if (attempted.has(apiKey)) {
-			if (!waited && canRetry() && Number.isFinite(shortestWaitMs) && !signal?.aborted) {
-				waited = true;
-				attempted.clear();
-				await new Promise<void>(resolve => {
-					const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
-					const timer = setTimeout(done, shortestWaitMs);
-					signal?.addEventListener('abort', done, { once: true });
-				});
-				if (signal?.aborted) { throw failure; }
-				attempt--;
-				continue;
-			}
-			throw failure;
+			if (!await sitOut()) { throw failure; }
+			attempt--;
+			continue;
 		}
 		attempted.add(apiKey);
 		try {
@@ -79,12 +83,13 @@ export async function withProviderResilience<T>(
 			registry.cooldowns.clear(providerId, model);
 			return result;
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			if (!isKeyFailure(message)) { throw err; }
+			if (!isKeyFailure(err)) { throw err; }
 			failure = err;
-			shortestWaitMs = Math.min(shortestWaitMs, shortRetryWaitMs(message));
-			registry.cooldowns.markCooldown(providerId, model, message);
-			if (!await registry.rotateApiKey(providerId, apiKey, message) || !canRetry() || attempt + 1 >= limit) { throw err; }
+			shortestWaitMs = Math.min(shortestWaitMs, shortRetryWaitMs(err));
+			registry.cooldowns.markCooldown(providerId, model, err);
+			const rotated = await registry.rotateApiKey(providerId, apiKey, err, model);
+			if (!canRetry() || attempt + 1 >= limit) { throw err; }
+			if (!rotated && !await sitOut()) { throw err; }
 		}
 	}
 	throw failure;
@@ -94,15 +99,18 @@ export async function withProviderResilience<T>(
 const MAX_POOL_WAIT_MS = 30_000;
 
 /**
- * How long `message` says to wait, when that is short enough to be worth waiting: a plain
+ * How long a failure says to wait, when that is short enough to be worth waiting: a plain
  * 429 naming "try again in ~Ns". A daily/monthly exhaustion or an unstated wait is Infinity,
  * so those still fail at once instead of stalling the run.
  */
-export function shortRetryWaitMs(message: string): number {
-	const seconds = /try again in ~?(\d+)s/i.exec(message)?.[1];
-	if (seconds === undefined || /per day|daily|monthly|weekly|insufficient_quota|credit balance|usage_limit_reached/i.test(message)) {
+export function shortRetryWaitMs(failure: unknown): number {
+	const stated = retryAfterMsOf(failure);
+	const long = failure instanceof ProviderError
+		? failure.kind !== 'rate-limit' && failure.kind !== 'forbidden'
+		: /per day|daily|monthly|weekly|insufficient_quota|credit balance|usage_limit_reached/i.test(failure instanceof Error ? failure.message : String(failure));
+	if (stated === undefined || long) {
 		return Infinity;
 	}
-	const ms = Math.max(500, Number(seconds) * 1000);
+	const ms = Math.max(500, stated);
 	return ms <= MAX_POOL_WAIT_MS ? ms : Infinity;
 }

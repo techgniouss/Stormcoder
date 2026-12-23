@@ -8,8 +8,9 @@ import { SUBAGENT_PREAMBLE, SUBAGENT_WRITE_RULES } from '../persona/prompts';
 import { stripThinking, stripThinkingTags, visibleText } from '../persona/thinking';
 import { TodoItem, UPDATE_TODOS_TOOL, parseTodoUpdate } from '../persona/todos';
 import { isKeyFailure } from '../providers/resilience';
-import { MALFORMED_ARGS, extractTextToolCalls } from '../providers/toolCalls';
-import { AgentStep, CONTINUE_PROMPT, ChatImage, ChatProvider, ChatMessage, ToolCall, ToolSpec, endsInRepeatLoop, isAbortError, isFirstByteTimeout, isTransientProviderError, modelSupportsVision } from '../providers/types';
+import { ArgTypes, MALFORMED_ARGS, extractTextToolCalls } from '../providers/toolCalls';
+import { MAX_WORTHWHILE_WAIT_MS } from '../providers/errors';
+import { AgentStep, CONTINUE_PROMPT, ChatImage, ChatProvider, ChatMessage, ToolCall, ToolSpec, endsInRepeatLoop, isAbortError, isFirstByteTimeout, isTransientProviderError, ProviderError, ReasoningEffort, retryAfterMsOf, modelSupportsVision } from '../providers/types';
 import { budgetsForCeiling } from './contextWindow';
 import { CACHED_COMPACT_TRIGGER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, compactionThreshold, shouldCompact } from './compaction';
 import { capToolOutput, compactToolSpecs, elidedToolCallIds, estimateMessagesTokens, estimateTokens, estimateToolsTokens, isContextLengthError, needsCompactPrompt, parseTokenLimit, pruneToolOutput, trimMessages, withSystemPrompt } from './context';
@@ -347,6 +348,8 @@ interface AgentParams {
 	baseUrl: string;
 	maxTokens: number;
 	signal: AbortSignal;
+	/** How hard the model is asked to think; undefined leaves its own default. */
+	effort?: ReasoningEffort;
 }
 
 /** Shared, run-wide caps so nested sub-agents can't multiply cost without bound. */
@@ -469,7 +472,7 @@ export interface AgentOptions {
 	 * agent loop stays decoupled from key storage — the host wires this to
 	 * `withProviderResilience`'s rotation logic.
 	 */
-	onKeyFailure?: (message: string, failedKey?: string) => Promise<string | undefined>;
+	onKeyFailure?: (message: string, failedKey?: string, error?: unknown) => Promise<string | undefined>;
 	/**
 	 * End the run at once on a rate limit instead of waiting it out. Set by Auto when another
 	 * candidate model is ready to take over, since switching beats sitting through backoff.
@@ -613,7 +616,7 @@ export class AgentRunner {
 	/** Set once the MCP tool schemas were found not to fit the budget; they are then omitted. */
 	private mcpSchemasDropped = false;
 	/** See {@link AgentOptions.onKeyFailure}. */
-	private readonly onKeyFailure?: (message: string, failedKey?: string) => Promise<string | undefined>;
+	private readonly onKeyFailure?: (message: string, failedKey?: string, error?: unknown) => Promise<string | undefined>;
 	/** See {@link AgentOptions.fastFailRateLimit}. */
 	private readonly fastFailRateLimit: boolean;
 	/** See {@link AgentOptions.onStepSuccess}. */
@@ -946,9 +949,9 @@ export class AgentRunner {
 				// when the user configured a backup key for exactly this. Tried before the
 				// generic transient-retry check, and outside stepRetries' budget: rotating to a
 				// working key is progress, not a flaky-provider retry.
-				if (isKeyFailure(message) && this.onKeyFailure && !failedCredentials.has(params.apiKey)) {
+				if (isKeyFailure(err) && this.onKeyFailure && !failedCredentials.has(params.apiKey)) {
 					failedCredentials.add(params.apiKey);
-					const nextKey = await Promise.resolve(this.onKeyFailure(message, params.apiKey)).catch(() => undefined);
+					const nextKey = await Promise.resolve(this.onKeyFailure(message, params.apiKey, err)).catch(() => undefined);
 					if (nextKey !== undefined && !stepOutputStarted && !failedCredentials.has(nextKey)) {
 						params.apiKey = nextKey;
 						callbacks.onNote(`${message} — retrying with a different stored account or API key…`);
@@ -963,10 +966,15 @@ export class AgentRunner {
 				// A 429 with no alternate key is a wait, not a verdict: it falls through to the
 				// step-retry path below, backing off by the server's Retry-After. 401/402/403 never
 				// recover on their own, so those still end the run at once.
-				const waitableRateLimit = !this.fastFailRateLimit && isKeyFailure(message) && !/\bhttp (401|402|403)\b/i.test(message)
-					&& /\bhttp 429\b|rate limited|overloaded|rate_limit_exceeded/i.test(message)
-					&& !/per day|daily|monthly|weekly|insufficient_quota|credit balance|usage_limit_reached/i.test(message);
-				if (firstByteTimeout || (isKeyFailure(message) && this.onKeyFailure && !waitableRateLimit) || (!isTransientProviderError(message) && !waitableRateLimit) || stepRetries >= MAX_STEP_RETRIES) {
+				// Neither does a used-up plan window: its reset is minutes to hours away, so the run
+				// ends with the time instead of retrying toward it.
+				const statedWaitMs = retryAfterMsOf(err);
+				const kind = err instanceof ProviderError ? err.kind : undefined;
+				const waitableRateLimit = !this.fastFailRateLimit && isKeyFailure(err) && (statedWaitMs ?? 0) <= MAX_WORTHWHILE_WAIT_MS
+					&& (kind ? kind === 'rate-limit' : !/\bhttp (401|402|403)\b/i.test(message)
+						&& /\bhttp 429\b|rate limited|overloaded|rate_limit_exceeded/i.test(message)
+						&& !/per day|daily|monthly|weekly|insufficient_quota|credit balance|usage_limit_reached/i.test(message));
+				if (firstByteTimeout || (isKeyFailure(err) && this.onKeyFailure && !waitableRateLimit) || (!isTransientProviderError(err) && !waitableRateLimit) || stepRetries >= MAX_STEP_RETRIES) {
 					// Ending with a result rather than throwing keeps everything the run
 					// accomplished on screen and says plainly why it stopped.
 					return {
@@ -975,17 +983,16 @@ export class AgentRunner {
 							? `${this.provider.info.label} never started answering for "${params.model}" (it was retried once already), so the run stopped instead of waiting on a queued model again. Try again later or switch models: ${message}`
 							: stepRetries
 								? `The provider kept failing after ${stepRetries} retries, so the run stopped with the task unfinished: ${message}`
-								: `The run stopped because the provider failed: ${message}`,
+								: kind === 'plan-limit'
+									? `The run is paused: ${message} What was done so far is kept; send "continue" after the reset, or switch models.`
+									: `The run stopped because the provider failed: ${message}`,
 						failure: err instanceof Error ? err : new Error(message),
 					};
 				}
 				const baseDelayMs = this.retryDelaysMs[Math.min(stepRetries, this.retryDelaysMs.length - 1)];
 				// The server's own "try again in ~Ns" beats the generic ladder for a rate limit,
-				// capped so a hostile or huge value cannot park the run.
-				const hintedS = /try again in ~?(\d+)s/i.exec(message)?.[1];
-				const delayMs = waitableRateLimit && hintedS !== undefined
-					? Math.max(baseDelayMs, Math.min(Number(hintedS) * 1_000, 60_000))
-					: baseDelayMs;
+				// and is never longer than MAX_WORTHWHILE_WAIT_MS here (checked above).
+				const delayMs = waitableRateLimit && statedWaitMs !== undefined ? Math.max(baseDelayMs, statedWaitMs) : baseDelayMs;
 				stepRetries++;
 				callbacks.onNote(`${message} — retrying step (${stepRetries}/${MAX_STEP_RETRIES}) in ${Math.round(delayMs / 1000)}s…`);
 				await delay(delayMs, params.signal);
@@ -1097,6 +1104,7 @@ export class AgentRunner {
 					// teach a weak model to emit the same garbage as its own call on every later step.
 					toolCalls: result.toolCalls.map(neutraliseMalformedArgs),
 					thinkingBlocks: result.thinkingBlocks,
+					reasoning: result.reasoning,
 				});
 				// The turn arrived, so any earlier empty replies were a transient blip.
 				emptyRounds = 0;
@@ -1550,6 +1558,7 @@ export class AgentRunner {
 			signal: params.signal,
 			onToken: delta => callbacks.onToken(delta),
 			onNotice: text => callbacks.onNote(text),
+			effort: params.effort,
 		});
 		// Backends state their per-request token allowance on every response, so from the
 		// second request onward the ceiling is known rather than guessed. Applied here, before
@@ -1907,10 +1916,15 @@ export class AgentRunner {
 		if (step.toolCalls.length || !step.content.trim()) {
 			return step;
 		}
-		const known = new Set(this.toolSet().map(t => t.name));
+		const tools = this.toolSet();
+		const known = new Set(tools.map(t => t.name));
+		const argTypes = (name: string): ArgTypes | undefined => {
+			const properties = tools.find(t => t.name === name)?.parameters.properties as Record<string, { type?: unknown }> | undefined;
+			return properties && Object.fromEntries(Object.entries(properties).map(([key, p]) => [key, typeof p?.type === 'string' ? p.type : undefined]));
+		};
 		// The raw content, not the thinking-stripped version: whatever is left becomes the
 		// visible bubble, and stripping here would silently delete the model's reasoning.
-		const { calls, text, unparsed } = extractTextToolCalls(step.content, known);
+		const { calls, text, unparsed } = extractTextToolCalls(step.content, known, argTypes);
 		if (!calls.length) {
 			return unparsed ? { ...step, unparsedToolCall: true } : step;
 		}
@@ -1952,7 +1966,7 @@ export class AgentRunner {
 					break;
 				} catch (err) {
 					const message = err instanceof Error ? err.message : String(err);
-					const nextKey = isKeyFailure(message) && !params.signal.aborted ? await this.onKeyFailure?.(message, params.apiKey) : undefined;
+					const nextKey = isKeyFailure(err) && !params.signal.aborted ? await this.onKeyFailure?.(message, params.apiKey, err) : undefined;
 					if (nextKey === undefined || attempted.has(nextKey)) { throw err; }
 					params.apiKey = nextKey;
 					this.totalPromptTokens += estimateMessagesTokens(toSummarize);

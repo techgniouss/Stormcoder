@@ -61,6 +61,12 @@ assert.deepStrictEqual(
 	['always', 'always', 'default-on', 'default-on', 'adaptive-display', 'adaptive',
 		'budget', 'budget', 'budget', 'budget', 'none'],
 );
+// The current family, and names that do not exist yet: an unknown Claude is a newer one, never one
+// from before thinking (which lost it its visible reasoning and got every continuation refused).
+assert.deepStrictEqual(
+	['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-opus-5-6', 'claude-opus-7', 'claude-sonnet-10-2', 'claude-saga-6', 'claude-3-opus-20240229', 'claude-2.1'].map(thinkingStyle),
+	['default-on', 'default-on', 'always', 'always', 'always', 'always', 'always', 'none', 'none'],
+);
 
 // 2. The request each style sends — and nothing when thinking is off.
 {
@@ -75,6 +81,9 @@ assert.deepStrictEqual(
 	assert.deepStrictEqual(await sentThinking('claude-haiku-4-5', 'auto', 1_800), undefined, 'no room for a 1024 budget plus a reply');
 	assert.deepStrictEqual(await sentThinking('claude-3-5-haiku-latest'), undefined);
 	assert.deepStrictEqual(await sentThinking('claude-fable-5-1', 'off'), undefined, '"off" omits it; `disabled` is a 400 there');
+	assert.deepStrictEqual(await sentThinking('claude-haiku-5-5'), { type: 'adaptive', display: 'summarized' });
+	assert.deepStrictEqual(await sentThinking('claude-haiku-5-5', 'off'), { type: 'disabled' }, 'omitting it would leave thinking on');
+	assert.deepStrictEqual(await sentThinking('claude-sonnet-5-5', 'off'), { type: 'between_tools' });
 }
 
 // 3. Thinking streams into the transcript between the thinking marks; the answer stays clean.
@@ -92,9 +101,8 @@ assert.deepStrictEqual(
 	assert.strictEqual(streamed, `${OPEN_MARK}Weighing it.${CLOSE_MARK}Answer.`);
 }
 
-// 4. An agent step returns its thinking blocks; the next request replays them with that tool
-// round only (ahead of its tool_use), strips every earlier turn's, and opts into drop_block
-// against Anthropic's own endpoint.
+// 4. An agent step returns its thinking blocks; the next request sends every block of the run
+// back, each ahead of its own tool_use, and opts into drop_block against Anthropic's own endpoint.
 {
 	stubFetch([() => sse([
 		{ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } },
@@ -122,11 +130,25 @@ assert.deepStrictEqual(
 	];
 	await provider.runAgentStep({ ...request('claude-opus-4-8'), messages, tools });
 	const wire = calls[0].body.messages;
-	assert.deepStrictEqual(wire[1].content.map(b => b.type), ['tool_use'], 'the earlier round goes without its thinking');
+	assert.deepStrictEqual(wire[1].content.map(b => b.type), ['thinking', 'tool_use'], 'an earlier round keeps its thinking: taking it out would miss the cache');
 	assert.deepStrictEqual(wire[3].content.map(b => b.type), ['thinking', 'redacted_thinking', 'tool_use'], 'the current round replays it, first');
 	assert.strictEqual(wire[3].content[0].signature, 'S2', 'verbatim');
 	assert.deepStrictEqual(calls[0].body.thinking.block_binding, { prefix_mismatch_behavior: 'drop_block' });
 	assert.match(calls[0].headers['anthropic-beta'], /thinking-binding-controls-2026-08-01/);
+
+	// The wire of a request starts with the wire of the one before it, or the prompt cache is
+	// written anew at every step. Cache markers are placement, not content.
+	const plain = v => JSON.stringify(v, (k, x) => k === 'cache_control' ? undefined : x);
+	const earlier = stubFetch([() => sse(text('x'))]);
+	await provider.runAgentStep({ ...request('claude-opus-4-8'), messages: messages.slice(0, 4), tools });
+	assert.deepStrictEqual(wire.slice(0, earlier[0].body.messages.length).map(plain), earlier[0].body.messages.map(plain), 'request N+1 starts with request N');
+	assert.strictEqual(earlier[0].body.messages.at(-1).content.at(-1).cache_control?.type, 'ephemeral');
+	assert.strictEqual(wire[2].content.at(-1).cache_control?.type, 'ephemeral', 'and marks where that one ended');
+
+	// The older budget-style models take no block_binding.
+	const older = stubFetch([() => sse(text('x'))]);
+	await provider.runAgentStep({ ...request('claude-haiku-4-5'), messages, tools });
+	assert.strictEqual(older[0].body.thinking.block_binding, undefined);
 
 	// Off Anthropic's own endpoint the control is not sent; a thinking refusal is retried once
 	// with all thinking stripped (the documented recovery) instead of failing the step.
@@ -169,6 +191,69 @@ assert.deepStrictEqual(
 {
 	stubFetch([() => sse([{ type: 'message_delta', delta: { stop_reason: 'refusal', stop_details: { type: 'refusal', category: 'cyber' } } }])]);
 	await assert.rejects(new AnthropicProvider().streamChat(request('claude-opus-5')), /declined this request \(cyber\)/);
+}
+
+// 7. The next message of a chat finds the history in the cache although the project-state turn
+// before the request has changed: there is a marker at the end of the history itself.
+{
+	const calls = stubFetch([() => sse(text('ok'))]);
+	const history = [{ role: 'user', content: 'first' }, { role: 'assistant', content: 'answer one' }];
+	const send = (state, ask, more = []) => new AnthropicProvider().streamChat(request('claude-sonnet-5-6', { messages: [{ role: 'system', content: 'SYS' }, ...history, ...more, { role: 'user', content: state }, { role: 'user', content: ask }] }));
+	await send('state 1', 'second');
+	await send('state 2', 'third', [{ role: 'user', content: 'second' }, { role: 'assistant', content: 'answer two' }]);
+	const marked = calls.map(c => c.body.messages.flatMap(m => m.content).filter(b => b.cache_control).map(b => b.text));
+	assert.ok(marked[0].includes('answer one') && marked[0].includes('second') && !marked[0].includes('state 1'));
+	assert.ok(marked[1].includes('answer two') && !marked[1].includes('state 2'));
+	assert.ok(calls.every(c => JSON.stringify(c.body).split('cache_control').length - 1 <= 4), 'the API allows four markers');
+}
+
+// 8. Effort goes out as output_config, only at levels the model takes, and is dropped for the
+// session when an endpoint refuses it.
+{
+	const effortOf = async (model, effort) => {
+		const calls = stubFetch([() => sse(text('ok'))]);
+		await new AnthropicProvider().streamChat(request(model, { effort }));
+		return calls[0].body.output_config?.effort;
+	};
+	assert.strictEqual(await effortOf('claude-opus-5-6', 'max'), 'max');
+	assert.strictEqual(await effortOf('claude-opus-5-6', undefined), undefined, 'Auto leaves the model its own default');
+	assert.strictEqual(await effortOf('claude-sonnet-4-6', 'xhigh'), 'high', 'the nearest level below');
+	assert.strictEqual(await effortOf('claude-opus-4-5', 'max'), 'high');
+	assert.strictEqual(await effortOf('claude-haiku-4-5', 'high'), undefined, 'it has no effort setting');
+	const provider = new AnthropicProvider();
+	const calls = stubFetch([
+		() => new Response(JSON.stringify({ error: { type: 'invalid_request_error', message: 'output_config.effort: Extra inputs are not permitted' } }), { status: 400 }),
+		() => sse(text('ok')),
+	]);
+	await provider.streamChat(request('claude-opus-5-6', { effort: 'high' }));
+	await provider.streamChat(request('claude-opus-5-6', { effort: 'high' }));
+	assert.deepStrictEqual(calls.map(c => c.body.output_config?.effort), ['high', undefined, undefined]);
+	assert.ok(calls[1].body.thinking, 'only the effort was dropped');
+}
+
+// 9. A tool call cut off by a full context window is not completed by guesswork, and an error the
+// stream reports carries what the retry logic needs.
+{
+	const cut = [
+		{ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 't', name: 'write_file' } },
+		{ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"path":"a.ts","content":"line1' } },
+		{ type: 'message_delta', delta: { stop_reason: 'model_context_window_exceeded' } },
+	];
+	stubFetch([() => sse(cut)]);
+	const step = await new AnthropicProvider().runAgentStep({ ...request('claude-opus-5-6'), tools: [] });
+	assert.deepStrictEqual([step.truncated, Object.keys(step.toolCalls[0].args)], [true, ['__malformedArgs']]);
+	stubFetch([() => sse([{ type: 'error', error: { type: 'api_error', message: 'Internal server error' } }])]);
+	await assert.rejects(new AnthropicProvider().streamChat(request('claude-opus-5-6')), err => err.transient === true && err.code === 'api_error');
+}
+
+// 10. Testing a sign-in must fail when the server refuses it, though the picker's list may fall back.
+{
+	stubFetch([() => new Response('{}', { status: 401 })]);
+	globalThis.fetch = async () => new Response(JSON.stringify({ error: { message: 'revoked' } }), { status: 401 });
+	const provider = new AnthropicProvider();
+	const signal = new AbortController().signal;
+	assert.ok((await provider.listModels('sk-ant-oat-x', 'https://api.anthropic.com/v1', signal)).length);
+	await assert.rejects(provider.testConnection('sk-ant-oat-x', 'https://api.anthropic.com/v1', signal), /Sign in again/);
 }
 
 console.log('test-anthropic: all assertions passed');

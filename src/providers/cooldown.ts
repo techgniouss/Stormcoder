@@ -3,6 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { ProviderError, retryAfterMsOf } from './errors';
+
 /**
  * Parks a (provider, model) pair for a while after a quota failure, so Auto mode and the
  * plain chat path don't immediately re-select a model that just told us it has nothing left.
@@ -39,21 +41,29 @@ export class CooldownTracker {
 		'quota exceeded', 'resource_exhausted', 'insufficient_quota',
 		'out of credits', 'insufficient credits', 'monthly', 'run out of credits',
 		'payment required', 'payment_required', 'billing', 'membership',
-		'usage_limit_reached', 'weekly', 'credit balance is too low',
+		'usage_limit_reached', 'usage limit', 'no credit left', 'weekly', 'credit balance is too low',
 	];
 
+	/** The shortest cooldown a stated wait earns, so "0 seconds" still skips the very next request. */
+	private static readonly MIN_MS = 1_000;
+	private static readonly MAX_MS = 86_400_000;
+
 	/**
-	 * Parks `providerId`/`model` after a quota failure. `detail` is the provider's error
-	 * text (typically the message from {@link describeHttpError}); a daily-exhaustion
-	 * message earns {@link DAILY_COOLDOWN_MS} instead of {@link COOLDOWN_MS}. Returns the
-	 * cooldown deadline (epoch ms).
+	 * Parks `providerId`/`model` after a quota failure. `failure` is the provider's error, or its
+	 * message for the callers that only kept that. A wait the provider stated is used as it is, up
+	 * to a day; without one, a daily exhaustion or an empty account earns {@link DAILY_COOLDOWN_MS}
+	 * and anything else {@link COOLDOWN_MS}. Returns the cooldown deadline (epoch ms).
 	 */
-	markCooldown(providerId: string, model: string, detail: string, now = Date.now()): number {
-		const blob = (detail || '').toLowerCase();
-		const daily = CooldownTracker.DAILY_MARKERS.some(marker => blob.includes(marker));
-		const retrySeconds = /try again in ~?(\d+)s/i.exec(detail)?.[1];
-		const ms = Math.max(daily ? CooldownTracker.DAILY_COOLDOWN_MS : CooldownTracker.COOLDOWN_MS,
-			Math.min(86_400_000, Number(retrySeconds ?? 0) * 1000));
+	markCooldown(providerId: string, model: string, failure: unknown, now = Date.now()): number {
+		const blob = (failure instanceof Error ? failure.message : String(failure ?? '')).toLowerCase();
+		const long = failure instanceof ProviderError
+			? failure.kind === 'billing' || failure.kind === 'plan-limit'
+			: CooldownTracker.DAILY_MARKERS.some(marker => blob.includes(marker));
+		const stated = retryAfterMsOf(failure);
+		const ms = stated === undefined
+			? (long ? CooldownTracker.DAILY_COOLDOWN_MS : CooldownTracker.COOLDOWN_MS)
+			// A plain "quota exceeded" with a short wait may still be the day's allowance.
+			: Math.min(CooldownTracker.MAX_MS, Math.max(long && !(failure instanceof ProviderError) ? CooldownTracker.DAILY_COOLDOWN_MS : CooldownTracker.MIN_MS, stated));
 		const deadline = Math.max(now + ms, this.until.get(CooldownTracker.key(providerId, model)) ?? 0);
 		this.until.set(CooldownTracker.key(providerId, model), deadline);
 		return deadline;
@@ -73,6 +83,13 @@ export class CooldownTracker {
 	clearProvider(providerId: string): void {
 		for (const key of this.until.keys()) {
 			if (key.startsWith(providerId + ' ')) { this.until.delete(key); }
+		}
+	}
+
+	/** Ends every cooldown of `providerId` whose name starts with `prefix`: one credential, whichever models it was parked for. */
+	clearPrefix(providerId: string, prefix: string): void {
+		for (const key of this.until.keys()) {
+			if (key.startsWith(CooldownTracker.key(providerId, prefix))) { this.until.delete(key); }
 		}
 	}
 

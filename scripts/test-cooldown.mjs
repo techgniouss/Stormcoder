@@ -14,8 +14,9 @@ const m = await import(new URL('../out/providers/cooldown.js', import.meta.url))
 	const c = new m.CooldownTracker();
 	const now = 1_000_000;
 	assert.equal(c.isCoolingDown('groq', 'llama', now), false);
-	const until = c.markCooldown('groq', 'llama', 'HTTP 429 rate limited, try again in 2s', now);
-	assert.equal(until, now + 60_000, 'plain rate limit parks for 60s');
+	const until = c.markCooldown('groq', 'llama', 'HTTP 429 rate limited', now);
+	assert.equal(until, now + 60_000, 'a rate limit that names no wait parks for 60s');
+	assert.equal(new m.CooldownTracker().markCooldown('groq', 'llama', 'HTTP 429 rate limited, try again in 2s', now), now + 2_000, 'one that does is taken at its word');
 	assert.equal(c.isCoolingDown('groq', 'llama', now + 1), true);
 	assert.equal(c.isCoolingDown('groq', 'llama', now + 60_001), false, 'cooldown expires');
 }

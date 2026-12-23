@@ -3,8 +3,9 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { geminiEfforts } from './effort';
 import { OpenAICompatibleProvider } from './openaiCompatible';
-import { ModelEntry, ProviderInfo } from './types';
+import { ModelEntry, ProviderInfo, ReasoningEffort, ToolCall } from './types';
 
 /**
  * Google's `/v1beta/openai/models` catalog mixes chat models in with embedding, Imagen,
@@ -13,7 +14,10 @@ import { ModelEntry, ProviderInfo } from './types';
  * image-gen line) is distinct from `-image` chat models like `gemini-3-pro-image-preview`
  * ("nano banana"), which stay in the list — the pattern below only matches the former.
  */
-const NON_CHAT_MODEL = /(embed|imagen|veo-|-tts\b|^aqa$)/i;
+const NON_CHAT_MODEL = /(embed|imagen|veo-|-tts\b|^aqa$|-live|robotics|lyria)/i;
+
+/** Google's documented stand-in for a signature that is not known (ai.google.dev thought signatures FAQ). */
+const SKIP_SIGNATURE = 'skip_thought_signature_validator';
 
 /**
  * Provider for Google's Gemini models via the official OpenAI-compatibility endpoint at
@@ -27,34 +31,17 @@ const NON_CHAT_MODEL = /(embed|imagen|veo-|-tts\b|^aqa$)/i;
  * OAuth attempt this provider deliberately avoids repeating.
  */
 export class GeminiProvider extends OpenAICompatibleProvider {
-	/**
-	 * Google's OpenAI-compatible endpoint takes `stream_options.include_usage` (its API
-	 * reference lists `StreamOptions.includeUsage`) and reports no usage without it. It may
-	 * repeat the usage object on several chunks; the last one is what is recorded, never a sum.
-	 */
-	protected override streamsUsage(): boolean {
-		return true;
-	}
-
 	readonly info: ProviderInfo = {
 		id: 'gemini',
 		label: 'Google Gemini',
-		// Curated from a live sweep against generativelanguage.googleapis.com's own
-		// /v1beta/models catalog (not the internal Code Assist API antigravity.ts talks
-		// to — different product surface, different model ids; `gemini-3-pro` and
-		// `gemini-3.6-flash`, previously listed here, only exist on that other surface
-		// and don't resolve here). `listModels()` below replaces this with the live,
-		// per-key catalog once a key is set; this is only the pre-fetch fallback.
+		// From ai.google.dev/gemini-api/docs/models. The Gemini 2.5 models are left out because
+		// Google serves them only to accounts that already used them. `listModels()` replaces this
+		// with the live, per-key catalog once a key is set; this is only the fallback before that.
 		suggestedModels: [
-			'gemini-3.5-flash',
-			'gemini-3.1-pro-preview',
-			'gemini-3.1-flash-lite',
-			'gemini-3-flash-preview',
+			'gemini-3.8-flash',
+			'gemini-4-argon',
+			'gemini-3.5-flash-lite',
 			'gemini-flash-latest',
-			'gemini-2.5-flash',
-			'gemini-2.5-flash-lite',
-			'gemini-2.5-pro',
-			'gemini-pro-latest',
 		],
 		apiKeyUrl: 'https://aistudio.google.com/apikey',
 		requiresApiKey: true,
@@ -73,8 +60,24 @@ export class GeminiProvider extends OpenAICompatibleProvider {
 		return { temperature: 0.3 };
 	}
 
+	override effortLevels(model: string): ReasoningEffort[] {
+		return [...geminiEfforts(model)];
+	}
+
+	/**
+	 * Gemini 3 and later sign each function call and refuse the next request (HTTP 400, "missing a
+	 * thought_signature") unless the signature comes back with it. Only the first of several
+	 * parallel calls carries one, so only a first call without one (history from another provider,
+	 * a call recovered from text) gets Google's documented placeholder.
+	 */
+	protected override toolCallExtra(call: ToolCall, index: number, model: string): Record<string, unknown> {
+		const signature = call.signature ?? (index === 0 && !/gemini-[12]\b/i.test(model) ? SKIP_SIGNATURE : undefined);
+		return signature ? { extra_content: { google: { thought_signature: signature } } } : {};
+	}
+
 	override async listModels(apiKey: string, baseUrl: string, signal: AbortSignal): Promise<ModelEntry[]> {
-		const entries = await super.listModels(apiKey, baseUrl, signal);
+		// This endpoint names each model by its resource path, `models/gemini-…`; requests take either form.
+		const entries = (await super.listModels(apiKey, baseUrl, signal)).map(e => ({ ...e, id: e.id.replace(/^models\//, '') }));
 		const chat = entries.filter(e => !NON_CHAT_MODEL.test(e.id));
 		// If the filter ever gets too aggressive, showing everything beats showing nothing.
 		return chat.length ? chat : entries;

@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { OAuthProxyChatProvider, WireSession } from './oauthProxy';
-import { ChatRequest, ModelEntry, ProviderInfo, StreamChatResult, apiFetch, describeHttpError } from './types';
+import { ChatRequest, ModelEntry, ProviderInfo, StreamChatResult, apiFetch, httpError } from './types';
 
 const CONTENT_FRAGMENT = /"content"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
 
@@ -136,7 +136,7 @@ export class KiroProvider extends OAuthProxyChatProvider {
 			body: JSON.stringify({ refreshToken: cred.refreshToken }),
 		}, signal, { timeoutMs: 15_000, retries: 0 });
 		if (!response.ok) {
-			throw new Error(await describeHttpError('AWS Kiro', response));
+			throw await httpError('AWS Kiro', response);
 		}
 		const body = await response.json() as { accessToken?: string; expiresAt?: string | number; refreshToken?: string };
 		if (!body.accessToken) {
@@ -178,7 +178,7 @@ export class KiroProvider extends OAuthProxyChatProvider {
 			}),
 		}, request.signal, { timeoutMs: 60_000, retries: 0 });
 		if (!response.ok) {
-			throw new Error(await describeHttpError('AWS Kiro', response));
+			throw await httpError('AWS Kiro', response);
 		}
 		// The body can be plain JSON or a binary-framed event stream; it can only be read once,
 		// so take the text and try to parse it rather than calling .json() and then .text().

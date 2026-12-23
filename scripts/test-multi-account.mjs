@@ -11,11 +11,21 @@ class Secrets {
 	async store(key, value) { this.map.set(key, value); }
 	async delete(key) { this.map.delete(key); }
 }
+/** What the user saved, and what the app ships. */
+let settings = {};
+let shipped = {};
 let openExternal = async () => true;
 let input = async () => undefined;
 let onProgress = () => {};
 const stub = {
-	workspace: { getConfiguration: () => ({ get: () => undefined, update: async () => {} }) },
+	workspace: {
+		getConfiguration: () => ({
+			get: key => settings[key] ?? shipped[key],
+			inspect: key => ({ globalValue: settings[key], defaultValue: shipped[key] }),
+			update: async (key, value) => { settings[key] = value; },
+		}),
+	},
+	ConfigurationTarget: { Global: 1 },
 	env: { openExternal: uri => openExternal(String(uri)) }, Uri: { parse: s => s },
 	ProgressLocation: { Notification: 15 },
 	window: {
@@ -32,6 +42,7 @@ const { OAuthTokenStore, signInAnthropic, signInAntigravity, chatgptAccountId } 
 const { withProviderResilience, isKeyFailure } = await import('../out/providers/resilience.js');
 const { RateLimitTracker } = await import('../out/providers/rateLimits.js');
 const { apiFetch, notePooledKeys, notePooledCredentialAlias, describeHttpError } = await import('../out/providers/types.js');
+const { ProviderError } = await import('../out/providers/errors.js');
 const { REMOTE_DENIED } = await import('../out/remote/policy.js');
 const originalFetch = globalThis.fetch;
 const originalNow = Date.now;
@@ -79,7 +90,7 @@ try {
 		assert.equal(calls, 2, 'single-key retry behavior is preserved after pool removal');
 		notePooledKeys([], 'wire-test');
 		const reset = await describeHttpError('ChatGPT', new Response(JSON.stringify({ error: { code: 'usage_limit_reached', resets_in_seconds: 3600 } }), { status: 429 }));
-		assert.match(reset, /try again in ~3600s/);
+		assert.match(reset, /it resets at \d/, 'a clock time, not a count of seconds');
 	}
 	// Adding credentials retains legacy storage and supports mixed OAuth/API pools.
 	{
@@ -101,7 +112,7 @@ try {
 		assert.equal(await r.getApiKey('openai'), 'legacy-access');
 		assert.equal(chatgptAccountId('legacy-access'), 'acct-a');
 		assert.equal(await r.rotateApiKey('openai', 'legacy-access'), false);
-		await assert.rejects(r.getApiKey('openai'), /cooling down/);
+		assert.equal(await r.getApiKey('openai'), 'sk-api', 'all are limited: the one free again soonest is still tried, never a lockout');
 		const safe = JSON.stringify(await r.resolve('openai'));
 		for (const secret of ['sk-api', 'second-access', 'legacy-access', 'second-refresh']) {
 			assert.ok(!safe.includes(secret), 'config must not contain credentials');
@@ -136,7 +147,7 @@ try {
 		const seen = [];
 		await assert.rejects(withProviderResilience(r, 'mistral', 'model', async key => { seen.push(key); throw limited(); }), /HTTP 429/);
 		assert.deepEqual(seen, ['a', 'b', 'c']);
-		await assert.rejects(r.getApiKey('mistral'), /cooling down/);
+		assert.ok(['a', 'b', 'c'].includes(await r.getApiKey('mistral')), 'the next send still reaches the provider');
 		Date.now = () => originalNow() + 901_000;
 		assert.ok(await r.getApiKey('mistral'));
 		Date.now = originalNow;
@@ -171,14 +182,15 @@ try {
 		await r.setExtraApiKeys('mistral', ['c', 'b']);
 		assert.equal(await r.getApiKey('mistral'), 'b', 'identity survives reordering');
 	}
-	// Failed refresh removes only that login and automatically selects the next account.
+	// A failed refresh sets only that login aside, still shown, and selects the next account.
 	{
 		const r = new ProviderRegistry(new Secrets());
 		await r.oauth.set('anthropic', session('anthropic', 'dead', { expires: 0 }));
 		await r.oauth.add('anthropic', session('anthropic', 'healthy'));
 		globalThis.fetch = async () => new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
 		assert.equal(await r.getApiKey('anthropic'), 'healthy-access');
-		assert.equal((await r.oauth.accounts('anthropic')).length, 1);
+		assert.deepEqual((await r.oauth.accounts('anthropic')).map(a => !!a.record.needsSignIn), [true, false]);
+		assert.match((await r.getAccounts('anthropic'))[0].label, /sign in again/);
 	}
 	// Refresh is single-flight per account, not per provider, and preserves account identity.
 	{
@@ -234,6 +246,83 @@ try {
 		let calls = 0;
 		await assert.rejects(withProviderResilience(r, 'mistral', 'model', async () => { calls++; throw error; }, () => retryAllowed));
 		assert.equal(calls, 1);
+	}
+	// One key and one refused model: the key stays usable, for that model and for the others.
+	{
+		const r = new ProviderRegistry(new Secrets());
+		await r.setApiKey('mistral', 'only');
+		const refuse = (kind, status) => async () => { throw new ProviderError(`P: (HTTP ${status})`, { kind, status, transient: kind === 'rate-limit' }); };
+		for (const [kind, status] of [['forbidden', 403], ['rate-limit', 429], ['billing', 402]]) {
+			await assert.rejects(withProviderResilience(r, 'mistral', 'big', refuse(kind, status)));
+			assert.equal(await withProviderResilience(r, 'mistral', 'big', async key => key), 'only', `${kind}: the next message is sent`);
+		}
+	}
+	// With two keys, a model one of them may not use parks it for that model only.
+	{
+		const r = new ProviderRegistry(new Secrets());
+		await r.setApiKey('mistral', 'first');
+		await r.setExtraApiKeys('mistral', ['second']);
+		assert.equal(await r.getApiKey('mistral', 'big'), 'first');
+		await r.rotateApiKey('mistral', 'first', new ProviderError('P: (HTTP 403)', { kind: 'forbidden', status: 403, transient: false }), 'big');
+		assert.equal(await r.getApiKey('mistral', 'big'), 'second');
+		await r.rotateApiKey('mistral', 'second', new ProviderError('P: (HTTP 401)', { kind: 'auth', status: 401, transient: false }), 'big');
+		assert.equal(await r.getApiKey('mistral', 'small'), 'first', 'a refused key is parked for every model, a refused model for one');
+	}
+	// Being offline while a login is renewed parks nothing.
+	{
+		const r = new ProviderRegistry(new Secrets());
+		await r.oauth.set('anthropic', session('anthropic', 'asleep', { expires: 0 }));
+		globalThis.fetch = async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }); };
+		await assert.rejects(r.getApiKey('anthropic'));
+		assert.equal((await r.getAccounts('anthropic'))[0].cooldownUntil, 0);
+		globalThis.fetch = async () => new Response(JSON.stringify({ access_token: 'awake', refresh_token: 'awake-r', expires_in: 3600 }));
+		assert.equal(await r.getApiKey('anthropic'), 'awake');
+	}
+	// A token refused before its stated expiry is renewed once, not over and over.
+	{
+		const r = new ProviderRegistry(new Secrets());
+		await r.oauth.set('anthropic', session('anthropic', 'early'));
+		let renewals = 0;
+		globalThis.fetch = async () => { renewals++; return new Response(JSON.stringify({ access_token: `new-${renewals}`, refresh_token: 'n', expires_in: 3600 })); };
+		assert.equal(await r.getApiKey('anthropic'), 'early-access');
+		const dead = new ProviderError('P: authentication failed (HTTP 401)', { kind: 'auth', status: 401, transient: false });
+		assert.equal(await r.rotateApiKey('anthropic', 'early-access', dead), true);
+		assert.equal(await r.getApiKey('anthropic'), 'new-1');
+		assert.equal(await r.rotateApiKey('anthropic', 'new-1', dead), false);
+		assert.equal(renewals, 1);
+	}
+	// Pasted keys lose what copying added to them, and one that cannot be a key says so.
+	{
+		const r = new ProviderRegistry(new Secrets());
+		await r.addApiKey('mistral', ' \u200bsk-abc\ndef\u00a0\n');
+		assert.equal(await r.getApiKey('mistral'), 'sk-abcdef');
+		await assert.rejects(r.addApiKey('mistral', 'sk\u2013abc'), /characters no API key has/);
+	}
+	// The first account connected becomes the default provider, unless the current one works or
+	// the user chose it.
+	{
+		shipped = { defaultProvider: 'nvidia' };
+		settings = {};
+		const r = new ProviderRegistry(new Secrets());
+		assert.equal(await r.adoptAsDefault('mistral'), false, 'nothing was added yet');
+		await r.setApiKey('mistral', 'k');
+		assert.equal(await r.adoptAsDefault('mistral'), true);
+		assert.equal(r.getDefaultProviderId(), 'mistral');
+		await r.setApiKey('groq', 'k');
+		assert.equal(await r.adoptAsDefault('groq'), false, 'the default works');
+		settings = { defaultProvider: 'nvidia' };
+		assert.equal(await r.adoptAsDefault('groq'), false, 'chosen by the user');
+		// The model follows the live list until the user picks one; then it is theirs.
+		shipped = { 'openai.model': 'gpt-6.2-sol' };
+		settings = {};
+		assert.equal(r.getModel('openai'), 'gpt-6.2-sol');
+		r.setCatalogSource(id => id === 'openai' ? [{ id: 'gpt-9-sol', effort: ['low', 'high'] }, { id: 'gpt-6.2-sol' }] : undefined);
+		assert.equal(r.getModel('openai'), 'gpt-9-sol');
+		assert.equal(r.effortFor('openai', 'gpt-9-sol', 'max'), 'high');
+		settings = { 'openai.model': 'gpt-6.2-sol' };
+		assert.deepEqual([r.getModel('openai'), r.hasChosenModel('openai')], ['gpt-6.2-sol', true]);
+		settings = {};
+		shipped = {};
 	}
 	assert.equal(isKeyFailure('HTTP 402 payment required'), true);
 	assert.equal(isKeyFailure('usage_limit_reached'), true);

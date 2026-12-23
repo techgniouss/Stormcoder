@@ -5,7 +5,7 @@
 
 import * as vscode from 'vscode';
 import { cookiesToHeader, defaultChromeProfilePath, isPlatformSupported, readCookies } from './chromeCookies';
-import { ChatProvider, ChatRequest, ModelEntry, ProviderInfo, StreamChatResult, apiFetch, describeHttpError } from '../types';
+import { ChatProvider, ChatRequest, ModelEntry, ProviderInfo, StreamChatResult, apiFetch, httpError } from '../types';
 
 /**
  * Provider for `gemini.google.com` via a real, signed-in Chrome profile's own session
@@ -145,7 +145,7 @@ export class GeminiWebProvider implements ChatProvider {
 			body,
 		}, request.signal, { timeoutMs: 60_000, retries: 0 });
 		if (!response.ok) {
-			throw new Error(await describeHttpError('Gemini (Chrome session)', response));
+			throw await httpError('Gemini (Chrome session)', response);
 		}
 		const text = extractGeminiText(await response.text());
 		if (!text) {

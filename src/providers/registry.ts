@@ -12,6 +12,9 @@ import { ClaudeCodeCliProvider } from './claudeCodeCli';
 import { CodexCliProvider } from './codexCli';
 import { CLOUDFLARE_ACCOUNT_PLACEHOLDER, CloudflareProvider } from './cloudflare';
 import { CooldownTracker } from './cooldown';
+import { pickDefaultModel } from './defaultModel';
+import { clampEffort } from './effort';
+import { ProviderError } from './errors';
 import { CopilotProvider } from './copilot';
 import { OAuthProxyChatProvider } from './oauthProxy';
 import { CustomProvider, normalizeCustomBaseUrl } from './custom';
@@ -27,7 +30,7 @@ import { OpenAIProvider } from './openai';
 import { OpenCodeZenProvider } from './opencodeZen';
 import { OpenRouterProvider } from './openrouter';
 import { QwenProvider } from './qwen';
-import { ChatProvider, ModelEntry, notePooledKeys } from './types';
+import { ChatProvider, ModelEntry, ReasoningEffort, notePooledKeys } from './types';
 import { GeminiWebProvider } from './webCookie/geminiWebProvider';
 import { XkiroProvider } from './xkiro';
 import { ZaiProvider } from './zai';
@@ -87,6 +90,8 @@ export interface ResolvedProviderConfig {
 	readonly supportsTools: boolean;
 	/** Regex sources (case-insensitive) marking which models support Agent mode. */
 	readonly toolModelPatterns: string[];
+	/** The reasoning efforts of the models shown before the catalog loads, by model id. */
+	readonly efforts: Record<string, ReasoningEffort[]>;
 	/** Regex sources (case-insensitive) marking which models accept image attachments. */
 	readonly visionModelPatterns: string[];
 	/** A configured web sign-in endpoint, if any (enables the "Sign in" button). */
@@ -137,6 +142,23 @@ function keyId(key: string): string {
 }
 
 /**
+ * A pasted key without what the clipboard added: line breaks from a wrapped terminal or mail, and
+ * invisible characters. Imported logins (JSON) and Chrome profile paths are only trimmed. Throws,
+ * without repeating the key, when what is left still could not be sent.
+ */
+export function cleanApiKey(id: string, key: string): string {
+	const trimmed = key.trim();
+	if (id === 'web_gemini' || trimmed.startsWith('{')) {
+		return trimmed;
+	}
+	const cleaned = trimmed.replace(/[\s\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]+/g, '');
+	if (/[^\x21-\x7e]/.test(cleaned)) {
+		throw new Error('That key contains characters no API key has, such as a curly quote or a long dash. Copy it again from the provider\'s page and paste it here.');
+	}
+	return cleaned;
+}
+
+/**
  * Owns the set of available chat providers and brokers access to their
  * configuration and (securely stored) API keys.
  */
@@ -180,10 +202,62 @@ export class ProviderRegistry {
 		return this.ids[0];
 	}
 
-	getModel(id: string): string {
+	/** The catalogs fetched so far; set by the panel that keeps them. */
+	private catalog: (id: string) => ModelEntry[] | undefined = () => undefined;
+
+	setCatalogSource(catalog: (id: string) => ModelEntry[] | undefined): void {
+		this.catalog = catalog;
+	}
+
+	/** The value the user saved for a setting, as opposed to the default this app ships for it. */
+	private userSetting(key: string): string | undefined {
 		const cfg = vscode.workspace.getConfiguration('stormcoder');
-		const configured = cfg.get<string>(`${id}.model`);
-		return configured?.trim() || this.providers.get(id)?.info.suggestedModels[0] || '';
+		const value = typeof cfg.inspect === 'function' ? cfg.inspect<string>(key)?.globalValue : cfg.get<string>(key);
+		return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+	}
+
+	/** Whether the user picked this provider's model, so it is theirs to change and not followed along. */
+	hasChosenModel(id: string): boolean {
+		return this.userSetting(`${id}.model`) !== undefined;
+	}
+
+	/**
+	 * The model to use for a provider: the user's pick as it is, or else the newest of the
+	 * provider's everyday line from its live catalog (see {@link pickDefaultModel}).
+	 */
+	getModel(id: string): string {
+		const chosen = this.userSetting(`${id}.model`);
+		if (chosen) {
+			return chosen;
+		}
+		const info = this.providers.get(id)?.info;
+		const fallback = vscode.workspace.getConfiguration('stormcoder').get<string>(`${id}.model`)?.trim() || info?.suggestedModels[0] || '';
+		return info ? pickDefaultModel(info, this.catalog(id), fallback) : fallback;
+	}
+
+	/** The efforts `model` takes, weakest first; empty when there is no choice to offer. */
+	effortLevels(id: string, model: string): ReasoningEffort[] {
+		const entry = this.catalog(id)?.find(e => e.id === model);
+		return this.providers.get(id)?.effortLevels?.(model, entry) ?? [];
+	}
+
+	/** What to send for a chat's effort choice on `model`: the nearest level it takes, or nothing. */
+	effortFor(id: string, model: string, wanted: ReasoningEffort | undefined): ReasoningEffort | undefined {
+		return clampEffort(this.effortLevels(id, model), wanted);
+	}
+
+	/**
+	 * Makes `id` the default provider when the current default cannot be used (it has no
+	 * credential) and is only the one this app ships with. Called after a credential was added, so
+	 * the next message goes to the account just connected. Returns whether it switched.
+	 */
+	async adoptAsDefault(id: string): Promise<boolean> {
+		const current = this.getDefaultProviderId();
+		if (current === id || this.userSetting('defaultProvider') || !await this.hasCredentials(id) || await this.hasCredentials(current)) {
+			return false;
+		}
+		await vscode.workspace.getConfiguration('stormcoder').update('defaultProvider', id, vscode.ConfigurationTarget.Global);
+		return true;
 	}
 
 	getBaseUrl(id: string): string {
@@ -245,7 +319,7 @@ export class ProviderRegistry {
 		}
 		const accounts = await this.oauth.accounts(id);
 		for (const [i, account] of accounts.entries()) {
-			result.push({ id: 'oauth:' + account.id, kind: 'oauth', slot: account.id, key: account.record.access, label: account.record.label || `Signed-in account ${i + 1}` });
+			result.push({ id: 'oauth:' + account.id, kind: 'oauth', slot: account.id, key: account.record.access, label: (account.record.label || `Signed-in account ${i + 1}`) + (account.record.needsSignIn ? ' (sign in again)' : '') });
 		}
 		// Two sign-ins can resolve to the same name (an e-mail reused across kinds): tell them apart.
 		const seen = new Map<string, number>();
@@ -258,19 +332,39 @@ export class ProviderRegistry {
 		return result;
 	}
 
-	private available(id: string, credentials: Credential[]): Credential | undefined {
-		const ready = credentials.filter(c => !this.credentialCooldowns.isCoolingDown(id, c.id));
+	/** The cooldown name for a credential: for one model, or (without one) for everything it serves. */
+	private static parked(credentialId: string, model?: string): string {
+		return model ? `${credentialId}\n${model}` : credentialId;
+	}
+
+	/** How long `credential` is parked for `model`, in ms; 0 when it is ready. */
+	private parkedMs(id: string, credentialId: string, model?: string): number {
+		return Math.max(this.credentialCooldowns.remainingMs(id, credentialId),
+			model ? this.credentialCooldowns.remainingMs(id, ProviderRegistry.parked(credentialId, model)) : 0);
+	}
+
+	/** The credential to use: the active one, else the first that is not parked. */
+	private available(id: string, credentials: Credential[], model?: string): Credential | undefined {
+		const ready = credentials.filter(c => !this.parkedMs(id, c.id, model));
 		return ready.find(c => c.id === this.activeCredential.get(id)) ?? ready[0];
 	}
 
-	/** Resolves and refreshes just the selected account. A dead session cannot block backups. */
-	async getApiKey(id: string): Promise<string | undefined> {
+	/**
+	 * Resolves and refreshes just the selected account. A dead session cannot block backups.
+	 *
+	 * Parking only decides the order: when every credential is parked, the one that frees up first
+	 * is still handed out. The provider's own answer is the truth about a limit, credit may have
+	 * been topped up since, and a user with one key would otherwise be locked out by this app.
+	 */
+	async getApiKey(id: string, model?: string): Promise<string | undefined> {
 		let lastError: unknown;
 		const credentials = await this.credentials(id);
 		if (!credentials.length) { return undefined; }
-		for (let attempt = 0; attempt < credentials.length; attempt++) {
-			const credential = this.available(id, credentials);
-			if (!credential) { break; }
+		const failed = new Set<string>();
+		while (failed.size < credentials.length) {
+			const usable = credentials.filter(c => !failed.has(c.id));
+			const credential = this.available(id, usable, model)
+				?? usable.reduce((a, b) => this.parkedMs(id, b.id, model) < this.parkedMs(id, a.id, model) ? b : a);
 			this.activeCredential.set(id, credential.id);
 			try {
 				const token = credential.kind === 'oauth'
@@ -285,32 +379,46 @@ export class ProviderRegistry {
 				return token;
 			} catch (err) {
 				lastError = err;
-				this.credentialCooldowns.markCooldown(id, credential.id, String(err));
+				failed.add(credential.id);
+				// Only a login the issuer refused is parked: waking a laptop before its Wi-Fi is
+				// back fails the refresh too, and says nothing about the account.
+				if (/\bhttp 401\b/i.test(String(err))) { this.credentialCooldowns.markCooldown(id, credential.id, err); }
 			}
 		}
-		if (lastError) { throw lastError; }
-		throw new Error('All saved accounts or keys for ' + id + ' are cooling down after a limit or authentication failure. Wait for the cooldown or add another account in Settings.');
+		throw lastError;
 	}
 
-	/** Parks exactly the failed account; concurrent failures cannot skip a healthy account. */
-	async rotateApiKey(id: string, failedKey?: string, detail = 'HTTP 429'): Promise<boolean> {
+	/**
+	 * Parks exactly the failed account; concurrent failures cannot skip a healthy account. A limit
+	 * or a refusal that names one `model` parks the account for that model only, since the same key
+	 * usually still serves the others; a refused or unpaid account is parked for all of them.
+	 */
+	async rotateApiKey(id: string, failedKey?: string, detail: unknown = 'HTTP 429', model?: string): Promise<boolean> {
 		const credentials = await this.credentials(id);
 		const failedId = failedKey ? this.issued.get(id)?.get(failedKey)
 			?? credentials.find(c => c.key === failedKey)?.id : this.activeCredential.get(id);
-		// A long-running agent may still hold an access token that expired mid-run.
-		// Refresh that account before treating an ordinary expiry as quota exhaustion.
+		const kind = detail instanceof ProviderError ? detail.kind : undefined;
+		const refused = kind === 'auth' || /\bhttp 401\b/i.test(String(detail));
+		// A long-running agent may still hold an access token that expired mid-run, and a server
+		// may refuse one before its stated expiry (revoked, or this computer's clock is wrong).
+		// Refresh that account, once, before treating it as a dead login.
 		const failed = credentials.find(c => c.id === failedId);
-		if (/\bhttp 401\b/i.test(detail) && failed?.kind === 'oauth') {
+		if (refused && failed?.kind === 'oauth') {
 			try {
-				const fresh = await this.oauth.getFreshAccessToken(id, failed.slot);
+				const fresh = await this.oauth.getFreshAccessToken(id, failed.slot, failedKey);
 				if (fresh && fresh !== failedKey) {
 					this.activeCredential.set(id, failed.id);
 					return true;
 				}
 			} catch { /* A dead login must not prevent the next account from taking over. */ }
 		}
-		if (failedId) { this.credentialCooldowns.markCooldown(id, failedId, detail); }
-		const next = this.available(id, credentials);
+		if (failedId) {
+			const wide = refused || kind === 'billing' || (kind === undefined && /\bhttp 402\b|insufficient_quota|credit balance|usage_limit_reached/i.test(String(detail)))
+				// A plan window covers every model the plan serves.
+				|| (kind === 'plan-limit' && failed?.kind === 'oauth');
+			this.credentialCooldowns.markCooldown(id, ProviderRegistry.parked(failedId, wide ? undefined : model), detail);
+		}
+		const next = this.available(id, credentials, model);
 		if (!next || next.id === failedId) { return false; }
 		this.activeCredential.set(id, next.id);
 		return true;
@@ -322,11 +430,12 @@ export class ProviderRegistry {
 	/** Settings receives only opaque ids, labels and state, never credential contents. */
 	async getAccounts(id: string): Promise<ProviderAccount[]> {
 		const credentials = await this.credentials(id);
-		const active = this.available(id, credentials)?.id;
-		return credentials.map(c => ({
-			id: c.id, label: c.label, kind: c.kind, active: c.id === active,
-			cooldownUntil: this.credentialCooldowns.remainingMs(id, c.id) ? Date.now() + this.credentialCooldowns.remainingMs(id, c.id) : 0, removable: c.kind !== 'env',
-		}));
+		const model = this.getModel(id);
+		const active = this.available(id, credentials, model)?.id;
+		return credentials.map(c => {
+			const parkedMs = this.parkedMs(id, c.id, model);
+			return { id: c.id, label: c.label, kind: c.kind, active: c.id === active, cooldownUntil: parkedMs ? Date.now() + parkedMs : 0, removable: c.kind !== 'env' };
+		});
 	}
 
 	/** Removes exactly one stored credential while retaining the other accounts. */
@@ -354,7 +463,7 @@ export class ProviderRegistry {
 
 	/** Adds a key or imported login without replacing any previously configured account. */
 	async addApiKey(id: string, key: string, label?: string): Promise<void> {
-		const cleaned = key.trim();
+		const cleaned = cleanApiKey(id, key);
 		if (!cleaned) { return; }
 		await this.mutate(id, async () => {
 			const keys = await this.getApiKeys(id);
@@ -364,7 +473,7 @@ export class ProviderRegistry {
 				else { await this.writeExtraApiKeys(id, [...await this.getExtraApiKeys(id), cleaned]); }
 			}
 			this.cooldowns.clearProvider(id);
-			this.credentialCooldowns.clear(id, keyId(cleaned));
+			this.credentialCooldowns.clearPrefix(id, keyId(cleaned));
 			this.activeCredential.set(id, keyId(cleaned));
 		});
 	}
@@ -406,7 +515,7 @@ export class ProviderRegistry {
 	}
 
 	private async writeExtraApiKeys(id: string, keys: string[]): Promise<void> {
-		const cleaned = [...new Set(keys.map(k => k.trim()).filter(k => k.length > 0))];
+		const cleaned = [...new Set(keys.map(k => cleanApiKey(id, k)).filter(k => k.length > 0))];
 		if (cleaned.length) {
 			await this.secrets.store(EXTRA_KEY_PREFIX + id, JSON.stringify(cleaned));
 		} else {
@@ -458,7 +567,7 @@ export class ProviderRegistry {
 		await this.mutate(id, async () => {
 			await this.secrets.store(SECRET_PREFIX + id, key);
 			this.cooldowns.clearProvider(id);
-			this.credentialCooldowns.clear(id, keyId(key));
+			this.credentialCooldowns.clearPrefix(id, keyId(key));
 			this.activeCredential.set(id, keyId(key));
 		});
 	}
@@ -467,7 +576,7 @@ export class ProviderRegistry {
 	async adoptOAuth(id: string): Promise<void> {
 		const accountId = 'oauth:' + this.oauth.latestAccount(id);
 		this.cooldowns.clearProvider(id);
-		this.credentialCooldowns.clear(id, accountId);
+		this.credentialCooldowns.clearPrefix(id, accountId);
 		this.activeCredential.set(id, accountId);
 	}
 
@@ -493,15 +602,22 @@ export class ProviderRegistry {
 			`${id}.baseUrl`, trimmed || undefined, vscode.ConfigurationTarget.Global);
 	}
 
+	/** Checks that the stored credential works, and returns the models it can use. */
+	testConnection(id: string, signal: AbortSignal): Promise<ModelEntry[]> {
+		return this.listModels(id, signal, true);
+	}
+
 	/** Fetches the live model list for a provider using its stored key (if it needs one). */
-	async listModels(id: string, signal: AbortSignal): Promise<ModelEntry[]> {
+	async listModels(id: string, signal: AbortSignal, prove = false): Promise<ModelEntry[]> {
 		const provider = this.providers.get(id);
 		if (!provider) {
 			throw new Error(`Unknown provider: ${id}`);
 		}
 		return withProviderResilience(this, id, this.getModel(id), async apiKey => {
 			if (!apiKey && provider.info.requiresApiKey) { throw new Error(`Set an API key for ${provider.info.label} first.`); }
-			return provider.listModels(apiKey, this.getBaseUrl(id), signal);
+			return prove && provider.testConnection
+				? provider.testConnection(apiKey, this.getBaseUrl(id), signal)
+				: provider.listModels(apiKey, this.getBaseUrl(id), signal);
 		});
 	}
 
@@ -535,6 +651,7 @@ export class ProviderRegistry {
 			supportsTools: provider.info.supportsTools,
 			toolModelPatterns: provider.info.toolModelPatterns,
 			visionModelPatterns: provider.info.visionModelPatterns,
+			efforts: Object.fromEntries([...new Set([this.getModel(id), ...provider.info.suggestedModels])].map(m => [m, this.effortLevels(id, m)])),
 			authUrl: this.getAuthUrl(id),
 			authKind: await this.getAuthKind(id),
 			cloudflareAccountId: id === 'cloudflare'

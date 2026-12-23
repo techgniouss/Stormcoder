@@ -3,8 +3,9 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { OpenAICompatibleProvider } from './openaiCompatible';
-import { ModelEntry, ProviderInfo, apiFetch, describeHttpError } from './types';
+import { effortsFromCatalog, gatewayEfforts } from './effort';
+import { OpenAICompatibleProvider, ReasoningForm } from './openaiCompatible';
+import { ModelEntry, ProviderInfo, ReasoningEffort, apiFetch, httpError } from './types';
 
 /** The subset of OpenRouter's `/models` catalog entry we read. */
 interface OpenRouterCatalogModel {
@@ -12,6 +13,11 @@ interface OpenRouterCatalogModel {
 	readonly pricing?: { readonly prompt?: string | number; readonly completion?: string | number };
 	readonly supported_parameters?: readonly string[];
 	readonly context_length?: number;
+	readonly created?: number;
+	readonly architecture?: { readonly input_modalities?: readonly string[] };
+	readonly top_provider?: { readonly max_completion_tokens?: number | null };
+	readonly supported_efforts?: unknown;
+	readonly reasoning?: { readonly supported_efforts?: unknown };
 }
 
 /**
@@ -22,22 +28,16 @@ interface OpenRouterCatalogModel {
  * PKCE flow (see `signInOpenRouter` in oauth.ts), which mints a key for them.
  */
 export class OpenRouterProvider extends OpenAICompatibleProvider {
-	/** This API ends a streamed reply with its token counts when asked. */
-	protected override streamsUsage(): boolean {
-		return true;
-	}
-
 	readonly info: ProviderInfo = {
 		id: 'openrouter',
 		label: 'OpenRouter (all models)',
 		suggestedModels: [
-			'anthropic/claude-sonnet-4.5',
-			'openai/gpt-4o-mini',
-			'google/gemini-2.5-flash',
-			'deepseek/deepseek-chat-v3-0324:free',
-			'moonshotai/kimi-k2:free',
+			// Only what is shown before the catalog has loaded, which needs no key and takes a moment.
+			'openai/gpt-oss-120b:free',
 			'qwen/qwen3-coder:free',
-			'meta-llama/llama-3.3-70b-instruct:free',
+			'anthropic/claude-sonnet-5.6',
+			'openai/gpt-6.2-sol',
+			'google/gemini-3.8-flash',
 		],
 		apiKeyUrl: 'https://openrouter.ai/settings/keys',
 		requiresApiKey: true,
@@ -45,10 +45,10 @@ export class OpenRouterProvider extends OpenAICompatibleProvider {
 		// Tool calling varies per underlying model; allowlist the known function-calling families.
 		toolModelPatterns: [
 			'claude', 'gpt-', '^openai/o[0-9]', 'gemini', 'deepseek',
-			'kimi', 'qwen', 'llama-3\\.[13]', 'mistral', 'grok', 'command',
+			'kimi', 'qwen', 'llama-3\\.[13]', 'llama-4', 'mistral', 'grok', 'command', 'glm', 'minimax',
 		],
 		visionModelPatterns: [
-			'claude', 'gpt-4o', 'gpt-4\\.1', 'gpt-5', '^openai/o[0-9]',
+			'claude', 'gpt-4o', 'gpt-4\\.1', 'gpt-(?:[5-9]|\\d\\d)', '^openai/o[0-9]',
 			'gemini', 'pixtral', '-vl', 'vision', 'omni', 'llama-3\\.2',
 		],
 		// OpenAI/Grok/DeepSeek models behind OpenRouter are cached automatically; Anthropic
@@ -71,6 +71,33 @@ export class OpenRouterProvider extends OpenAICompatibleProvider {
 		return /^(anthropic|google)\//i.test(model);
 	}
 
+	/** Offered wherever the catalog says the model reasons, or its family is known to. */
+	override effortLevels(model: string, entry?: ModelEntry): ReasoningEffort[] {
+		return [...gatewayEfforts(model, entry)];
+	}
+
+	protected override effortBody(effort: ReasoningEffort): Record<string, unknown> {
+		return { reasoning: { effort } };
+	}
+
+	/** Claude, Gemini and OpenAI models behind OpenRouter get their (signed or encrypted) reasoning back in this form. */
+	protected override reasoningForm(): ReasoningForm {
+		return 'reasoning_details';
+	}
+
+	/**
+	 * The model list is public, so listing it proves nothing about a key. `/key` answers only for
+	 * a valid one.
+	 */
+	async testConnection(apiKey: string, baseUrl: string, signal: AbortSignal): Promise<ModelEntry[]> {
+		const response = await apiFetch(this.url(baseUrl, '/key'), { method: 'GET', headers: this.authHeaders(apiKey) }, signal);
+		if (!response.ok) {
+			throw await httpError(this.info.label, response, 'key');
+		}
+		await response.body?.cancel().catch(() => { /* already closed */ });
+		return this.listModels(apiKey, baseUrl, signal);
+	}
+
 	/**
 	 * OpenRouter's `/models` catalog reports per-model pricing and supported parameters,
 	 * so free models and tool-calling capability come from the API itself instead of the
@@ -83,7 +110,7 @@ export class OpenRouterProvider extends OpenAICompatibleProvider {
 			headers: this.authHeaders(apiKey),
 		}, signal);
 		if (!response.ok) {
-			throw new Error(await describeHttpError(this.info.label, response));
+			throw await httpError(this.info.label, response);
 		}
 		const json = await response.json();
 		const data: OpenRouterCatalogModel[] = Array.isArray(json?.data) ? json.data : [];
@@ -96,9 +123,20 @@ export class OpenRouterProvider extends OpenAICompatibleProvider {
 				const contextLength = typeof m.context_length === 'number' && m.context_length > 0
 					? m.context_length
 					: undefined;
-				const entry: ModelEntry = Array.isArray(m.supported_parameters)
-					? { id: m.id, free, contextLength, toolCapable: m.supported_parameters.includes('tools') }
-					: { id: m.id, free, contextLength };
+				const params = Array.isArray(m.supported_parameters) ? m.supported_parameters : undefined;
+				const inputs = m.architecture?.input_modalities;
+				const maxOutput = m.top_provider?.max_completion_tokens;
+				// Levels as listed; a reasoning model without a list takes them all, mapped to its nearest.
+				const effort = effortsFromCatalog(m.supported_efforts ?? m.reasoning?.supported_efforts)
+					?? (params && !params.includes('reasoning') ? [] : undefined);
+				const entry: ModelEntry = {
+					id: m.id, free, contextLength,
+					...(params ? { toolCapable: params.includes('tools') } : {}),
+					...(Array.isArray(inputs) ? { visionCapable: inputs.includes('image') } : {}),
+					...(typeof maxOutput === 'number' && maxOutput > 0 ? { maxOutput } : {}),
+					...(effort ? { effort } : {}),
+					...(typeof m.created === 'number' ? { created: m.created } : {}),
+				};
 				return entry;
 			})
 			.sort((a, b) => a.id.localeCompare(b.id));

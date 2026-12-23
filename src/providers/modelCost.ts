@@ -4,10 +4,13 @@
  * Names are all there is to go on: no vendor publishes a price in its model list.
  */
 
-/** The first dotted number in a model id (`gpt-5.5-mini` is [5, 5]); `[0]` when it has none. */
+/**
+ * The version in a model id: `gpt-5.5-mini` is [5, 5], `claude-sonnet-5-6` is [5, 6], `[0]` when
+ * it has none. A size (`70b`), a date and a snapshot number are not versions.
+ */
 function modelVersion(id: string): number[] {
-	const match = /(\d+(?:\.\d+)*)/.exec(id);
-	return match ? match[1].split('.').map(Number) : [0];
+	const match = /(?<![\d.])(\d{1,2})(?:[.-](\d{1,2}))?(?![\d.]|[bk]\b)/i.exec(id);
+	return match ? [Number(match[1]), ...(match[2] !== undefined ? [Number(match[2])] : [])] : [0];
 }
 
 /** Sort order putting the highest-versioned model id first. */
@@ -27,9 +30,9 @@ export function compareVersionsDesc(a: string, b: string): number {
  * premium class (pro, opus, max, ultra), which is never picked while anything cheaper exists.
  */
 export function costTier(id: string): number {
-	if (/nano|lite|tiny|\b1b\b|-1b\b/i.test(id)) { return 0; }
-	if (/(?<![a-z])mini(?![a-z])|ministral|small|instant|haiku|flash|\b[2-9]b\b|-[2-9]b\b/i.test(id)) { return 1; }
-	if (/(?<![a-z])pro(?![a-z])|opus|\bmax\b|ultra|-high\b|thinking/i.test(id)) { return 3; }
+	if (/nano|lite|tiny|-luna\b|\b1b\b|-1b\b/i.test(id)) { return 0; }
+	if (/(?<![a-z])mini(?![a-z])|ministral|small|instant|haiku|flash|-terra\b|\b[2-9]b\b|-[2-9]b\b/i.test(id)) { return 1; }
+	if (/(?<![a-z])pro(?![a-z])|opus|fable|mythos|-astra\b|argon|\bmax\b|ultra|-high\b|thinking/i.test(id)) { return 3; }
 	return 2;
 }
 
@@ -41,4 +44,18 @@ export function byCheapest(ids: readonly string[]): string[] {
 /** The cheapest model among `ids` that is not in `exclude`, or undefined when none is left. */
 export function cheapestModel(ids: readonly string[], exclude: ReadonlySet<string> = new Set()): string | undefined {
 	return byCheapest(ids.filter(id => !exclude.has(id)))[0];
+}
+
+/**
+ * The model among `ids` nearest to `wanted`: the same price class if there is one, else the next
+ * nearest and rather the cheaper, and the newest within it. For standing in for a model that is
+ * gone, where the cheapest would be a surprise downgrade and the dearest a surprise bill.
+ */
+export function closestModel(wanted: string, ids: readonly string[], exclude: ReadonlySet<string> = new Set()): string | undefined {
+	const tier = costTier(wanted);
+	const distance = (id: string) => {
+		const d = costTier(id) - tier;
+		return d > 0 ? d + 0.5 : -d;
+	};
+	return ids.filter(id => !exclude.has(id)).sort((a, b) => distance(a) - distance(b) || compareVersionsDesc(a, b))[0];
 }

@@ -862,10 +862,10 @@ Check each one against the actual code. Fix the ones that are real using your to
 	 * cooldowns identically to a plain Agent-mode run. */
 	private keyResilienceOptions(providerId: string, model: string): Pick<AgentOptions, 'onKeyFailure' | 'onStepSuccess'> {
 		return {
-			onKeyFailure: async (message, failedKey) => {
-				this.registry.cooldowns.markCooldown(providerId, model, message);
-				const rotated = await this.registry.rotateApiKey(providerId, failedKey, message);
-				return rotated ? (await this.registry.getApiKey(providerId)) ?? '' : undefined;
+			onKeyFailure: async (message, failedKey, error) => {
+				this.registry.cooldowns.markCooldown(providerId, model, error ?? message);
+				const rotated = await this.registry.rotateApiKey(providerId, failedKey, error ?? message, model);
+				return rotated ? (await this.registry.getApiKey(providerId, model)) ?? '' : undefined;
 			},
 			onStepSuccess: () => {
 				this.registry.noteApiKeySuccess(providerId);
@@ -989,8 +989,7 @@ export function fallbackScope(err: unknown): 'model' | 'provider' | undefined {
 	if (isModelError(err)) {
 		return 'model';
 	}
-	const message = err instanceof Error ? err.message : String(err);
-	return isKeyFailure(message) || isTransientProviderError(message) ? 'provider' : undefined;
+	return isKeyFailure(err) || isTransientProviderError(err) ? 'provider' : undefined;
 }
 
 /**

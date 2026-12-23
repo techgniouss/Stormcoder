@@ -14,7 +14,7 @@
 //   * `toolModelPatterns` gates Agent mode. A miss doesn't error — the mode is quietly
 //     unavailable for that model, which reads as "Agent mode is broken", not "wrong model".
 //   * `visionModelPatterns` gates image attachments, same silent-failure shape.
-//   * `contextWindow.ts` sizes the conversation budget. A miss lands on the 32k default,
+//   * `contextWindow.ts` sizes the conversation budget. A miss lands on the default,
 //     and on a 128k+ model that makes compaction fire from the first few file reads onward,
 //     summarizing away working state the run still needs.
 //
@@ -32,7 +32,7 @@ Module._load = function (request, ...rest) {
 };
 
 const { modelSupportsTools, modelSupportsVision } = await import(new URL('../out/providers/types.js', import.meta.url));
-const { contextWindowFor } = await import(new URL('../out/agent/contextWindow.js', import.meta.url));
+const { DEFAULT_WINDOW, contextWindowFor } = await import(new URL('../out/agent/contextWindow.js', import.meta.url));
 
 /** Every provider module, in registry order. */
 const PROVIDER_FILES = [
@@ -102,7 +102,7 @@ const infos = await providers();
 	assert.deepStrictEqual(cannot, [], 'suggested models that cannot run Agent mode');
 }
 
-// 2. No suggested model may fall through to the 32k default window. Every provider here
+// 2. No suggested model may fall through to the default window. Every provider here
 // ships large-context models, so landing on the default means the pattern table simply
 // doesn't know the id — and the run pays for it in premature compaction, silently.
 {
@@ -112,7 +112,7 @@ const infos = await providers();
 			continue;
 		}
 		for (const model of info.suggestedModels) {
-			if (contextWindowFor(model) === 32_000) {
+			if (contextWindowFor(model) === DEFAULT_WINDOW) {
 				defaulted.push(`${info.id}: ${model}`);
 			}
 		}
@@ -151,6 +151,34 @@ const infos = await providers();
 		}
 	}
 	assert.deepStrictEqual(broken, [], 'unparseable capability patterns');
+}
+
+// 5. A model released after this app was built works on its first day: every rule goes by
+// generation or by exclusion, never by a list of today's names.
+{
+	const { takesDefaultSamplingOnly } = await import(new URL('../out/providers/openaiCompatible.js', import.meta.url));
+	const { openAiEfforts, claudeEfforts, kimiEfforts, glmEfforts, clampEffort, parseEffort } = await import(new URL('../out/providers/effort.js', import.meta.url));
+	const { scoreForRole } = await import(new URL('../out/auto/router.js', import.meta.url));
+	const by = id => infos.find(i => i.id === id);
+	for (const model of ['gpt-6', 'gpt-6.2-sol', 'gpt-7-nova', 'gpt-10.1', 'brand-new-name']) {
+		assert.ok(modelSupportsTools(by('openai'), model), `${model} runs Agent mode`);
+		assert.ok(modelSupportsVision(by('openai'), model), `${model} takes images`);
+	}
+	assert.ok(modelSupportsTools(by('openrouter'), 'openai/gpt-7-nova') && modelSupportsVision(by('openrouter'), 'openai/gpt-7-nova'));
+	assert.deepStrictEqual(['gpt-3.5-turbo-instruct', 'o1-mini', 'o3-deep-research'].map(m => modelSupportsTools(by('openai'), m)), [false, false, false]);
+	assert.deepStrictEqual(['gpt-3.5-turbo', 'gpt-4', 'gpt-4-0613', 'gpt-4o', 'gpt-4.1', 'gpt-4-turbo'].map(m => modelSupportsVision(by('openai'), m)), [false, false, false, true, true, true]);
+	assert.ok(['claude-opus-7', 'claude-sonnet-10-2'].every(m => modelSupportsTools(by('anthropic'), m)));
+	assert.ok(takesDefaultSamplingOnly('gpt-7-nova') && takesDefaultSamplingOnly('gemini-11-flash') && !takesDefaultSamplingOnly('gpt-4o'));
+	assert.ok(scoreForRole('code', 'gpt-7-sol', false, 0) >= 3, 'Auto rates it as a coding model');
+	assert.deepStrictEqual([openAiEfforts('gpt-7-nova'), openAiEfforts('gpt-5.1'), openAiEfforts('gpt-4o'), openAiEfforts('o3')].map(e => e.length), [5, 3, 0, 3]);
+	assert.deepStrictEqual([claudeEfforts('claude-opus-7'), claudeEfforts('claude-opus-4-6'), claudeEfforts('claude-sonnet-4-5-20250929'), claudeEfforts('claude-haiku-5-5')].map(e => e.join()), ['low,medium,high,xhigh,max', 'low,medium,high,max', '', 'low,medium,high,xhigh,max']);
+	assert.deepStrictEqual([kimiEfforts('kimi-k4'), kimiEfforts('kimi-k2.6'), glmEfforts('glm-6'), glmEfforts('glm-4.7')].map(e => e.join()), ['low,high,max', '', 'low,high,max', '']);
+	assert.deepStrictEqual([clampEffort(['low', 'high', 'max'], 'medium'), clampEffort(['high'], 'low'), clampEffort([], 'high'), clampEffort(['low'], undefined)], ['low', 'high', undefined, undefined]);
+	assert.deepStrictEqual(['Extra high', 'xhigh', 'AUTO', 'maximum', 'huge'].map(parseEffort), ['xhigh', 'xhigh', 'auto', 'max', undefined]);
+	// Images: Kimi from K2.5 on; plain GLM-5 is text only, its V line and 5.4 are not.
+	assert.deepStrictEqual(['kimi-k2.6', 'kimi-k5', 'kimi-k2-thinking', 'moonshot-v1-8k'].map(m => modelSupportsVision(by('kimi'), m)), [true, true, false, false]);
+	const zai = new (await import(new URL('../out/providers/zai.js', import.meta.url))).ZaiProvider().info;
+	assert.deepStrictEqual(['glm-5', 'glm-5.2', 'glm-4.6v', 'glm-5.4', 'glm-4.7'].map(m => modelSupportsVision(zai, m)), [false, false, true, true, false]);
 }
 
 console.log('test-model-axes.mjs: all assertions passed');
