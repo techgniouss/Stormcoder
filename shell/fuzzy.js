@@ -21,7 +21,9 @@
 	const RECENT_BONUS = 60;
 
 	/**
-	 * @typedef {{ label: string, description?: string, detail?: string, keywords?: string, group?: string, id?: string }} Entry
+	 * @typedef {{ label: string, description?: string, detail?: string, keywords?: string, group?: string, id?: string, weight?: number }} Entry
+	 * `weight` moves an entry among those that match equally well (a page that holds a setting comes
+	 * after the command that does the thing); keep it under the gap between two tiers.
 	 */
 
 	/** Lower case, without codicon markers, trailing dots or doubled spaces. @param {string} text */
@@ -94,7 +96,7 @@
 			const value = score(entry, query);
 			if (value <= 0) { return; }
 			const at = entry.id ? used.indexOf(entry.id) : -1;
-			hits.push({ index, value, total: value + (at < 0 ? 0 : RECENT_BONUS * (1 - at / Math.max(1, used.length))) });
+			hits.push({ index, value, total: value + (entry.weight || 0) + (at < 0 ? 0 : RECENT_BONUS * (1 - at / Math.max(1, used.length))) });
 		});
 		const strong = hits.some(h => h.value >= TIER.extra);
 		return hits.filter(h => !strong || h.value >= TIER.extra)

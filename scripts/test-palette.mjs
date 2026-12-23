@@ -38,6 +38,9 @@ for (let i = 1; i < tiers.length; i++) { assert.ok(tiers[i] < tiers[i - 1], `tie
 // Recent use orders entries of the same kind and never lifts a worse kind of match.
 assert.equal(top('zoom', ['zoomout'])[0], 'zoomout');
 assert.equal(top('new chat', ['scratch', 'worktree'])[0], 'new');
+// A page that holds a setting comes after the command that does the thing, but still beats a worse match.
+const engine = [{ label: 'Settings: Agent engine', weight: -50 }, { label: 'Choose Agent Engine (Built-in or Claude Code)' }, { label: 'Other', keywords: 'agent engine' }];
+assert.deepEqual(rank(engine, 'agent engine'), [1, 0, 2]);
 // Scattered letters are used only when nothing else matched.
 assert.deepEqual(rank([{ label: 'mcp' }, { label: 'my cool project' }], 'mcp'), [0]);
 assert.deepEqual(rank([{ label: 'my cool project' }], 'mcp'), [0]);

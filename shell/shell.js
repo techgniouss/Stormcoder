@@ -553,7 +553,7 @@
 		for (const [label, key, keys] of [['Go to Chat', 'chat', '1'], ['Go to History', 'history', '2'], ['Go to Changes', 'changes', '5'], ['Go to Skills', 'skills', '3'], ['Go to MCP Servers', 'mcp', '4'], ['Go to Settings', 'settings', ',']]) {
 			add('Go to', 'go.' + key, label, () => navigate(key), { keys: [m, keys] });
 		}
-		for (const [id, label, keywords] of SETTINGS_AREAS) { add('Settings', 'settings.' + id, 'Settings: ' + label, () => navigate('settings', undefined, id), { keywords }); }
+		for (const [id, label, keywords] of SETTINGS_AREAS) { add('Settings', 'settings.' + id, 'Settings: ' + label, () => navigate('settings', undefined, id), { keywords, weight: -50 }); }
 		if (appState.userDataDir) { add('Settings', 'settings.json', 'Edit settings.json', openSettingsFile); }
 		add('Project', 'openFolder', 'Open Project Folder…', () => api.command('app.openFolder'), { keys: [m, 'O'] });
 		add('Project', 'newScratch', 'New Scratch Chat', () => api.command('app.newScratch'), { description: 'Opens an empty folder of its own' });
