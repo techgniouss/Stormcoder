@@ -1903,6 +1903,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 						await this.clearKeyWithEnvNotice(message.provider);
 					}
 					this.invalidateModelCache(message.provider);
+					if (message.key.trim()) { await this.useIfNoneWorks(message.provider); }
 					await this.postConfig();
 				}
 				break;
@@ -1916,7 +1917,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				}
 				break;
 			case 'clearKey':
-				if (message.provider) {
+				if (message.provider && await this.confirmClearKeys(message.provider)) {
 					await this.clearKeyWithEnvNotice(message.provider);
 					this.invalidateModelCache(message.provider);
 					await this.postConfig();
@@ -2020,6 +2021,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 					await this.registry.setBaseUrl(message.provider, message.text);
 					// A different endpoint can serve a different model catalog entirely.
 					this.invalidateModelCache(message.provider);
+					// The local/self-hosted server is set up by its address, not by a key.
+					if (message.provider === 'custom' && message.text.trim()) { await this.useIfNoneWorks('custom'); }
 					await this.postConfig();
 				}
 				break;
@@ -2335,6 +2338,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	async handleSignIn(providerId?: string, method?: 'browser' | 'code'): Promise<void> {
 		if (!providerId || !this.registry.getProvider(providerId) || this.signingIn.has(providerId)) { return; }
 		this.signingIn.add(providerId);
+		const had = await this.registry.hasCredentials(providerId);
 		try {
 			if (providerId === 'anthropic' && !method && !this.registry.getAuthUrl(providerId)) {
 				const choice = await vscode.window.showQuickPick([
@@ -2437,7 +2441,35 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		} finally {
 			this.signingIn.delete(providerId);
 		}
+		if (!had && await this.registry.hasCredentials(providerId)) { await this.useIfNoneWorks(providerId); }
 		await this.postConfig();
+	}
+
+	/**
+	 * Makes a provider that was just connected the one chats use, when the current default cannot
+	 * answer (no key) and the user never chose it. Without this a new user who signs in with
+	 * anything but the built-in default is told on their first message that a key is missing.
+	 */
+	private async useIfNoneWorks(providerId: string): Promise<void> {
+		const cfg = vscode.workspace.getConfiguration('stormcoder');
+		const current = this.registry.getProvider(this.registry.getDefaultProviderId());
+		const chosen = cfg.inspect<string>('defaultProvider')?.globalValue;
+		if (chosen || !current || current.info.id === providerId || !current.info.requiresApiKey || await this.registry.hasCredentials(current.info.id)) {
+			return;
+		}
+		await cfg.update('defaultProvider', providerId, vscode.ConfigurationTarget.Global);
+		const label = this.registry.getProvider(providerId)?.info.label ?? providerId;
+		void vscode.window.showInformationMessage(`${label} is ready, and new messages go to it.`, 'Open chat').then(choice => {
+			if (choice === 'Open chat') { void vscode.commands.executeCommand('stormcoder.view.focus'); }
+		});
+	}
+
+	/** Asks before every saved key and sign-in of a provider is removed: a key is never shown again, so it cannot be put back. */
+	private async confirmClearKeys(providerId: string): Promise<boolean> {
+		const label = this.registry.getProvider(providerId)?.info.label ?? providerId;
+		const answer = await vscode.window.showWarningMessage(`Remove every saved account for ${label}?`,
+			{ modal: true, detail: 'Its API keys and sign-ins are deleted from this computer. You would have to create or sign in to them again.' }, 'Remove all');
+		return answer === 'Remove all';
 	}
 
 	/**
