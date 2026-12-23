@@ -354,27 +354,20 @@ function logHost(line: string): void {
 /**
  * Reads a JSON object file. A missing file is `{}`; an unparseable one is moved aside to
  * `*.corrupt-<timestamp>` (so it can be recovered by hand) and logged, instead of being
- * silently replaced by `{}` and overwritten on the next write.
+ * silently replaced by `{}` and overwritten on the next write. A file that exists but cannot
+ * be opened (another program holds it) comes back as `undefined`: it may be perfectly good,
+ * so the caller must not write over it.
  */
-function readObjectFile<V>(file: string): Record<string, V> {
-	const read = readJsonFileChecked<unknown>(file, {});
+function readObjectFile<V>(file: string, waitMs?: number): Record<string, V> | undefined {
+	const read = readJsonFileChecked<unknown>(file, {}, waitMs);
 	if (!read.error && isPlainObject(read.value)) {
 		return read.value as Record<string, V>;
 	}
-	// A file that could not even be read (locked by a scanner, a permission error) may be perfectly
-	// good: keep a copy for recovery rather than moving the only one away.
-	const unreadable = !!read.error && /\b(EBUSY|EACCES|EPERM|EMFILE|ENFILE|EIO|EAGAIN|EISDIR)\b/.test(read.error);
-	let moved: string | undefined;
-	if (unreadable) {
-		try {
-			moved = `${file}.unreadable-${Date.now()}`;
-			fs.copyFileSync(file, moved);
-		} catch {
-			moved = undefined;
-		}
-	} else {
-		moved = quarantineFile(file);
+	if (read.unreadable) {
+		logHost(`${file} could not be opened (${read.error}); it is left alone and will be tried again.`);
+		return undefined;
 	}
+	const moved = quarantineFile(file);
 	logHost(`${file} could not be read (${read.error ?? 'not a JSON object'}); ${moved ? `moved to ${moved}` : 'left in place'} and starting empty.`);
 	return {};
 }
@@ -414,23 +407,117 @@ function migrateLegacyKeys<V>(data: Record<string, V>, file: string): Record<str
 	return migrated;
 }
 
-/** A JSON-file-backed key/value store, written through on every update. */
-class FileMemento implements Memento {
-	private data: Record<string, unknown>;
+/** How often a file that could not be opened is tried again while something asks for its contents. */
+const REOPEN_INTERVAL_MS = 1_000;
+
+/**
+ * The contents of one JSON object file, written through on every change. When the file could not
+ * be opened, changes are kept in memory only and the file is never written over; once it can be
+ * read, they are applied on top of what it holds and saved.
+ */
+class ObjectFile<V> {
+	private data: Record<string, V> = {};
+	/** Keys changed while the file could not be opened (`undefined` = removed). Set only while that is so. */
+	private unsaved: Map<string, V | undefined> | undefined;
+	private lastTry = 0;
+	private told = false;
+
 	constructor(private readonly file: string) {
-		this.data = migrateLegacyKeys(readObjectFile<unknown>(file), file);
+		this.load();
 	}
-	keys(): readonly string[] { return Object.keys(this.data); }
-	get<T>(key: string, defaultValue?: T): T | undefined {
-		return key in this.data ? this.data[key] as T : defaultValue;
+
+	/** Reads the file again (a new engine starting on it), keeping changes that never reached the disk. */
+	load(waitMs?: number): void {
+		const read = readObjectFile<V>(this.file, waitMs);
+		this.lastTry = Date.now();
+		if (!read) {
+			this.unsaved ??= new Map();
+			return;
+		}
+		this.data = migrateLegacyKeys(read, this.file);
+		const waiting = this.unsaved;
+		this.unsaved = undefined;
+		if (waiting?.size) {
+			for (const [key, value] of waiting) {
+				this.put(key, value);
+			}
+			writeJsonFile(this.file, this.data);
+		}
 	}
-	async update(key: string, value: unknown): Promise<void> {
+
+	keys(): string[] {
+		this.reopen();
+		return Object.keys(this.data);
+	}
+
+	get(key: string): V | undefined {
+		this.reopen();
+		return Object.prototype.hasOwnProperty.call(this.data, key) ? this.data[key] : undefined;
+	}
+
+	/** Sets (or, with `undefined`, removes) a key and saves. */
+	set(key: string, value: V | undefined): void {
+		this.reopen();
+		this.put(key, value);
+		if (!this.unsaved) {
+			writeJsonFile(this.file, this.data);
+			return;
+		}
+		this.unsaved.set(key, value);
+		if (!this.told) {
+			this.told = true;
+			void window.showErrorMessage(`Stormcoder cannot open ${path.basename(this.file)}: another program is using it. Changes are kept until it can be saved. Close the app only after that program has let go of the file.`);
+		}
+	}
+
+	private put(key: string, value: V | undefined): void {
 		if (value === undefined) {
 			delete this.data[key];
 		} else {
 			this.data[key] = value;
 		}
-		writeJsonFile(this.file, this.data);
+	}
+
+	/** Tries a file that could not be opened again, at most once a second and without waiting. */
+	private reopen(): void {
+		if (this.unsaved && Date.now() - this.lastTry >= REOPEN_INTERVAL_MS) {
+			this.load(0);
+		}
+	}
+}
+
+/**
+ * One instance per file for the life of the app. A folder switch builds a new engine while
+ * something the old one started (a sign-in waiting on the browser) may still finish: with a
+ * copy each, the old one's save dropped every key stored since, and the new one never saw it.
+ */
+const mementos = new Map<string, FileMemento>();
+const secretStores = new Map<string, SecretStorage>();
+
+/** A JSON-file-backed key/value store, written through on every update. */
+class FileMemento implements Memento {
+	private readonly store: ObjectFile<unknown>;
+	constructor(file: string) {
+		this.store = new ObjectFile(file);
+	}
+	/** The store for `file`, read from disk again. */
+	static open(file: string): FileMemento {
+		const existing = mementos.get(file);
+		if (existing) {
+			existing.store.load();
+			return existing;
+		}
+		const created = new FileMemento(file);
+		mementos.set(file, created);
+		return created;
+	}
+	keys(): readonly string[] { return this.store.keys(); }
+	get<T>(key: string, defaultValue?: T): T | undefined {
+		const value = this.store.get(key);
+		return value === undefined ? defaultValue : value as T;
+	}
+	async update(key: string, value: unknown): Promise<void> {
+		this.store.set(key, value);
 	}
 }
 
@@ -440,12 +527,23 @@ export interface SecretStorageChangeEvent { key: string }
 export class SecretStorage {
 	private readonly emitter = new EventEmitter<SecretStorageChangeEvent>();
 	readonly onDidChange = this.emitter.event;
-	private data: Record<string, string>;
-	constructor(private readonly file: string) {
-		this.data = migrateLegacyKeys(readObjectFile<string>(file), file);
+	private readonly saved: ObjectFile<string>;
+	constructor(file: string) {
+		this.saved = new ObjectFile(file);
+	}
+	/** The store for `file`, read from disk again. */
+	static open(file: string): SecretStorage {
+		const existing = secretStores.get(file);
+		if (existing) {
+			existing.saved.load();
+			return existing;
+		}
+		const created = new SecretStorage(file);
+		secretStores.set(file, created);
+		return created;
 	}
 	async get(key: string): Promise<string | undefined> {
-		const raw = this.data[key];
+		const raw = this.saved.get(key);
 		if (raw === undefined) {
 			return undefined;
 		}
@@ -458,13 +556,11 @@ export class SecretStorage {
 		}
 	}
 	async store(key: string, value: string): Promise<void> {
-		this.data[key] = (await host().encrypt(value)).toString('base64');
-		writeJsonFile(this.file, this.data);
+		this.saved.set(key, (await host().encrypt(value)).toString('base64'));
 		this.emitter.fire({ key });
 	}
 	async delete(key: string): Promise<void> {
-		delete this.data[key];
-		writeJsonFile(this.file, this.data);
+		this.saved.set(key, undefined);
 		this.emitter.fire({ key });
 	}
 }
@@ -1321,9 +1417,9 @@ export function createContext(): ExtensionContext {
 		subscriptions: [],
 		extensionPath: env.appRoot,
 		extensionUri: Uri.file(env.appRoot),
-		globalState: new FileMemento(path.join(stateDir, 'global.json')),
-		workspaceState: new FileMemento(path.join(stateDir, `workspace-${wsKey}.json`)),
-		secrets: new SecretStorage(path.join(env.userDataDir, 'secrets.json')),
+		globalState: FileMemento.open(path.join(stateDir, 'global.json')),
+		workspaceState: FileMemento.open(path.join(stateDir, `workspace-${wsKey}.json`)),
+		secrets: SecretStorage.open(path.join(env.userDataDir, 'secrets.json')),
 		globalStorageUri: Uri.file(path.join(env.userDataDir, 'storage')),
 		storageUri: env.workspaceFolder ? Uri.file(path.join(env.userDataDir, 'storage', wsKey)) : undefined,
 	};

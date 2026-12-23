@@ -160,6 +160,69 @@ assert.equal(got, '/auth-callback');
 	assert.equal(vs.createContext().globalState.get('k'), 1);
 }
 
+// A state or key file another program holds open is waited for, and never written over while it
+// cannot be read: starting empty and then saving used to replace every chat and every key.
+{
+	const { default: realFs } = await import('node:fs');
+	const busy = file => Object.assign(new Error(`EBUSY: resource busy or locked, open '${file}'`), { code: 'EBUSY' });
+	const secretsFile = path.join(data, 'secrets.json');
+	const before = vs.createContext();
+	await before.secrets.store('stormcoder.openai.key', 'keep me');
+	const onDisk = fs.readFileSync(secretsFile, 'utf8');
+	const read = realFs.readFileSync;
+	let locked = 3;
+	realFs.readFileSync = function (file, ...rest) {
+		if (String(file) === secretsFile && locked > 0) { locked--; throw busy(file); }
+		return read.call(this, file, ...rest);
+	};
+	try {
+		assert.equal(await vs.createContext().secrets.get('stormcoder.openai.key'), 'keep me', 'a momentary lock is waited out');
+		locked = Infinity;
+		requests.length = 0;
+		const blind = vs.createContext().secrets;
+		await blind.store('stormcoder.other.key', 'new');
+		assert.equal(read.call(realFs, secretsFile, 'utf8'), onDisk, 'a file that could not be read is not replaced');
+		assert.equal(await blind.get('stormcoder.other.key'), 'new', 'the change is kept in memory');
+		assert.equal(requests.filter(r => r.kind === 'message' && /secrets\.json/.test(r.text)).length, 1, 'and the user is told once');
+		locked = 0;
+		await new Promise(r => setTimeout(r, 1100));
+		assert.equal(await blind.get('stormcoder.openai.key'), 'keep me', 'the old keys are back once the file opens');
+		assert.deepEqual(Object.keys(JSON.parse(read.call(realFs, secretsFile, 'utf8'))).filter(k => /openai|other/.test(k)).sort(), ['stormcoder.openai.key', 'stormcoder.other.key'], 'and the waiting change was saved with them');
+	} finally {
+		realFs.readFileSync = read;
+	}
+	assert.ok(!fs.readdirSync(data).some(n => n.startsWith('secrets.json.')), 'nothing was moved aside');
+
+	// Saving over a file a scanner holds: the rename is tried again, then written in place with a backup.
+	const rename = realFs.renameSync;
+	let refusals = 2;
+	realFs.renameSync = function (from, to) {
+		if (String(to) === secretsFile && refusals > 0) { refusals--; throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); }
+		return rename.call(this, from, to);
+	};
+	try {
+		await vs.createContext().secrets.store('stormcoder.a.key', '1');
+		assert.equal(refusals, 0);
+		assert.ok(JSON.parse(fs.readFileSync(secretsFile, 'utf8'))['stormcoder.a.key'], 'saved after two refusals');
+		refusals = Infinity;
+		await vs.createContext().secrets.store('stormcoder.b.key', '2');
+		assert.ok(JSON.parse(fs.readFileSync(secretsFile, 'utf8'))['stormcoder.b.key'], 'saved in place when the rename never works');
+		assert.ok(!JSON.parse(fs.readFileSync(secretsFile + '.bak', 'utf8'))['stormcoder.b.key'], 'the previous contents are kept beside it');
+		assert.deepEqual(fs.readdirSync(data).filter(n => n.endsWith('.tmp')), []);
+	} finally {
+		realFs.renameSync = rename;
+		fs.rmSync(secretsFile + '.bak', { force: true });
+	}
+
+	// Two engines on the same files (a sign-in finishing after a folder switch): neither loses the other's keys.
+	const older = vs.createContext();
+	const newer = vs.createContext();
+	await newer.secrets.store('stormcoder.newer.key', 'n');
+	await older.secrets.store('stormcoder.older.key', 'o');
+	assert.equal(await newer.secrets.get('stormcoder.older.key'), 'o', 'the new engine sees the late sign-in');
+	assert.ok(JSON.parse(fs.readFileSync(secretsFile, 'utf8'))['stormcoder.newer.key'], 'which did not drop the key saved since');
+}
+
 // openExternal keeps an OAuth redirect_uri intact (%26 must not turn into &).
 {
 	const url = 'https://auth.example/authorize?client_id=a&redirect_uri=http%3A%2F%2F127.0.0.1%3A5%2Fcb%3Fx%3D1%26y%3D2&scope=a%20b';

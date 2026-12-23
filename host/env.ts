@@ -5,6 +5,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { READ_RETRY_MS, readJson, writeFileAtomic } from '../src/session/jsonFile';
 
 /** The ids of the two webviews the chat code talks to. */
 export type ViewId = 'chat' | 'settings';
@@ -82,27 +83,9 @@ export function host(): HostEnvironment {
 	return current;
 }
 
-/** Atomically-ish writes JSON: temp file, fsync, then rename, so a crash never leaves half a file. */
+/** Writes JSON so a crash never leaves half a file, waiting out a file another program holds open (see `writeFileAtomic`). */
 export function writeJsonFile(file: string, value: unknown): void {
-	fs.mkdirSync(path.dirname(file), { recursive: true });
-	const tmp = `${file}.${process.pid}.tmp`;
-	try {
-		const fd = fs.openSync(tmp, 'w', 0o600);
-		try {
-			fs.writeFileSync(fd, JSON.stringify(value, null, '\t'));
-			fs.fsyncSync(fd);
-		} finally {
-			fs.closeSync(fd);
-		}
-		fs.renameSync(tmp, file);
-	} catch (err) {
-		try {
-			fs.rmSync(tmp, { force: true });
-		} catch {
-			// best effort; the original error is the one that matters
-		}
-		throw err;
-	}
+	writeFileAtomic(file, JSON.stringify(value, null, '\t'));
 }
 
 /** The outcome of reading a JSON file: the value, plus why it could not be used (if so). */
@@ -110,21 +93,17 @@ export interface JsonReadResult<T> {
 	value: T;
 	/** Set when the file exists but is unreadable or not valid JSON; `value` is then the fallback. */
 	error?: string;
+	/** Set with `error` when the file could not be opened at all: it may be fine, so it must not be replaced. */
+	unreadable?: boolean;
 }
 
-/** Reads JSON, telling a missing file (fine, `fallback`) apart from a corrupt one (`error` set). */
-export function readJsonFileChecked<T>(file: string, fallback: T): JsonReadResult<T> {
-	let text: string;
-	try {
-		text = fs.readFileSync(file, 'utf8');
-	} catch (err) {
-		return (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? { value: fallback } : { value: fallback, error: String(err) };
+/** Reads JSON, telling a missing file (fine, `fallback`) apart from a corrupt one (`error` set). `waitMs` is how long a file held by another program is waited for. */
+export function readJsonFileChecked<T>(file: string, fallback: T, waitMs = READ_RETRY_MS): JsonReadResult<T> {
+	const read = readJson(file, fs, waitMs);
+	if (read.status === 'ok') {
+		return { value: read.value as T };
 	}
-	try {
-		return { value: JSON.parse(text) as T };
-	} catch (err) {
-		return { value: fallback, error: err instanceof Error ? err.message : String(err) };
-	}
+	return read.status === 'missing' ? { value: fallback } : { value: fallback, error: read.error, ...(read.status === 'unreadable' ? { unreadable: true } : {}) };
 }
 
 /** Renames an unparseable file to `<file>.corrupt-<timestamp>` so it is kept for recovery; returns the new path. */
