@@ -4,8 +4,10 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { ChatMessage, ChatProvider, streamChatWithContinuation } from '../providers/types';
-import { estimateTokens, isContextLengthError, needsCompactPrompt, parseTokenLimit, trimMessages, withSystemPrompt } from './context';
+import { estimateMessagesTokens, estimateTokens, isContextLengthError, needsCompactPrompt, parseTokenLimit, trimMessages, withSystemPrompt } from './context';
 import { budgetsForCeiling } from './contextWindow';
+import { promptTokens, withUsage } from '../usage/usageLog';
+import { inEstimate, noteTokens } from './tokenRatio';
 
 export interface BudgetedStreamRequest {
 	readonly messages: ChatMessage[];
@@ -27,8 +29,8 @@ export interface BudgetedStreamRequest {
 }
 
 /**
- * Streams one reply inside a token budget, retrying once inside the ceiling a backend
- * names when it refuses the request as too large.
+ * Streams one reply inside a token budget, retrying once when a backend refuses the request as
+ * too large: inside the ceiling it names, or at half the size when it names none.
  *
  * Both halves matter and neither is optional. Without the trim a long conversation grows
  * until the provider rejects it outright; without the retry the very first message of a
@@ -45,6 +47,8 @@ export async function streamBudgeted(
 	request: BudgetedStreamRequest,
 ): Promise<{ text: string; truncated: boolean; compactPrompt: boolean }> {
 	let compactPrompt = false;
+	// The budget is in real tokens; trimming counts in estimated ones.
+	const budget = inEstimate(provider.info.id, request.model, request.contextBudget);
 	const fit = (contextBudget: number): ChatMessage[] => {
 		const system = request.messages[0]?.role === 'system' ? request.messages[0].content : '';
 		if (request.compactSystem === undefined || !needsCompactPrompt(estimateTokens(system), 0, contextBudget)) {
@@ -53,26 +57,38 @@ export async function streamBudgeted(
 		compactPrompt = true;
 		return withSystemPrompt(request.messages, request.compactSystem);
 	};
-	const send = async (contextBudget: number, maxTokens: number) => ({ ...await streamChatWithContinuation(provider, {
-		messages: trimMessages(fit(contextBudget), contextBudget),
-		model: request.model,
-		apiKey: request.apiKey,
-		baseUrl: request.baseUrl,
-		maxTokens,
-		signal: request.signal,
-		onToken: request.onToken,
-		onNotice: request.onNotice,
-	}), compactPrompt });
+	const send = async (contextBudget: number, maxTokens: number) => {
+		const messages = trimMessages(fit(contextBudget), contextBudget);
+		// Only the first request is these messages alone; a continuation adds what was written so far.
+		let estimated = estimateMessagesTokens(messages);
+		const answer = await withUsage(usage => { noteTokens(provider.info.id, request.model, estimated, promptTokens(usage)); estimated = 0; }, () => streamChatWithContinuation(provider, {
+			messages,
+			model: request.model,
+			apiKey: request.apiKey,
+			baseUrl: request.baseUrl,
+			maxTokens,
+			signal: request.signal,
+			onToken: request.onToken,
+			onNotice: request.onNotice,
+		}));
+		return { ...answer, compactPrompt };
+	};
 	try {
-		return await send(request.contextBudget, request.maxTokens);
+		return await send(budget, request.maxTokens);
 	} catch (err) {
-		const stated = err instanceof Error && isContextLengthError(err.message)
-			? parseTokenLimit(err.message)
-			: undefined;
-		if (!stated) {
+		if (!(err instanceof Error) || !isContextLengthError(err.message)) {
 			throw err;
 		}
-		const { reply, conversation } = budgetsForCeiling(stated, request.maxTokens);
+		const stated = parseTokenLimit(err.message);
+		const { reply, conversation } = stated ? budgetsForCeiling(stated, request.maxTokens) : { reply: request.maxTokens, conversation: Infinity };
+		// What was sent, by the same estimate the budget is in: at or above it, a budget cuts nothing
+		// and the retry would be refused in the same words.
+		const size = estimateMessagesTokens(fit(budget));
+		const sent = budget > 0 ? Math.min(budget, size) : size;
+		if (!stated || conversation >= sent) {
+			request.onNotice(`The conversation is too long for ${request.model} — retrying with about half of it.`);
+			return send(Math.max(1, Math.floor(sent / 2)), reply);
+		}
 		request.onNotice(`${provider.info.label} caps a request at ${stated} tokens — retrying within that limit.`);
 		return send(conversation, reply);
 	}

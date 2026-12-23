@@ -98,6 +98,28 @@ export function contextWindowFor(model: string, entries?: ModelEntry[], override
 }
 
 /**
+ * Largest window a run is allowed to fill before it is summarized, whatever the model holds. Every
+ * step sends the whole conversation again, so on a million-token model one long run grew to 700k
+ * tokens a step. 70% of this, where a caching provider compacts, is about 200k: the ceiling the
+ * Claude models have always had here.
+ */
+const COMPACT_WINDOW_CAP = 285_000;
+
+/** The window compaction is timed by: the model's own up to {@link COMPACT_WINDOW_CAP}, or the figure the user pinned. */
+export function compactionWindowFor(model: string, entries?: ModelEntry[], override?: number): number {
+	const window = contextWindowFor(model, entries, override);
+	return override && override > 0 ? window : Math.min(window, COMPACT_WINDOW_CAP);
+}
+
+/**
+ * Extra reply room for a summary written by a model that thinks first: its thinking comes out of
+ * the same allowance, and a summary's own 1,500 tokens were gone before it wrote a word.
+ */
+export function summaryThinkingRoom(providerId: string, model: string): number {
+	return outputFloorFor(providerId, model) > 0 ? 6_000 : 0;
+}
+
+/**
  * The estimated-token budget for the conversation sent to `model`: a share of the
  * window minus the response headroom, floored. An explicit user `override`
  * (stormcoder.agent.maxContextTokens > 0) wins outright.

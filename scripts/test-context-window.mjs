@@ -146,4 +146,24 @@ for (const id of ['foo-o3', 'bar/baz-o4-mini', 'pro1']) {
 	assert.strictEqual(m.contextWindowFor(id), 64_000, `not an o-series model: ${id}`);
 }
 
+// A million-token model is summarized at about 200k, unless the user pinned a figure.
+{
+	const { compactionWindowFor, summaryThinkingRoom } = await import(new URL('../out/agent/contextWindow.js', import.meta.url));
+	assert.equal(Math.round(compactionWindowFor('gemini-3-pro') * 0.7), 199_500);
+	assert.equal(compactionWindowFor('x', [{ id: 'x', contextLength: 2_000_000 }]), compactionWindowFor('gemini-3-pro'));
+	assert.equal(compactionWindowFor('claude-opus-5'), 200_000);
+	assert.equal(compactionWindowFor('gemini-3-pro', undefined, 900_000), 900_000);
+	assert.ok(summaryThinkingRoom('anthropic', 'claude-opus-5') > 0);
+	assert.equal(summaryThinkingRoom('groq', 'llama-3.3-70b'), 0);
+}
+
+// The meter's figures: the prompt split into its parts, in the provider's tokens.
+{
+	const { contextUsage, describeContextUsage, shortTokens } = await import(new URL('../out/agent/contextUsage.js', import.meta.url));
+	const u = contextUsage({ system: 3_000, tools: 2_000, chat: 10_000 }, 1_000, 2, 'claude-x', 140_000, 200_000);
+	assert.deepEqual(u, { used: 30_000, limit: 140_000, window: 200_000, model: 'claude-x', parts: { instructions: 4_000, rules: 2_000, tools: 4_000, chat: 20_000 } });
+	assert.match(describeContextUsage(u), /about 30k of 140k tokens \(21%\) with claude-x\n- Instructions: 4k\n- Rules, memory and skills: 2k\n- Tools: 4k\n- Chat: 20k/);
+	assert.deepEqual([950, 4_240, 9_960, 128_400, 999_600, 1_050_000].map(shortTokens), ['950', '4.2k', '10k', '128k', '1M', '1.05M']);
+}
+
 console.log('test-context-window: all assertions passed');

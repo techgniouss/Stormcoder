@@ -270,7 +270,7 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 // IIFE, so a wrong order is not a degraded transcript, it is a ReferenceError that leaves
 // the whole panel blank.
 {
-	const order = ['qr.js', 'pairing.js', 'prompts.js', 'highlight.js', 'glyphs.js', 'toolGroups.js', 'markdown.js', 'main.js'];
+	const order = ['qr.js', 'pairing.js', 'prompts.js', 'highlight.js', 'glyphs.js', 'toolGroups.js', 'contextMeter.js', 'markdown.js', 'main.js'];
 	const positions = order.map(file => {
 		const at = host.search(new RegExp(`mediaUri\\('${file.replace('.', '\\.')}'\\)`));
 		assert.ok(at > 0, `${file} is served`);
@@ -316,6 +316,7 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 		...captures(tools, /^\t*name: '([a-z_]+)',$/gm),
 		...captures(todos, /^\t*name: '([a-z_]+)',$/gm),
 		...captures(fs.readFileSync(url('../src/mcp/deferred.ts'), 'utf8'), /^\t*name: '([a-z_]+)',$/gm),
+		...captures(fs.readFileSync(url('../src/agent/skillTool.ts'), 'utf8'), /^\t*name: '([a-z_]+)',$/gm),
 	]);
 	const labelled = captures(fs.readFileSync(url('../media/toolGroups.js'), 'utf8'), /case '([a-z]+_[a-z_]+)':/g);
 	assert.ok(labelled.includes('ask_user'), 'the question tool is labelled in the transcript');

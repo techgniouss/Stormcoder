@@ -78,4 +78,17 @@ const request = (provider, extra) => streamBudgeted(provider, {
 	assert.strictEqual(provider.seen[0].system, bigSystem);
 }
 
+// A refusal that states no limit, in each provider's own words, is tried once more at half the size.
+for (const words of ['prompt is too long', 'Please reduce the length of the messages or completion', 'Range of input length should be valid']) {
+	const sizes = [];
+	const provider = fakeProvider([new Error(`HTTP 400: ${words}`), 'answer']);
+	const stream = provider.streamChat;
+	provider.streamChat = r => { sizes.push(r.messages.reduce((n, x) => n + x.content.length, 0)); return stream.call(provider, r); };
+	const turns = Array.from({ length: 30 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'y'.repeat(4_000) }));
+	const res = await request(provider, { messages: [{ role: 'system', content: 'S' }, ...turns, { role: 'user', content: 'hi' }] });
+	assert.equal(res.text, 'answer');
+	assert.ok(sizes.length === 2 && sizes[1] < sizes[0] * 0.6, `${words}: ${sizes}`);
+}
+await assert.rejects(request(fakeProvider([new Error('HTTP 400: prompt is too long'), new Error('HTTP 400: prompt is too long')])), /too long/, 'once, not forever');
+
 console.log('test-budgeted-stream: all assertions passed');

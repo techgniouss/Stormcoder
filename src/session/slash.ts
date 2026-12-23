@@ -36,6 +36,7 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
 	{ cmd: 'undo', desc: 'Restore the files the last run in this tab changed' },
 	{ cmd: 'init', desc: 'Have the agent write an AGENTS.md describing this project', run: 'always' },
 	{ cmd: 'review', desc: 'Review the uncommitted changes (read-only)', run: 'always' },
+	{ cmd: 'context', desc: 'What fills the model\'s context in this chat, and how much is left' },
 	{ cmd: 'compact', desc: 'Summarize older turns to free context, optionally saying what to keep' },
 	{ cmd: 'compare', desc: 'Send one prompt to several models, each in its own worktree chat' },
 	{ cmd: 'memory', desc: 'Show project memory — "add <text>" saves a note, "on"/"off" switches it' },
@@ -159,6 +160,8 @@ export interface SlashEffects {
 	memory(args: string): void;
 	/** Shows or sets this chat's reasoning effort (`/effort high`), and answers the requesting sink. */
 	effort(args: string): void;
+	/** Answers with what fills this chat's context (`/context`). */
+	context(): void;
 	/** Restores the files this tab's latest run changed (`/undo`). */
 	undoRun(): void;
 	/** Renders help/skills-list text back to whichever sink asked, via `bus.postTo`. */
@@ -179,11 +182,11 @@ export const SLASH_HELP_TEXT = [
 	'`/effort` — how hard the model thinks in this chat (`/effort auto|low|medium|high|xhigh|max`)',
 	'`/explain` `/fix` `/doc` `/optimize` `/tests` — act on a file (`/tests @src/app.ts`) or on code pasted after the command',
 	'`/enhance` — rewrite your draft into a sharper prompt',
-	'`/skills` — list skills   ·   `/skill <id>` — activate (stackable; `/skill off` clears all, `/skill new` creates)',
+	'`/skills` — list skills   ·   `/<skill id> your request` — use one for that message   ·   `/skill <id>` — keep it on (stackable; `/skill off` clears all, `/skill new` creates)',
 	'`/mcp` — MCP server status   ·   `/mcp add` — register a server   ·   `/mcp reconnect`',
 	'`/history` — reopen a previous conversation (also the 🕘 button; closed tabs are saved there)',
 	'`/undo` — restore the files the last run in this tab changed',
-	'`/init` — have the agent write an `AGENTS.md` for this project   ·   `/review` — review the uncommitted changes   ·   `/compact [what to keep]` — summarize older turns now',
+	'`/init` — have the agent write an `AGENTS.md` for this project   ·   `/review` — review the uncommitted changes   ·   `/context` — what fills the model\'s context   ·   `/compact [what to keep]` — summarize older turns now',
 	'`/memory` — what the project remembers   ·   `/memory add [user] <text>` — save a note (`user` = every project)   ·   `/memory on|off`',
 	'`/clear` — clear this chat tab (saved to History)   ·   `/help` — show this help',
 	'',
@@ -192,7 +195,7 @@ export const SLASH_HELP_TEXT = [
 
 /** Renders `/skills`' listing, ported verbatim from `showSkills()` at `media/main.js`. */
 export function buildSkillsText(snapshot: SlashSkillsSnapshot): string {
-	const lines = ['**Skills** — activate with `/skill <id>`; several can be active at once (`/skill off` clears all)'];
+	const lines = ['**Skills** — `/<id> your request` uses one for that message; `/skill <id>` keeps it on for every message (`/skill off` clears all). The agent opens your own skills by itself when one fits.'];
 	for (const s of snapshot.skills) {
 		const mark = snapshot.active.includes(s.id) ? ' ✓ active' : '';
 		lines.push(`\`${s.id}\` — ${s.name}${s.description ? ': ' + s.description : ''}${mark}`);
@@ -289,6 +292,10 @@ export function runSlash(text: string, effects: SlashEffects, remote = false, at
 			return { handled: true, denied: true };
 		}
 		effects.memory(rest);
+		return { handled: true };
+	}
+	if (cmd === 'context') {
+		effects.context();
 		return { handled: true };
 	}
 	if (cmd === 'effort') {

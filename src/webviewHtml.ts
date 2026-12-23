@@ -271,6 +271,7 @@ export const CHAT_APP_HTML = `
 		<footer id="composer">
 			<div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="Slash commands"></div>
 			<div id="mentionMenu" class="slash-menu mention-menu hidden" role="listbox" aria-label="Project files"></div>
+			<div id="contextPopover" class="context-popover hidden" role="dialog" aria-label="What fills the context" tabindex="-1"></div>
 			<div class="composer-box">
 				<div id="skillChip" class="context-chip hidden"></div>
 				<div id="contextChip" class="context-chip hidden"></div>
@@ -309,6 +310,7 @@ export const CHAT_APP_HTML = `
 					</span>
 					<span class="spacer"></span>
 					<span class="composer-actions">
+						<button id="contextMeter" class="icon-button context-meter hidden" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="contextPopover"></button>
 						<button id="attachButton" class="icon-button" title="Attach a file as context">
 							<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M10.57 2.27a2.75 2.75 0 0 1 3.89 3.89l-6.72 6.72a4.25 4.25 0 0 1-6.01-6.01l6.01-6.01.71.71-6.01 6.01a3.25 3.25 0 1 0 4.6 4.6l6.72-6.72a1.75 1.75 0 1 0-2.48-2.48L4.92 9.34a.75.75 0 0 0 1.06 1.06l5.66-5.66.71.71-5.66 5.66a1.75 1.75 0 0 1-2.48-2.48l6.36-6.36z"/></svg>
 						</button>

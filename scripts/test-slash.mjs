@@ -30,6 +30,7 @@ function makeEffects(skillsSnapshot) {
 		memory: args => calls.push({ fn: 'memory', args }),
 		undoRun: () => calls.push({ fn: 'undoRun' }),
 		effort: args => calls.push({ fn: 'effort', args }),
+		context: () => calls.push({ fn: 'context' }),
 		listSkills: () => skillsSnapshot ?? { skills: [], active: [] },
 	};
 	return { effects, calls };

@@ -99,6 +99,7 @@
 			case 'spawn_subagent': case 'Agent': return { verb: 'Delegate', doing: 'Delegating', text: short(a.goal ?? a.description ?? a.prompt, 90) };
 			case 'list_agent_sessions': return { verb: 'List', doing: 'Listing', text: 'the open chats' };
 			case 'send_agent_message': return { verb: 'Message another chat', doing: 'Messaging another chat', text: short(a.message, 70) };
+			case 'use_skill': return { verb: a.file ? 'Read skill file' : 'Use skill', doing: a.file ? 'Reading skill file' : 'Using skill', text: a.file ? `${short(a.id, 40)}/${short(a.file, 60)}` : short(a.id, 60) };
 			case 'Skill': return { verb: 'Use skill', doing: 'Using skill', text: short(a.skill ?? a.name, 60) };
 			case 'ExitPlanMode': return { verb: 'Finish', doing: 'Finishing', text: 'the plan' };
 			default: return { verb: mcpName(String(name)), doing: `Using ${mcpName(String(name))}`, text: Object.keys(a).length ? rawArgs(a) : '' };

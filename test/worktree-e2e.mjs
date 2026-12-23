@@ -11,7 +11,8 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 
 const mock = await startMock(req => {
-	const alreadyWrote = req.messages.some(m => m.role === 'tool');
+	// Of this message: the calls of earlier ones are in the request too.
+	const alreadyWrote = req.messages.slice(req.messages.findLastIndex(m => m.role === 'user')).some(m => m.role === 'tool');
 	if (req.tools?.some(t => t.function?.name === 'write_file') && !alreadyWrote) {
 		const goal = String(req.messages.filter(m => m.role === 'user').at(-1)?.content);
 		const name = /create (\S+)/.exec(goal)?.[1] ?? 'out.txt';

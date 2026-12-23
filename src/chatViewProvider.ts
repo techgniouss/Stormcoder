@@ -11,9 +11,11 @@ import { WorkLog } from './agent/workLog';
 import { streamBudgeted } from './agent/budgetedStream';
 import { describeRestore, FileWrite, RunCheckpoint } from './agent/checkpoint';
 import { CommandTracker } from './agent/workspaceSnapshot';
-import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, hasTurnsToCompact, shouldCompact } from './agent/compaction';
-import { contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
-import { contextWindowFor, outputFloorFor, replyHeadroom, requestBudgets } from './agent/contextWindow';
+import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, compactionThreshold, hasTurnsToCompact, shouldCompact } from './agent/compaction';
+import { ATTACHED_SHARE, contextTurn, estimateMessagesTokens, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
+import { compactionWindowFor, contextWindowFor, outputFloorFor, replyHeadroom, requestBudgets, summaryThinkingRoom } from './agent/contextWindow';
+import { inEstimate, tokenRatio } from './agent/tokenRatio';
+import { ContextUsage, contextUsage, describeContextUsage, RequestParts } from './agent/contextUsage';
 import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, resolveWorkspacePath, RunOrigin } from './agent/guardrails';
 import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, renameCommandOwner, renderDiff, stopBackgroundCommands, stopOwnerCommands } from './agent/tools';
 import { lineStat } from './agent/diffStat';
@@ -46,14 +48,15 @@ import { ModelCatalog } from './providers/modelCatalog';
 import { ChatImage, ChatMessage, ChatProvider, ModelEntry, ProviderError, ReasoningEffort, entrySupportsTools, entrySupportsVision, isAbortError, streamChatWithContinuation } from './providers/types';
 import { defaultChromeProfilePath } from './providers/webCookie/chromeCookies';
 import { AttachImageChunk, UploadAssembler, readPickedImages, sanitizeInlineImages } from './remote/attachments';
-import { buildMentionContext, isSensitive, mentionable, rankFiles, sensitiveTest } from './mentions';
+import { buildMentionContext, fitAttachment, isSensitive, mentionable, rankFiles, sensitiveTest } from './mentions';
 import { DiffSection, addWorktree, mentionFiles, changedFileDiffs, changedSections, removeWorktree, renderSections, workingTreeSections, worktreeBranchName, worktreeDirty } from './git/repo';
 import { projectFolders } from './projectFolders';
 import { pageIdsIn, prunePages } from './pages/prune';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import { QueueDrainGate } from './session/queueDrain';
-import { appendRules, COMPACT_RULES_CHARS, RulesProvider } from './rules';
+import { appendRules, COMPACT_RULES_CHARS, RulesProvider, rulesLimit } from './rules';
+import { dayOf } from './usage/usageLog';
 
 /** What the compact system prompt may carry of project memory (about 400 tokens). */
 const COMPACT_MEMORY_CHARS = 1_600;
@@ -63,8 +66,10 @@ import { adoptLegacyState, LegacyPersistedState, loadState, PERSISTENCE_KEY, res
 import { PromptRegistry } from './session/prompts';
 import { REVIEW_PROMPT, runSlash, SLASH_COMMANDS, SlashEffects, SlashResult, startsRun } from './session/slash';
 import { newTurnId, SessionStore } from './session/store';
+import { ReplayTarget, ToolReplay } from './session/toolReplay';
 import { ChangedFile, HistoryEntry, SessionDeps, SessionMemento, SessionState, SessionSummary, SessionTodo, TranscriptEntry } from './session/types';
-import { SkillRegistry } from './skills';
+import { offeredSkills, skillList, skillText } from './agent/skillTool';
+import { Skill, SkillRegistry } from './skills';
 import { CHAT_APP_HTML } from './webviewHtml';
 
 /**
@@ -142,6 +147,10 @@ const DEFAULT_MAX_RUN_MINUTES = 30;
  */
 const MAX_SKILL_CHARS = 16_000;
 const MAX_ALL_SKILLS_CHARS = 24_000;
+/** About what the built-in tool definitions take of a request, for deciding how much of earlier runs fits beside them. */
+const TOOL_DEFINITION_TOKENS = 3_000;
+/** Said once results of earlier messages are in a request: they show files as they were then. */
+const OLD_RESULTS_NOTE = 'Tool results further up come from earlier messages. Files may have changed since: read one again before you rely on its exact text.';
 /** Below this an allowance buys only a fragment of a skill, which is worse than omitting it. */
 const MIN_SKILL_CHARS = 2_000;
 
@@ -697,6 +706,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	private readonly editProposals = new Map<string, { target: EditTarget; content: string }>();
 	private readonly router: RoleRouter;
 	private readonly rules = new RulesProvider();
+	/** What the agent did in earlier messages of each chat, call by call; see {@link ToolReplay}. */
+	private readonly toolReplay = new ToolReplay();
 	private readonly skills: SkillRegistry;
 	private static readonly ACTIVE_SKILL_KEY = 'stormcoder.activeSkill';
 	/** Where builds up to 1.4.6 kept a second copy of History; read once, when its chats are moved to files. */
@@ -856,15 +867,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * {@link COMPACT_RULES_CHARS} and leaves the active skills out: on a budget that small a
 	 * skill (up to 16k characters) cannot fit whole, and half a skill is worse than none.
 	 */
-	private async basePrompts(sessionId?: string): Promise<{ full: string; compact: string }> {
+	private async basePrompts(sessionId?: string, budgetTokens?: number, tools = false): Promise<{ full: string; compact: string }> {
 		const env = this.environmentEnabled() ? (await buildEnvContext()).stable : '';
 		const userBase = this.registry.getSystemPrompt();
-		const rules = await this.rules.getRules();
+		const rules = await this.rules.getRules(rulesLimit(budgetTokens));
 		const memory = await this.memoryBlock(sessionId);
-		return {
-			full: await this.withSkills(appendMemory(appendRules(personaBase(env, userBase), rules), memory)),
-			compact: appendMemory(appendRules(personaBase(env, userBase, true), rules, COMPACT_RULES_CHARS), memory, COMPACT_MEMORY_CHARS),
-		};
+		const plain = { full: personaBase(env, userBase), compact: personaBase(env, userBase, true) };
+		const full = await this.withSkills(appendMemory(appendRules(plain.full, rules), memory), tools, budgetTokens);
+		const compact = appendMemory(appendRules(plain.compact, rules, COMPACT_RULES_CHARS), memory, COMPACT_MEMORY_CHARS);
+		if (sessionId) {
+			this.guidanceTokens.set(sessionId, {
+				full: estimateTokens(full) - estimateTokens(plain.full), compact: estimateTokens(compact) - estimateTokens(plain.compact),
+				// The mode's own instructions come on top; the full prompt is longer than this by far.
+				compactSystem: estimateTokens(compact) + 400,
+			});
+		}
+		return { full, compact };
 	}
 
 	/** Project memory as read when each chat session first needed it; see {@link memoryBlock}. */
@@ -919,7 +937,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				return;
 			}
 			await memory.appendJournal({
-				date: new Date().toISOString().slice(0, 10), goal, files, verified: workLog.verified(),
+				date: dayOf(new Date()), goal, files, verified: workLog.verified(),
 				...(workLog.verifyCommand() ? { verify: workLog.verifyCommand() } : {}),
 				...(workLog.verifyFailed() ? { verifyFailed: true } : {}),
 			});
@@ -966,7 +984,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 					signal: controller.signal,
 					onToken: () => { /* nothing is shown while this runs */ },
 				}));
-				const today = new Date().toISOString().slice(0, 10);
+				const today = dayOf(new Date());
 				const proposals = parseProposals(result.text, await memory.facts(), goal, today);
 				if (!proposals.length) {
 					return;
@@ -987,7 +1005,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		return searchTranscripts([
 			...this.sessionStore.getSessions().map(s => ({ title: s.title || 'Untitled chat', messages: s.messages })),
 			...this.sessionStore.getHistory().slice(0, HISTORY_READ_LIMIT).map(h => ({
-				title: h.title, when: new Date(h.savedAt).toISOString().slice(0, 10), messages: h.messages ?? this.chatFiles.readClosed(h.id)?.messages ?? [],
+				title: h.title, when: dayOf(new Date(h.savedAt)), messages: h.messages ?? this.chatFiles.readClosed(h.id)?.messages ?? [],
 			})),
 		], words, limit);
 	}
@@ -1080,8 +1098,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	/** `base` followed by every active skill, within the combined skills budget. */
-	private async withSkills(prompt: string): Promise<string> {
-		let base = prompt;
+	private async withSkills(prompt: string, tools: boolean, budgetTokens?: number): Promise<string> {
+		const list = tools ? skillList(await this.runSkills(), this.activeSkillIds(), budgetTokens) : '';
+		let base = list ? `${prompt}\n\n${list}` : prompt;
 		// Skills go in the system prompt, which every request and every agent step carries,
 		// so their combined size is a per-step cost paid for the whole run. The per-skill cap
 		// bounded one skill; nothing bounded the set, and the bundled skills are large enough
@@ -1103,12 +1122,37 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				continue;
 			}
 			const instructions = skill.instructions.length > allowance
-				? `${skill.instructions.slice(0, allowance)}\n\n…[skill truncated to fit the prompt budget]`
+				? `${skill.instructions.slice(0, allowance)}\n\n…[skill truncated to fit the prompt budget${tools ? `; use_skill {id:"${skill.id}"} has all of it` : ''}]`
 				: skill.instructions;
 			remaining -= instructions.length;
 			base = `${base}\n\n## Active skill: ${skill.name}\n${instructions}`;
 		}
 		return base;
+	}
+
+	/** The skills a run with tools may open by itself: the offered ones, and those switched on, whose text the prompt may only carry in part. */
+	private async runSkills(): Promise<Skill[]> {
+		const all = await this.skills.list();
+		const active = this.activeSkillIds();
+		const offered = offeredSkills(all, vscode.workspace.isTrusted);
+		return all.filter(s => offered.includes(s) || active.includes(s.id));
+	}
+
+	/**
+	 * `/<skill id> text` as a message: the skill goes along as an attachment and the text stands as
+	 * the request. Undefined when the line names no skill.
+	 */
+	private async skillMessage(line: string): Promise<{ text: string; context: AttachedContext } | undefined> {
+		const typed = /^\/([\w.-]+)(?:\s+([\s\S]*))?$/.exec(line.trim());
+		const skill = typed && (await this.skills.list()).find(s => s.id.toLowerCase() === typed[1].toLowerCase() && s.instructions.trim() && (s.source !== 'file' || vscode.workspace.isTrusted));
+		if (!typed || !skill) {
+			return undefined;
+		}
+		const rest = (typed[2] ?? '').trim();
+		return {
+			text: `Use the skill "${skill.name}"${rest ? `: ${rest}` : '.'}`,
+			context: { label: `Skill: ${skill.name}`, content: `The user asked for this skill to be followed.\n\n${skillText(skill)}`.replace(/\$ARGUMENTS/g, () => rest) },
+		};
 	}
 
 	/** Currently active skill ids, migrating the legacy single-string value to an array. */
@@ -1242,6 +1286,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			provider: session.provider,
 			model: session.model,
 			effort: session.effort,
+			contextUsage: this.contextUse.get(session.id),
 			worktree: session.worktree,
 			// Set only while Stop holds the queue back: see `pauseQueue`.
 			...(this.queueDrains.isPaused(session.id) ? { queuePaused: true } : {}),
@@ -1882,6 +1927,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		}
 		if (remaining.length === 0) {
 			this.sessionStore.markUndone(sessionId, entry.runId);
+			this.toolReplay.undone(sessionId, entry.runId);
 			this.saveSoon(sessionId);
 		}
 		// Every connected client's Undo button for that run goes away, or lists what is left.
@@ -3683,9 +3729,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			// such turn ~1.9k tokens of tool schemas for the privilege.
 			const smallTalk = !!talkKind;
 			const readTools = (mode === 'ask' || mode === 'plan') && !smallTalk && !!provider.runAgentStep && this.modelToolCapable(providerId, provider, model);
-			const prompts = await this.systemPrompts(mode, !!message.inline, readTools, sessionId);
-			const assembled: ChatMessage[] = [{ role: 'system', content: prompts.full }];
 			const contextBudget = this.configuredContextTokens(model, params.maxTokens, providerId);
+			const prompts = await this.systemPrompts(mode, !!message.inline, readTools, sessionId, contextBudget);
+			const assembled: ChatMessage[] = [{ role: 'system', content: prompts.full }];
 			const editTarget = this.takeEditTarget(mode, !!message.inline);
 			const context = await this.resolveContext(mode, message.context, contextBudget, editTarget);
 			// Throws, with a message that says what to do, when no amount of trimming can make
@@ -3704,14 +3750,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				// Edit mode's file is not reference material but the thing being rewritten whole:
 				// it must never be cut to fit (the reply would drop the file's tail), so it is not
 				// built as a `contextTurn`, which trimming may cut as a last resort.
+				// With tools the model can open the rest itself, so a very large attachment leaves room for that.
+				const fitted = mode === 'agent' || readTools ? fitAttachment(context.content, inEstimate(providerId, model, contextBudget) * ATTACHED_SHARE * 4) : { content: context.content };
+				if (fitted.note) {
+					post({ type: 'info', message: `${fitted.note} The model reads the rest from the files when it needs it.` });
+				}
 				assembled.push(mode === 'edit'
 					? { role: 'user', content: `The file to edit:
 
 ${context.content}` }
-					: contextTurn(context.content));
+					: contextTurn(fitted.content));
 			}
 			const head = assembled.length;
 			assembled.push(...history);
+			const runIds = this.sessionStore.sendableRunIds(sessionId);
 			// The volatile half of the environment snapshot goes as late as it can: everything
 			// ahead of it is byte-identical to the previous turn and so still a cache hit,
 			// which it would not be if this sat in the system prompt. `history` always has at
@@ -3720,6 +3772,7 @@ ${context.content}` }
 			if (envTurn && history.length) {
 				assembled.splice(assembled.length - 1, 0, envTurn);
 			}
+			const prepared = [...assembled];
 
 			// Compact the assembled request, protecting the system prompt, any attached
 			// context, and the request itself. The workspace-state turn needs no protection
@@ -3735,6 +3788,14 @@ ${context.content}` }
 				sessionId,
 				prompts.compact,
 			);
+			if (mode === 'agent' || readTools) {
+				if (messages.length === prepared.length && messages.every((m, i) => m === prepared[i])) {
+					this.replayTools(provider, model, sessionId, runIds, messages, head, contextBudget);
+				} else {
+					// Summarized: the summary speaks for the runs from here on.
+					this.toolReplay.forget(sessionId);
+				}
+			}
 
 			if (mode === 'agent') {
 				this.reportStop(post, await this.runAgent(provider, messages, { ...params, signal: controller.signal }, post, sessionId, runId, keepHead, prompts.compact, guardrails), sessionId, runId, providerId, model);
@@ -4071,7 +4132,9 @@ ${context.content}` }
 			this.sessionOutput.appendLine(`[engine] MCP servers not loaded: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		try {
-			const offered = selectEngineSkills(await this.skills.list(), trusted, this.activeSkillIds());
+			// The harness finds a project's `.claude/skills` by itself when it loads the project's settings.
+			const own = vscode.workspace.getConfiguration('stormcoder').get<boolean>('engine.claudeCode.loadProjectSettings') !== false;
+			const offered = selectEngineSkills((await this.skills.list()).filter(s => !(own && s.claude)), trusted, this.activeSkillIds());
 			const root = path.join(path.dirname(this.engineHost.installDir()), 'skills-plugin');
 			out.skillsPlugin = await writeSkillsPlugin(root, offered);
 			if (out.skillsPlugin) {
@@ -4875,7 +4938,11 @@ ${context.content}` }
 			}
 			message.context = changes;
 		}
-		await this.sendFollowUp(sessionId, message.runId, result.sendRest ?? command, origin, message, result.once);
+		const skill = result.handled ? undefined : await this.skillMessage(command);
+		if (skill) {
+			message.context = message.context ? { label: `${skill.context.label} + ${message.context.label}`, content: `${skill.context.content}\n\n${message.context.content}` } : skill.context;
+		}
+		await this.sendFollowUp(sessionId, message.runId, result.sendRest ?? skill?.text ?? command, origin, message, result.once);
 	}
 
 	/** The chat's uncommitted changes as an attachment for `/review`, or why there is nothing to attach. */
@@ -4990,7 +5057,7 @@ ${context.content}` }
 			try {
 				await withProviderResilience(this.registry, providerId, model, async apiKey => {
 					text = '';
-					truncated = (await provider.streamChat({ ...params, apiKey, messages, maxTokens, onToken: delta => { text += delta; } }))?.truncated === true;
+					truncated = (await provider.streamChat({ ...params, apiKey, messages, maxTokens: maxTokens + summaryThinkingRoom(providerId, model), onToken: delta => { text += delta; } }))?.truncated === true;
 				});
 			} catch (err) {
 				problem = err instanceof Error ? err.message : String(err);
@@ -5010,6 +5077,9 @@ ${context.content}` }
 		if (!this.sessionStore.applyCompaction(sessionId, summary, res.replaced, basis)) {
 			return 'The conversation changed while it was being summarized, so the summary was not used.';
 		}
+		// What the tools returned in earlier messages goes with the turns it belonged to: that is most of what there is to free.
+		this.toolReplay.forget(sessionId);
+		this.refreshContextUse(sessionId);
 		post({ type: 'compacted', summary, replaced: res.replaced, compactedBefore: this.sessionStore.compactedBefore(sessionId) });
 		return `Compacted ${res.replaced} earlier message(s) (~${Math.round(res.before / 1000)}k → ~${Math.round(res.after / 1000)}k tokens).`;
 	}
@@ -5072,6 +5142,7 @@ ${context.content}` }
 			compare: prompt => { void this.compareModels(sessionId, prompt, origin); },
 			memory: args => { void this.handleMemorySlash(args, text => this.tell(origin, sessionId, text), sessionId); },
 			effort: args => { this.tell(origin, sessionId, this.effortCommand(sessionId, args)); },
+			context: () => { void this.contextReport(sessionId).then(text => this.tell(origin, sessionId, text)); },
 			undoRun: () => { void this.undoLastRun(sessionId, origin); },
 			listSkills: () => skillsSnapshot,
 		};
@@ -5194,7 +5265,7 @@ ${context.content}` }
 				// same mid-run steering box. Stragglers from a previous run in this tab go;
 				// what was typed into this one is kept for the implementer to drain.
 				this.dropForeignSteering(sessionId, runId);
-				const base = await this.basePrompts(sessionId);
+				const base = await this.basePrompts(sessionId, undefined, true);
 				// `stormcoder.persona.compactPrompt`, as `systemPrompts` applies it everywhere else.
 				const compactSetting = this.compactPromptSetting();
 				history = await this.compactForAuto(history, base, contextText, post, sessionId, controller.signal);
@@ -5205,6 +5276,13 @@ ${context.content}` }
 						compactBaseSystemPrompt: compactSetting === 'never' ? undefined : base.compact,
 						forceCompactPrompt: compactSetting === 'always',
 						thinking: vscode.workspace.getConfiguration('stormcoder').get<boolean>('persona.thinking') !== false,
+						skills: await this.runSkills(),
+						onContext: (a, parts) => {
+							const used = this.registry.getProvider(a.providerId);
+							if (used) {
+								this.noteContext(sessionId, used, a.model, this.configuredContextTokens(a.model, this.registry.getMaxTokens(), a.providerId), parts);
+							}
+						},
 						steering: () => this.drainSteering(sessionId, runId),
 					},
 					{
@@ -5237,7 +5315,7 @@ ${context.content}` }
 						},
 						onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
 						onToolEnd: (call, result, isError, parentCallId) => {
-							if (!parentCallId) { this.logWork(sessionId, runId, autoWorkLog, call, result, isError); }
+							this.logWork(sessionId, runId, autoWorkLog, call, result, isError, parentCallId);
 							post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) });
 						},
 						note: text => post({ type: 'info', message: text }),
@@ -5357,7 +5435,11 @@ ${context.content}` }
 	}
 
 	/** Notes a finished tool call for the run's digest, and keeps the digest so far with the chat in case the run never gets to its end. */
-	private logWork(sessionId: string, runId: string, workLog: WorkLog, call: Parameters<WorkLog['record']>[0], result: string, isError: boolean): void {
+	private logWork(sessionId: string, runId: string, workLog: WorkLog, call: Parameters<WorkLog['record']>[0], result: string, isError: boolean, parentCallId?: string): void {
+		if (parentCallId) {
+			workLog.recordDelegate(call, isError);
+			return;
+		}
 		workLog.record(call, result, isError);
 		const session = this.sessionStore.getSession(sessionId);
 		if (session?.runId === runId) {
@@ -5406,6 +5488,9 @@ ${context.content}` }
 		let truncated = false;
 		let compactPrompt = false;
 		const contextBudget = this.configuredContextTokens(params.model, params.maxTokens, provider.info.id);
+		const system = messages[0]?.role === 'system' ? estimateTokens(messages[0].content) : 0;
+		const parts = { system, tools: 0, chat: estimateMessagesTokens(messages) - system };
+		this.noteContext(sessionId, provider, params.model, contextBudget, parts);
 		try {
 			// Trims to the budget and, if the backend still refuses the request as too big,
 			// retries once inside the ceiling it named. Shared with the Auto pipeline's text
@@ -5428,6 +5513,7 @@ ${context.content}` }
 		// succeeded — the same "after a successful request" hook point `keyResilienceOptions`
 		// uses for the agent-loop path.
 		this.maybeNoticeRateLimit(provider, params.model, post);
+		this.noteContext(sessionId, provider, params.model, contextBudget, parts);
 		if (compactPrompt) {
 			this.noticeCompactPrompt(provider.info.id, params.model,
 				`${params.model}'s request budget (~${Math.round(contextBudget / 1000)}k tokens) is too small for the full instructions, so it is sent the compact prompt: condensed instructions, project rules shortened, active skills left out.`, post);
@@ -5652,6 +5738,110 @@ ${context.content}` }
 		return { ok: true, delivered: 'queued' };
 	}
 
+	/** What fills each chat's context, as of its last request; see {@link noteContext}. */
+	private readonly contextUse = new Map<string, ContextUsage>();
+	/** The size of the rules, memory and skills in the last full and compact prompt of a chat, in estimated tokens. */
+	private readonly guidanceTokens = new Map<string, { full: number; compact: number; compactSystem: number }>();
+
+	/** Where a chat on this model is summarized, in real tokens. */
+	private compactsAt(provider: ChatProvider, model: string, contextBudget: number): number {
+		return compactionThreshold(this.windowFor(provider.info.id, model), contextBudget, provider.info.cachesPrompts ? CACHED_COMPACT_TRIGGER : COMPACT_TRIGGER);
+	}
+
+	/** Takes in what a request of a chat consists of, and tells the desktop window's meter. */
+	private noteContext(sessionId: string, provider: ChatProvider, model: string, contextBudget: number, parts: RequestParts): void {
+		const guidance = this.guidanceTokens.get(sessionId);
+		const rules = !guidance ? 0 : parts.system <= guidance.compactSystem ? guidance.compact : guidance.full;
+		const known = this.contextUse.get(sessionId);
+		const next = contextUsage(parts, rules, tokenRatio(provider.info.id, model), model, this.compactsAt(provider, model, contextBudget),
+			contextWindowFor(model, this.modelCache.get(provider.info.id), vscode.workspace.getConfiguration('stormcoder').get<number>('agent.maxContextTokens')));
+		if (known && JSON.stringify(known) === JSON.stringify(next)) {
+			return;
+		}
+		this.setContextUse(sessionId, next);
+	}
+
+	/** Shows a chat's meter as `usage`, or takes it away. The desktop's alone: a phone has no room for it. */
+	private setContextUse(sessionId: string, usage: ContextUsage | undefined): void {
+		if (usage) {
+			this.contextUse.delete(sessionId);
+			this.contextUse.set(sessionId, usage);
+			for (const old of [...this.contextUse.keys()].filter(id => !this.sessionStore.getSession(id))) {
+				this.contextUse.delete(old);
+				this.guidanceTokens.delete(old);
+			}
+		} else if (!this.contextUse.delete(sessionId)) {
+			return;
+		}
+		this.bus.postTo(WEBVIEW_SINK_ID, { type: 'contextUsage', sessionId, usage: usage ?? null });
+	}
+
+	/** After the chat's own turns changed without a request (a summary, an edit), the meter follows them. */
+	private refreshContextUse(sessionId: string): void {
+		const known = this.contextUse.get(sessionId);
+		const history = this.sessionStore.sendableMessages(sessionId);
+		if (!known || !history.length) {
+			this.setContextUse(sessionId, undefined);
+			return;
+		}
+		const chat = estimateMessagesTokens(this.sanitizeHistory(history));
+		this.setContextUse(sessionId, { ...known, used: known.used - known.parts.chat + chat, parts: { ...known.parts, chat } });
+	}
+
+	/** `/context`: what fills this chat's context, from its last request or, before there is one, from what the next would carry. */
+	private async contextReport(sessionId: string): Promise<string> {
+		if (this.engineHost.enabled) {
+			return 'The Claude Code engine manages this chat\'s context itself, so Stormcoder has no figures for it.';
+		}
+		const known = this.contextUse.get(sessionId);
+		if (known) {
+			return describeContextUsage(known);
+		}
+		const session = this.sessionStore.getSession(sessionId);
+		const providerId = session?.provider && session.provider !== AUTO_PROVIDER ? session.provider : this.registry.getDefaultProviderId();
+		const provider = this.registry.getProvider(providerId);
+		if (!session || !provider) {
+			return 'Pick a model first: how much fits depends on it.';
+		}
+		const model = session.provider === providerId && session.model?.trim() || this.registry.getModel(providerId);
+		const budget = this.configuredContextTokens(model, this.effectiveMaxTokens(session.mode, false, providerId, model), providerId);
+		const tools = session.mode === 'agent' || this.modelToolCapable(providerId, provider, model);
+		const prompts = await this.systemPrompts(session.mode, false, tools && session.mode !== 'agent', sessionId, budget);
+		this.noteContext(sessionId, provider, model, budget, {
+			system: estimateTokens(prompts.full), tools: tools ? TOOL_DEFINITION_TOKENS : 0,
+			chat: estimateMessagesTokens(this.sanitizeHistory(this.sessionStore.sendableMessages(sessionId))),
+		});
+		const usage = this.contextUse.get(sessionId);
+		return usage ? describeContextUsage(usage) : 'There is nothing to measure yet.';
+	}
+
+	/** What {@link ToolReplay} needs to know about the model a request goes to. */
+	private replayTarget(provider: ChatProvider, model: string, contextBudget: number): ReplayTarget {
+		return { provider: provider.info.id, model, budget: inEstimate(provider.info.id, model, contextBudget), cached: !!provider.info.cachesPrompts };
+	}
+
+	/**
+	 * Puts the calls and results of earlier messages back into an assembled request, in place, as far
+	 * as that leaves the chat clear of being summarized. `head` is where the chat's own turns begin.
+	 */
+	private replayTools(provider: ChatProvider, model: string, sessionId: string, runIds: readonly (string | undefined)[], messages: ChatMessage[], head: number, contextBudget: number): void {
+		const target = this.replayTarget(provider, model, contextBudget);
+		const trigger = provider.info.cachesPrompts ? CACHED_COMPACT_TRIGGER : COMPACT_TRIGGER;
+		const threshold = compactionThreshold(inEstimate(provider.info.id, model, this.windowFor(provider.info.id, model)), target.budget, trigger);
+		// Room for the tool definitions and for the work of this message itself.
+		const room = Math.floor(threshold * 0.75) - estimateMessagesTokens(messages) - TOOL_DEFINITION_TOKENS;
+		const request = messages[messages.length - 1];
+		const state = messages[messages.length - 2];
+		const stated = state && messages.length - 1 - head === runIds.length ? state : undefined;
+		const history = messages.slice(head).filter(m => m !== stated);
+		const woven = this.toolReplay.weave(sessionId, history, runIds, target, room);
+		if (woven.length === history.length) {
+			return;
+		}
+		messages.splice(head, messages.length - head, ...woven.slice(0, -1),
+			...(stated ? [{ ...stated, content: `${stated.content}\n${OLD_RESULTS_NOTE}` }] : []), request);
+	}
+
 	/**
 	 * Runs Ask/Plan with the read-only tool loop: the model can read, list and search
 	 * workspace files to ground its answer or plan, but gets no write/command tools.
@@ -5671,6 +5861,8 @@ ${context.content}` }
 		const approver = this.approverFor(sessionId, runId, params.signal);
 		const runner = new AgentRunner(provider, approver, Math.min(configured, MAX_READ_ONLY_STEPS), {
 			readOnly: true,
+			onContext: parts => this.noteContext(sessionId, provider, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id), parts),
+			skills: await this.runSkills(),
 			guardrails,
 			maxContextTokens: this.configuredContextTokens(params.model, params.maxTokens, provider.info.id),
 			contextWindow: this.windowFor(provider.info.id, params.model),
@@ -5696,12 +5888,13 @@ ${context.content}` }
 			},
 			onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
 			onToolEnd: (call, result, isError, parentCallId) =>
-				{ if (!parentCallId) { this.logWork(sessionId, runId, workLog, call, result, isError); } post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) }); },
+				{ this.logWork(sessionId, runId, workLog, call, result, isError, parentCallId); post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) }); },
 			onNote: text => post({ type: 'info', message: text }),
 			});
 		} finally {
 			// However it ended: "continue" after a Stop starts from what was already read.
 			this.sessionStore.attachWorkNotes(sessionId, workLog.render(), runId);
+			this.toolReplay.record(sessionId, runId, messages, runner.transcript(), this.replayTarget(provider, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id)), params.signal.aborted);
 		}
 	}
 
@@ -5728,6 +5921,8 @@ ${context.content}` }
 		const runner = new AgentRunner(provider, this.approverFor(sessionId, runId, params.signal), maxSteps, {
 			todos,
 			mcp: this.mcp,
+			onContext: parts => this.noteContext(sessionId, provider, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id), parts),
+			skills: await this.runSkills(),
 			guardrails,
 			maxContextTokens: this.configuredContextTokens(params.model, params.maxTokens, provider.info.id),
 			contextWindow: this.windowFor(provider.info.id, params.model),
@@ -5763,7 +5958,7 @@ ${context.content}` }
 				},
 				onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
 				onToolEnd: (call, result, isError, parentCallId) => {
-					if (!parentCallId) { this.logWork(sessionId, runId, workLog, call, result, isError); }
+					this.logWork(sessionId, runId, workLog, call, result, isError, parentCallId);
 					post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) });
 				},
 				onNote: text => post({ type: 'info', message: text }),
@@ -5773,6 +5968,7 @@ ${context.content}` }
 			saves.dispose();
 			// The digest the next turn reads (see WorkLog) and the journal the next session reads.
 			this.sessionStore.attachWorkNotes(sessionId, workLog.render(), runId);
+			this.toolReplay.record(sessionId, runId, messages, runner.transcript(), this.replayTarget(provider, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id)), params.signal.aborted);
 			await this.journalRun(messages, workLog);
 			if (!params.signal.aborted) {
 				this.proposeMemory(provider, params, messages, workLog, sessionId, post);
@@ -5841,7 +6037,7 @@ ${context.content}` }
 	 * and other gateways report it) over the name-pattern guess.
 	 */
 	private windowFor(providerId: string, model: string): number {
-		return contextWindowFor(model, this.modelCache.get(providerId), vscode.workspace.getConfiguration('stormcoder').get<number>('agent.maxContextTokens'));
+		return compactionWindowFor(model, this.modelCache.get(providerId), vscode.workspace.getConfiguration('stormcoder').get<number>('agent.maxContextTokens'));
 	}
 
 	/** History arrives from the webview with rendered thinking blocks still in past assistant turns; never re-send those. */
@@ -6076,7 +6272,9 @@ ${context.content}` }
 		compactSystem?: string,
 	): Promise<ChatMessage[]> {
 		// The trim budget is passed too, so compaction always precedes the lossy trim.
-		const trimBudget = this.configuredContextTokens(params.model, params.maxTokens, provider.info.id);
+		// In the units of our estimate, like the messages it is held against.
+		const trimBudget = inEstimate(provider.info.id, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id));
+		const window = inEstimate(provider.info.id, params.model, this.windowFor(provider.info.id, params.model));
 		// Judged, and summarized, on the prompt that will actually be sent: a full system
 		// prompt the dispatch will swap for the compact one would otherwise make the request
 		// look over the threshold, and ride along to the summarizer, where trimming cannot
@@ -6089,7 +6287,7 @@ ${context.content}` }
 		// Same provider-derived trigger the agent loop uses: compacting early pays only where
 		// a long prompt is expensive, and on a caching backend it throws the cache away.
 		const trigger = provider.info.cachesPrompts ? CACHED_COMPACT_TRIGGER : COMPACT_TRIGGER;
-		if (!shouldCompact(messages, this.windowFor(provider.info.id, params.model), trimBudget, trigger) || !canCompact(messages, keepHead)) {
+		if (!shouldCompact(messages, window, trimBudget, trigger) || !canCompact(messages, keepHead)) {
 			return original;
 		}
 		const basis = this.sessionStore.compactionBasis(sessionId);
@@ -6106,7 +6304,7 @@ ${context.content}` }
 					model: params.model,
 					apiKey,
 					baseUrl: params.baseUrl,
-					maxTokens,
+					maxTokens: maxTokens + summaryThinkingRoom(provider.info.id, params.model),
 					signal: params.signal,
 					onToken: delta => { text += delta; },
 				}))?.truncated === true;
@@ -6170,8 +6368,8 @@ ${context.content}` }
 	 * know about it: `always` makes both the compact one (and sets `force`, which also
 	 * condenses the tool schemas), `never` offers no compact one to fall back to.
 	 */
-	private async systemPrompts(mode: ChatMode, inline = false, readTools = false, sessionId?: string): Promise<{ full: string; compact: string | undefined; force: boolean }> {
-		const base = await this.basePrompts(sessionId);
+	private async systemPrompts(mode: ChatMode, inline = false, readTools = false, sessionId?: string, budgetTokens?: number): Promise<{ full: string; compact: string | undefined; force: boolean }> {
+		const base = await this.basePrompts(sessionId, budgetTokens, mode === 'agent' || readTools);
 		const compact = this.buildSystemPrompt(mode, base.compact, inline, readTools, true);
 		const setting = this.compactPromptSetting();
 		if (setting === 'always') {
@@ -6604,6 +6802,7 @@ ${CHAT_APP_HTML}
 	<script nonce="${nonce}" src="${mediaUri('highlight.js')}"></script>
 	<script nonce="${nonce}" src="${mediaUri('glyphs.js')}"></script>
 	<script nonce="${nonce}" src="${mediaUri('toolGroups.js')}"></script>
+	<script nonce="${nonce}" src="${mediaUri('contextMeter.js')}"></script>
 	<script nonce="${nonce}" src="${mediaUri('markdown.js')}"></script>
 	<script nonce="${nonce}" src="${mediaUri('main.js')}"></script>
 </body>

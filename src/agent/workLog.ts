@@ -116,6 +116,15 @@ export class WorkLog {
 		}
 	}
 
+	/** Takes in a call of a sub-agent: its report tells what it did, but the files it changed are this run's. */
+	recordDelegate(raw: ToolCall, isError: boolean): void {
+		const call = normalizeToolCall(raw);
+		if (!isError && ['write_file', 'edit_file', 'edit_notebook'].includes(call.name) && typeof call.args.path === 'string' && call.args.path) {
+			this.changed.add(call.args.path);
+			this.verifiedSinceWrite = false;
+		}
+	}
+
 	/** Paths this run wrote or edited successfully, in the order first changed. */
 	changedFiles(): string[] {
 		return [...this.changed];

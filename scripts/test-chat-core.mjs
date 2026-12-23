@@ -206,7 +206,7 @@ test('steps, tool calls, errors and corrections are in the transcript, and Stop 
 
 	await app.ask('continue where you left off please', { mode: 'agent' });
 	const next = saidTo(model.seen.at(-1));
-	for (const known of [/postgres/, /wrote f1\.txt/, /Half of an ans/, /stopped this reply/]) { assert.match(next, known); }
+	for (const known of [/postgres/, /Wrote \d+ characters to f1\.txt/, /Half of an ans/, /stopped this reply/]) { assert.match(next, known); }
 	model.close();
 });
 
@@ -224,7 +224,77 @@ test('a run stopped before it said a word leaves its record on itself, not on th
 	await app.ask('go on with the task then', { mode: 'agent' });
 	const said = model.seen.at(-1).messages.filter(m => m.role !== 'system').map(m => String(m.content));
 	assert.ok(!/silent\.txt/.test(said.find(t => t.startsWith('First answer.'))), 'the earlier run keeps its own record');
-	assert.match(said.join('\n'), /wrote silent\.txt/);
+	assert.match(said.join('\n'), /Wrote \d+ characters to silent\.txt[^\n]*\n\[The user stopped this reply here\.\]/);
+	model.close();
+});
+
+test('the next message still has what the tools returned, in place and with every call answered', async () => {
+	const read = { tool: { name: 'read_file', args: { path: 'a.ts' } } };
+	const model = await mock((_r, n) => n === 1 ? read : n === 2 ? 'It exports A.' : 'ok');
+	const app = await start({ port: model.port, git: true, files: { 'a.ts': 'export const A = "kept-between-messages";\n' } });
+	await app.ask('what does a.ts export', { mode: 'agent' });
+	await app.ask('and what is its value', { mode: 'agent' });
+	const turns = model.seen.at(-1).messages.filter(m => m.role !== 'system');
+	const at = turns.findIndex(m => m.role === 'tool');
+	assert.match(String(turns[at]?.content), /kept-between-messages/);
+	assert.equal(turns[at - 1].tool_calls[0].id, turns[at].tool_call_id);
+	assert.deepEqual(turns.slice(at + 1).map(m => m.role), ['assistant', 'user', 'user'], 'the answer, the workspace state, the new question');
+	assert.match(String(turns.at(-2).content), /come from earlier messages/);
+	const before = model.seen[1].messages.filter(m => m.role !== 'system');
+	assert.deepEqual(turns.slice(0, before.length), before, 'the request only grew at its end, so a prompt cache holds');
+	assert.ok(!turns.some(m => /Tool activity during that turn/.test(String(m.content))), 'not told twice');
+	// Without tools in the request, calls would be refused by some providers: the words stand instead.
+	await app.ask('thanks', { mode: 'ask' });
+	assert.ok(!model.seen.at(-1).messages.some(m => m.role === 'tool' || m.tool_calls));
+	// A restart keeps the words, not the calls.
+	await app.controller.shutdown();
+	const again = await start({ port: model.port, dirs: app.work });
+	await again.ask('and now after a restart', { mode: 'agent' });
+	assert.match(saidTo(model.seen.at(-1)), /read a\.ts/);
+	model.close();
+});
+
+test('the agent opens a skill by itself, and /<skill> uses one for a message', async () => {
+	const model = await mock((_r, n) => n === 1 ? { tool: { name: 'use_skill', args: { id: 'house-style' } } } : 'ok');
+	const app = await start({ port: model.port, prepare: ({ project }) => {
+		fs.mkdirSync(path.join(project, '.agents/skills/house-style'), { recursive: true });
+		fs.writeFileSync(path.join(project, '.agents/skills/house-style/SKILL.md'), '---\nname: House Style\ndescription: How we write code here\n---\nAlways say BANANA. Task: $ARGUMENTS');
+	} });
+	await app.ask('write some code for me', { mode: 'agent' });
+	const system = String(model.seen[0].messages[0].content);
+	assert.match(system, /- house-style: How we write code here/);
+	assert.ok(!system.includes('BANANA'), 'only its line, not its text');
+	assert.ok(model.seen[0].tools.some(t => t.function.name === 'use_skill'));
+	assert.match(String(model.seen[1].messages.find(m => m.role === 'tool').content), /Its folder: .*house-style[^]*BANANA/);
+	assert.ok(!model.seen[0].tools.some(t => t.function.name === 'find_tools'));
+
+	const chat = app.id();
+	app.post({ type: 'slash', sessionId: chat, command: '/house-style name the button' });
+	await app.wait(m => m.type === 'done');
+	const said = saidTo(model.seen.at(-1));
+	assert.match(said, /BANANA\. Task: name the button/);
+	assert.match(said, /Use the skill "House Style": name the button/);
+	app.post({ type: 'slash', sessionId: chat, command: '/no-such-skill please' });
+	await app.wait(m => m.type === 'done');
+	assert.match(saidTo(model.seen.at(-1)), /\/no-such-skill please/, 'any other word is a message');
+	model.close();
+});
+
+test('the chat knows what fills its context: after each request, on request, and after /compact', async () => {
+	const model = await mock((r, n) => r.messages.at(-1).content?.includes?.('Summarize the conversation above') ? 'SUMMARY' : `Answer ${n} ${'long '.repeat(900)}`);
+	const app = await start({ port: model.port, files: { 'AGENTS.md': 'Use tabs.\n'.repeat(200) } });
+	const chat = app.id();
+	const command = async line => { app.post({ type: 'slash', sessionId: chat, command: line }); return app.wait(m => m.type === 'info' && /Context|Compacted/.test(m.message)); };
+	assert.match((await command('/context')).message, /Chat: 0\n/, 'before the first message too');
+	for (let i = 0; i < 6; i++) { await app.ask(`question number ${i} about it`); }
+	const { usage } = app.last('contextUsage');
+	assert.ok(usage.parts.rules > 400 && usage.parts.tools > 500 && usage.parts.chat > 5_000 && usage.used < usage.limit, JSON.stringify(usage));
+	assert.match((await command('/context')).message, /Rules, memory and skills: \d+/);
+	assert.match((await command('/compact')).message, /Compacted/);
+	assert.ok(app.last('contextUsage').usage.parts.chat < usage.parts.chat, 'the meter follows');
+	app.post({ type: 'createSession', activate: false });
+	const listed = await app.wait(m => m.type === 'sessions');
+	assert.equal(listed.sessions.find(s => s.id === chat).contextUsage.model, 'gpt-oss-120b', 'and is in every list of chats, so a reload has it');
 	model.close();
 });
 

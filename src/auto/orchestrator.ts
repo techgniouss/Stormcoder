@@ -3,15 +3,18 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import * as vscode from 'vscode';
 import { AgentCallbacks, AgentOptions, AgentRunner, RunResult } from '../agent/agentRunner';
 import { streamBudgeted } from '../agent/budgetedStream';
 import { contextTurn } from '../agent/context';
-import { contextWindowFor, requestBudgets } from '../agent/contextWindow';
+import type { RequestParts } from '../agent/contextUsage';
+import { compactionWindowFor, requestBudgets } from '../agent/contextWindow';
 import { Guardrails } from '../agent/guardrails';
 import { ToolApprover, asString, commandTextOf, normalizeToolCall } from '../agent/tools';
 import { McpToolset } from '../mcp/manager';
 import { modeDoctrine } from '../persona/prompts';
 import { TodoItem } from '../persona/todos';
+import type { Skill } from '../skills';
 import { ProviderRegistry } from '../providers/registry';
 import { isKeyFailure, withProviderResilience } from '../providers/resilience';
 import { ChatMessage, ChatProvider, ModelEntry, ToolCall, isAbortError, isTransientProviderError, modelSupportsTools } from '../providers/types';
@@ -50,6 +53,10 @@ export interface AutoRunParams {
 	readonly thinking?: boolean;
 	/** `stormcoder.persona.compactPrompt` is `always`: the implementer starts on the compact prompt and condensed schemas. */
 	readonly forceCompactPrompt?: boolean;
+	/** Told what each request of the implementer consists of; see `AgentOptions.onContext`. */
+	readonly onContext?: (assignment: RoleAssignment, parts: RequestParts) => void;
+	/** The skills the base prompt lists, for the planner and the implementer to open. */
+	readonly skills?: readonly Skill[];
 	readonly signal: AbortSignal;
 	/**
 	 * Drains course corrections the user typed while the run was in flight, so the
@@ -64,10 +71,20 @@ const BIG_WORK = /\b(refactor|migrat\w*|redesign|rewrite|architect\w*|overhaul|f
 /** Signs of several separate asks in one message. */
 const MULTI_ASK = /(^|\s)\d\s*[.)]\s|\b(and also|and then|also|then|after that|afterwards|as well as|plus|additionally|first|second|finally|next)\b|;/i;
 
-/** A message that asks about the code rather than asking for a change. */
-const QUESTION_START = /^(why|what|how|where|when|which|who|does|did|is|are|was|were|explain|tell me|show me|describe|summari[sz]e)\b/i;
-/** A polite request for a change, which is work even when phrased as a question. */
-const REQUEST_START = /^(please|can|could|would|will|should|do|go ahead|let's|lets)\b/i;
+/** A message that asks about the code rather than asking for a change, question mark or not. */
+const QUESTION_START = /^(why|what|how|who|does|did|explain|tell me|show me|describe|summari[sz]e)\b/i;
+/** A request for a change, which is work even when phrased as a question. */
+const REQUEST_START = /^(please|can|could|would|will|should|do|go ahead|let's|lets|how about|what about|why don't|why not|what if (?:we|you))\b/i;
+/** A change asked for on top of the question: "explain this and fix it", "why does it fail? fix it". */
+const CHANGE_TOO = /(?:\b(?:and|then|also|please|so)\s+|[?？؟.;,]\s*)(?:please\s+|then\s+)?(?:fix|change|update|add|remove|delete|rename|make|write|create|refactor|replace|implement|correct|clean up|move)\b/i;
+/** A question mark in any script, at the very end. */
+const ENDS_ASKING = /[?？؟⁇]["')\]」\s]*$/;
+/** Thanks and praise with nothing asked for. */
+const THANKS = /^(?:(?:ok(?:ay)?|great|perfect|awesome|cool|nice|wow)[,.! ]*)*(?:(?:many |big )?(?:thanks|thank you|thx|ty|cheers)|(?:great|nice|good|excellent) (?:work|job)|well done|gracias|merci|danke|obrigad[oa]|grazie|धन्यवाद|शुक्रिया|谢谢|ありがとう)/i;
+/** Words that ask for something more after the thanks. */
+const MORE_THAN_THANKS = /\b(now|next|but|also|please|can|could|then|add|fix|change|make|run|do|remove|update|write|create|rename|use|try|let's|continue|go)\b/i;
+/** A short answer that only makes sense against what the assistant just proposed. */
+const FOLLOWS_PROPOSAL = /\b(yes|yep|sure|ok|okay|proceed|go ahead|do (?:it|that|this|so|all|both)|sounds good|continue|implement (?:it|this|that)|the plan|your plan|option|as you (?:said|suggested|proposed)|step \d)\b/i;
 
 /** A letter from any script other than Latin (CJK, Devanagari, Cyrillic, Arabic, ...). */
 const NON_LATIN_LETTER = /(?![\p{Script=Latin}])\p{L}/u;
@@ -119,25 +136,40 @@ function looksLikePlan(text: string | undefined): boolean {
 
 /**
  * Whether a message only asks a question about the code (no change requested), so the
- * implementer should answer it rather than be pushed to do tool work.
+ * implementer should answer it rather than be handed a plan to carry out. Thanks count: there is
+ * nothing to do about them either.
  */
 export function isQuestionOnly(text: string): boolean {
 	const t = text.trim();
-	return t.length > 0 && !REQUEST_START.test(t) && (t.endsWith('?') || QUESTION_START.test(t));
+	if (!t) {
+		return false;
+	}
+	if (t.length < 80 && THANKS.test(t) && !MORE_THAN_THANKS.test(t)) {
+		return true;
+	}
+	if (REQUEST_START.test(t) || CHANGE_TOO.test(t)) {
+		return false;
+	}
+	// Over several lines an opening "what" may head anything; only a closing question mark settles it.
+	return ENDS_ASKING.test(t) || (!t.includes('\n') && QUESTION_START.test(t));
 }
 
 /**
- * Whether a request is small enough to skip the plan and review phases. An allow-list: simple
- * only when short, a single paragraph, free of multi-step or big-work wording, carrying no
- * attached context or images, and not answering a plan the assistant just put forward (a bare
- * "yes" or "do it" after a large plan must still plan and review). Anything else plans.
+ * Whether a request is small enough to skip the plan and review phases. A question always is,
+ * whatever is attached and whatever came before it: it is answered, not carried out. For a change
+ * this is an allow-list: simple only when short, a single paragraph, free of multi-step or big-work
+ * wording, carrying no attached context or images, and not answering a plan the assistant just put
+ * forward (a bare "yes" or "do it" after a large plan must still plan and review). Anything else plans.
  */
 export function isSimpleRequest(text: string, ctx: TriageContext = {}): boolean {
 	const t = text.trim();
+	if (isQuestionOnly(t)) {
+		return true;
+	}
 	if (!t || t.length > 200 || t.includes('\n')) {
 		return false;
 	}
-	if (ctx.hasContext || ctx.hasImages || looksLikePlan(ctx.previousAssistant)) {
+	if (ctx.hasContext || ctx.hasImages || ((t.length < 25 || FOLLOWS_PROPOSAL.test(t)) && looksLikePlan(ctx.previousAssistant))) {
 		return false;
 	}
 	// Language-independent signals first: they hold whatever language the request is in.
@@ -149,9 +181,6 @@ export function isSimpleRequest(text: string, ctx: TriageContext = {}): boolean 
 	// job costs an unplanned, unreviewed change).
 	if (!looksEnglish(t)) {
 		return false;
-	}
-	if (isQuestionOnly(t)) {
-		return true;
 	}
 	if (BIG_WORK.test(t) || MULTI_ASK.test(t)) {
 		return false;
@@ -248,6 +277,11 @@ export class AutoOrchestrator {
 	/** When this Auto run started, so each phase gets what is left rather than a fresh budget. */
 	private startedAt = Date.now();
 
+	/** See {@link AutoRunParams.skills}; set when the run starts. */
+	private skills: readonly Skill[] = [];
+	/** See {@link AutoRunParams.onContext}. */
+	private onContext: AutoRunParams['onContext'];
+
 	/** Whether this run already said it uses the compact prompt; once covers every phase. */
 	private compactNoted = false;
 
@@ -270,9 +304,15 @@ export class AutoOrchestrator {
 		return Math.max(60_000, this.maxRunMs - (Date.now() - this.startedAt));
 	}
 
-	/** The run-length options every runner in this pipeline shares. */
-	private runLimits(): { maxRunMs: number; traceTiming: boolean } {
-		return { maxRunMs: this.remainingRunMs(), traceTiming: this.traceTiming };
+	/** `stormcoder.agent.maxContextTokens`, which bounds every phase here as it does a named model's run. */
+	private pinnedTokens(): number | undefined {
+		const pinned = vscode.workspace.getConfiguration('stormcoder').get<number>('agent.maxContextTokens');
+		return typeof pinned === 'number' && pinned > 0 ? pinned : undefined;
+	}
+
+	/** The options every runner in this pipeline shares. */
+	private runLimits(): Pick<AgentOptions, 'maxRunMs' | 'traceTiming' | 'skills'> {
+		return { maxRunMs: this.remainingRunMs(), traceTiming: this.traceTiming, skills: this.skills };
 	}
 
 	/**
@@ -283,6 +323,7 @@ export class AutoOrchestrator {
 		return requestBudgets({
 			model: assignment.model,
 			maxOutputTokens: maxTokens,
+			override: this.pinnedTokens(),
 			entries: this.catalog?.(assignment.providerId),
 			stated: provider.rateLimit?.(assignment.model)?.requestCeiling,
 		});
@@ -299,11 +340,12 @@ export class AutoOrchestrator {
 		const budgets = requestBudgets({
 			model: assignment.model,
 			maxOutputTokens: maxTokens,
+			override: this.pinnedTokens(),
 			entries,
 			stated: provider.rateLimit?.(assignment.model)?.requestCeiling,
 		});
 		return {
-			contextWindow: contextWindowFor(assignment.model, entries),
+			contextWindow: compactionWindowFor(assignment.model, entries, this.pinnedTokens()),
 			maxContextTokens: budgets.contextBudget,
 			// Only when the request had to be split: the option also lowers the run's budget
 			// floor, which is right for a derived ceiling and wrong for a roomy window.
@@ -314,6 +356,8 @@ export class AutoOrchestrator {
 	async run(params: AutoRunParams, cb: AutoCallbacks): Promise<void> {
 		this.startedAt = Date.now();
 		this.forceCompactPrompt = !!params.forceCompactPrompt;
+		this.skills = params.skills ?? [];
+		this.onContext = params.onContext;
 		// One credential sweep for all three roles rather than one per role.
 		const memo: CredentialMemo = new Map();
 		// The planner and the implementer are both handed the conversation, so if it carries
@@ -338,7 +382,7 @@ export class AutoOrchestrator {
 			|| (this.router.isReviewEnabled() && (await this.router.resolveRoleCandidates('review', {}, memo))[0]?.source === 'configured');
 		if (!pinned && isSimpleRequest(lastUser, {
 			hasContext: !!params.contextText?.trim(),
-			hasImages: needs.vision,
+			hasImages: !!params.history.at(-1)?.images?.length,
 			previousAssistant,
 			historyLength: params.history.length,
 		})) {
@@ -350,7 +394,7 @@ export class AutoOrchestrator {
 				{ role: 'system', content: codeSystem(params.baseSystemPrompt, false, params.thinking, false) },
 				...ctxMessages,
 				...params.history,
-			], maxTokens, params.signal, cb, sink, params.steering, compactOf(params, (base, compact) => codeSystem(base, compact, params.thinking, false)), !question);
+			], maxTokens, params.signal, cb, sink, params.steering, compactOf(params, (base, compact) => codeSystem(base, compact, params.thinking, false)));
 			return;
 		}
 
@@ -488,7 +532,7 @@ ${sink.narration.slice(-3).join('\n') || '(see the changes above)'}` },
 ${truncate(reviewText, 8000)}
 
 Check each one against the actual code. Fix the ones that are real using your tools, ignore any that are wrong and say why, then re-run the project's build or tests.` },
-		], maxTokens, params.signal, cb, sink, params.steering, compactOf(params, (base, compact) => codeSystem(base, compact, params.thinking)), true, FIX_ROUND_MAX_STEPS);
+		], maxTokens, params.signal, cb, sink, params.steering, compactOf(params, (base, compact) => codeSystem(base, compact, params.thinking)), FIX_ROUND_MAX_STEPS);
 	}
 
 	/** Request budget in tokens of a role's first candidate, for sizing the review brief. */
@@ -564,6 +608,10 @@ Check each one against the actual code. Fix the ones that are real using your to
 				if (outcome.failure) {
 					failure = outcome.failure;
 					failedProviders.add(a.providerId);
+				}
+				if (outcome.reason === 'limit') {
+					// It explored for as long as it may. Another model would explore as long again from nothing.
+					break;
 				}
 			} catch (err) {
 				if (signal.aborted || isAbortError(err)) {
@@ -676,7 +724,6 @@ Check each one against the actual code. Fix the ones that are real using your to
 		sink: ChangeSink,
 		steering?: () => string[],
 		compactSystem?: string,
-		expectsWork = true,
 		maxSteps = this.maxSteps,
 	): Promise<void> {
 		let lastError: unknown;
@@ -698,13 +745,9 @@ Check each one against the actual code. Fix the ones that are real using your to
 				mcp: this.mcp,
 				guardrails: this.guardrails,
 				fastFailRateLimit: candidates.slice(i + 1).some(c => c.ready),
-				// This phase was handed a plan and told to carry it out, so "already done"
-				// with no tool call is worth one push-back — the reading that lets a chat
-				// turn end on its first reply must not also let the implementer opt out. A plain
-				// question is the exception: it is answered, not worked.
-				expectsWork,
 				...this.budgetFor(provider, a, maxTokens),
 				keepHead: seed.length,
+				onContext: parts => this.onContext?.(a, parts),
 				steering,
 				...this.runLimits(),
 				...this.keyResilienceOptions(a.providerId, a.model),
@@ -799,8 +842,6 @@ Check each one against the actual code. Fix the ones that are real using your to
 				budget,
 				mcp: this.mcp,
 				guardrails: this.guardrails,
-				// One step of the same implementer — see runCode.
-				expectsWork: true,
 				...this.budgetFor(provider, a, maxTokens),
 				keepHead: stepSeed.length,
 				steering: params.steering,

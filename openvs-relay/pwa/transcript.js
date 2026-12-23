@@ -366,6 +366,7 @@ const TOOL_VERBS = {
 	command_output: ['Checking a command', 'Checked a command'],
 	read_output: ['Reading more output', 'Read more output'],
 	find_tools: ['Looking up tools', 'Looked up tools'],
+	use_skill: ['Opening a skill', 'Opened a skill'],
 	read_file: ['Reading', 'Read'],
 	write_file: ['Writing', 'Wrote'],
 	edit_file: ['Editing', 'Edited'],

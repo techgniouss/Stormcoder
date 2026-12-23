@@ -141,6 +141,13 @@ declare const StormPairing: {
 	};
 };
 
+declare const StormContextMeter: {
+	create(deps: { button: HTMLElement; popover: HTMLElement; onCompact: () => void; canCompact: () => boolean }): {
+		show(usage: any): void;
+	};
+	tokens(n: number): string;
+};
+
 declare const StormToolGroups: {
 	MIN_GROUP: number;
 	category(name: string): 'command' | 'edit' | 'read' | 'search' | 'other';

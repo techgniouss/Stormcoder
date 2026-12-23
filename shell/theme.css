@@ -278,6 +278,38 @@ details.thinking .thinking-body { margin: 8px 0 4px 10px; padding: 2px 0 2px 14p
 .composer-actions .icon-button { width: 30px; height: 30px; border-radius: 9px; color: var(--muted); display: grid; place-items: center; }
 .composer-actions .icon-button:hover { color: var(--text); background: var(--hover); }
 
+/* How full the chat's context is: a ring that stays grey until it matters, and what fills it on a click. */
+.composer-actions .context-meter { display: inline-flex; align-items: center; justify-content: center; gap: 5px; width: auto; min-width: 30px; padding: 0 7px; font: 500 var(--fs-small) var(--font); font-variant-numeric: tabular-nums; }
+.composer-actions .context-meter.hidden { display: none; }
+.context-meter svg { width: 16px; height: 16px; flex: none; transform: rotate(-90deg); }
+.context-meter circle { fill: none; stroke-width: 2; }
+.context-meter .meter-track { stroke: var(--control); }
+.context-meter .meter-fill { stroke: currentColor; transition: stroke-dashoffset var(--t-reveal) var(--ease-out); }
+.context-meter .meter-label:empty { display: none; }
+.composer-actions .context-meter.loud, .composer-actions .context-meter.loud:hover { background: var(--pill-warning-bg); color: var(--pill-warning-ink); }
+.composer-actions .context-meter[aria-expanded="true"]:not(.loud) { color: var(--text); background: var(--active-bg); }
+.context-popover {
+	position: absolute; right: max(20px, calc((100% - 840px) / 2)); bottom: calc(100% - 32px); z-index: 12; width: 300px; max-width: calc(100% - 24px); max-height: 60vh; overflow-y: auto; padding: 14px 16px;
+	background: var(--raised); border: 1px solid var(--border-strong); border-radius: 14px; box-shadow: var(--shadow-float); /* taste-skill-ignore: floating popover */
+	color: var(--text-2); font: 400 var(--fs-ui)/1.45 var(--font); outline: none;
+}
+.context-popover.hidden { display: none; }
+.meter-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; color: var(--text); font-variant-numeric: tabular-nums; }
+.meter-head strong { font-weight: 600; }
+.meter-bar { display: flex; gap: 2px; height: 6px; margin: 10px 0 12px; border-radius: var(--radius-control); overflow: hidden; background: var(--control); }
+.meter-part { min-width: 2px; background: var(--text-2); }
+.meter-dot { display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 2px; background: var(--text-2); }
+/* One hue in four strengths: these are parts of a whole, not states. The chat, the part that grows, is the strongest. */
+.meter-part.instructions, .meter-dot.instructions { opacity: .62; }
+.meter-part.rules, .meter-dot.rules { opacity: .42; }
+.meter-part.tools, .meter-dot.tools { opacity: .28; }
+.meter-part.chat, .meter-dot.chat { background: var(--text); }
+.meter-parts { display: grid; gap: 5px; margin: 0; }
+.meter-parts > div { display: flex; justify-content: space-between; gap: 12px; }
+.meter-parts dt, .meter-parts dd { margin: 0; }
+.meter-parts dd { color: var(--text); font-variant-numeric: tabular-nums; }
+.meter-note { margin: 12px 0; color: var(--muted); font-size: var(--fs-small); }
+
 /* Pickers: soft pills. */
 #modelSelect, #providerSelect, .mode-pill, .approval-pill {
 	height: 28px; border-radius: 9px; background-color: var(--panel); color: var(--text-2); border: 1px solid var(--border); font-weight: 500; font-size: 12px;

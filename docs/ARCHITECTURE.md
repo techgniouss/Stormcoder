@@ -82,6 +82,14 @@ Three parts of the built-in agent follow the approach of [DeepSeek Harness](http
 
 **MCP pictures.** `readCallResult` in `src/mcp/client.ts` accepts PNG, JPEG, WebP and GIF by their bytes, up to 5 MB of base64. They go in as a user turn after the tool results; at most six after one step, only the newest few stay in the conversation, and a provider that refuses them makes the run go on without pictures.
 
+## Context: what a request carries
+
+- Sizes are estimated at four characters a token and corrected per model by the prompt tokens the provider reports (`src/agent/tokenRatio.ts`, fed through `withUsage`). Budgets are in real tokens; whatever compares them with an estimate goes through `inEstimate`.
+- `src/session/toolReplay.ts` keeps the calls and results of a chat's earlier runs, in memory and bounded, and `replayTools` puts them back into the next request in place of the words the transcript has for them. Providers that cache prompts get all remembered runs, so the request only grows at its end; the others get the last run. Never without tools in the request, never a call without its result; another model gets no signed reasoning, another provider plain call ids. After a restart, an edit or a summary the transcript's work notes stand in, as before.
+- When a run is summarized, code (not the model) adds the files changed so far, the open checklist and the skills in use under the summary.
+- Skills (`src/skills.ts`) come from the app, the `stormcoder.skills` setting, `.stormcoder/skills`, `.agents/skills` and `.claude/skills` in the project (the last two only in a trusted folder) and the same folders in the user's home. The prompt lists the user's own skills in one line each and `use_skill` (`src/agent/skillTool.ts`) opens one, or a file inside its folder and nowhere else. `/<skill id> text` attaches a skill to one message; a switched-on skill is in every request, as before.
+- `contextUsage` messages feed the ring beside the message box (`media/contextMeter.js`); `/context` answers with the same figures. Its limit is the point where older turns are summarized.
+
 ## Memory
 
 `src/memory/projectMemory.ts` holds everything. A `MemoryStore` is a folder with `memory.md` (typed, dated one-line facts, `*` after the type marks a pin; written by the `remember` tool, the panel, `/memory add`, or by hand). A project's store (`<project>/.stormcoder`) also keeps `journal.jsonl` (one line per run that changed files: goal, files, whether a verification command passed afterwards, taken from `WorkLog`) and `proposals.json` (suggestions waiting for a yes or no). The user's own store lives under the app's data folder and is shared by every project. A legacy `.openvs/memory.md` is read, never written. Read-modify-writes are queued per folder so parallel chats cannot overwrite each other.

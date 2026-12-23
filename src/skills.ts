@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import * as os from 'os';
 import { projectFolders } from './projectFolders';
 import * as vscode from 'vscode';
 
@@ -12,7 +13,14 @@ export interface Skill {
 	readonly name: string;
 	readonly description: string;
 	readonly instructions: string;
-	readonly source: 'built-in' | 'settings' | 'file';
+	/** `file` is the open project's own; `user` a folder in the user's home, good for every project. */
+	readonly source: 'built-in' | 'settings' | 'file' | 'user';
+	/** Where a skill with files of its own lives (`<folder>/SKILL.md`), as a path on this computer. */
+	readonly folder?: string;
+	/** It asks not to be opened by the model itself, only by the user (`/<id>`). */
+	readonly manualOnly?: boolean;
+	/** From the project's `.claude/skills`, which the Claude Code engine may load by itself. */
+	readonly claude?: boolean;
 }
 
 /**
@@ -50,14 +58,19 @@ const BUILTIN_SKILLS: Array<{ id: string; name: string; description: string; fil
 
 /** Where workspace skills live. The pre-rename folder is still read (listed first, so `.stormcoder` wins on an id clash). */
 const SKILLS_DIRS = ['.openvs/skills', '.stormcoder/skills'];
+/**
+ * Where other agents keep theirs, in the same format: a skill written for one of them works here too.
+ * Before {@link SKILLS_DIRS}, so the user's choice for this app wins. The same places exist in the home folder.
+ */
+const SHARED_SKILLS_DIRS = ['.agents/skills', '.claude/skills'];
 
 /**
  * Resolves the available skills, merging built-ins (bundled `SKILL.md` content) with
- * user-defined ones from the `stormcoder.skills` setting and `.stormcoder/skills/*.md` files
- * (later sources win on id).
+ * user-defined ones from the `stormcoder.skills` setting, the skill folders in the user's home and
+ * the project's own (later sources win on id).
  */
 export class SkillRegistry {
-	constructor(private readonly extensionUri?: vscode.Uri) { }
+	constructor(private readonly extensionUri?: vscode.Uri, private readonly home: string = os.homedir()) { }
 
 	/** All skills, keyed by id with later sources overriding earlier ones. */
 	async list(): Promise<Skill[]> {
@@ -86,11 +99,20 @@ export class SkillRegistry {
 			}
 		}
 
+		if (this.home && vscode.Uri.file) {
+			const home = vscode.Uri.file(this.home);
+			for (const dir of [...SHARED_SKILLS_DIRS, '.stormcoder/skills']) {
+				for (const skill of await this.readSkillFiles(home, dir)) {
+					byId.set(skill.id, { ...skill, source: 'user' });
+				}
+			}
+		}
+
 		const root = projectFolders()?.[0]?.uri;
 		if (root) {
-			for (const dir of SKILLS_DIRS) {
+			for (const dir of [...(vscode.workspace.isTrusted ? SHARED_SKILLS_DIRS : []), ...SKILLS_DIRS]) {
 				for (const skill of await this.readSkillFiles(root, dir)) {
-					byId.set(skill.id, skill);
+					byId.set(skill.id, dir === '.claude/skills' ? { ...skill, claude: true } : skill);
 				}
 			}
 		}
@@ -144,7 +166,8 @@ export class SkillRegistry {
 			}
 			try {
 				const bytes = await vscode.workspace.fs.readFile(file);
-				skills.push(parseSkillMarkdown(id, new TextDecoder().decode(bytes)));
+				const folder = type === vscode.FileType.Directory ? vscode.Uri.joinPath(dir, name).fsPath : undefined;
+				skills.push({ ...parseSkillMarkdown(id, new TextDecoder().decode(bytes)), ...(folder ? { folder } : {}) });
 			} catch {
 				// ignore unreadable files, and directories without a SKILL.md
 			}
@@ -184,6 +207,7 @@ function parseSkillMarkdown(id: string, text: string): Skill {
 		description: meta?.fields.get('description') || (quote ? quote.replace(/^>\s+/, '').trim() : ''),
 		instructions: text.trim(),
 		source: 'file',
+		...(meta?.fields.get('disable-model-invocation') === 'true' ? { manualOnly: true } : {}),
 	};
 }
 
