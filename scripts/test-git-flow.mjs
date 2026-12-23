@@ -305,7 +305,7 @@ if (posix) {
 	sh(inner, 'init', '-q');
 	commitIn(inner, 'i.txt', 'i\n');
 	const nested = (await g.status(dir)).files.find(x => x.path.startsWith('nested'));
-	assert.equal(nested.submodule, true, 'a repository inside this one is marked');
+	assert.equal(nested.submodule, 'inside', 'a repository inside this one is marked');
 	await g.discard(dir, [nested.path]);
 	assert.ok(fs.existsSync(path.join(inner, 'i.txt')));
 

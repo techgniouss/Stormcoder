@@ -88,9 +88,11 @@
 	api.onViewMessage(({ view, message }) => {
 		if (message && message.type === 'sessions' && Array.isArray(message.sessions)) {
 			setBusy(message.sessions.some(x => x && x.streaming));
+			// The chat in front decides which folder the Changes view is about.
+			if (typeof message.activeSessionId === 'string') { StormChanges.setChat(message.activeSessionId); }
 		}
 		if (message && message.type === 'checkpoint' && Array.isArray(message.files)) {
-			StormChanges.noteAgentFiles(message.files);
+			StormChanges.noteAgentFiles(message.files, typeof message.sessionId === 'string' ? message.sessionId : undefined);
 			// An empty list means the run was undone; either way the files on disk just changed.
 			StormChanges.refresh();
 		}
@@ -209,6 +211,13 @@
 		StormChanges.setDocked(docked);
 		if (!docked) { panelOpen = false; }
 		if (current === 'changes' || panelOpen) { navigate('changes'); }
+	});
+	// Text the Changes view wrote for the chat (review comments, a request to resolve conflicts) goes into the message box, unsent.
+	window.addEventListener('changes-compose', e => {
+		const text = String((/** @type {CustomEvent} */ (e)).detail?.text || '');
+		if (!text) { return; }
+		if (!(canDock() && panelOpen)) { navigate('chat'); }
+		navFrame('chat', { compose: text });
 	});
 	// A window narrowed below the dock width falls back to the full-width view.
 	window.addEventListener('resize', () => { if (panelOpen && !canDock()) { panelOpen = false; navigate('changes'); } });

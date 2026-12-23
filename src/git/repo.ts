@@ -70,8 +70,12 @@ export interface RepoFile {
 	readonly stagedRemoved: number | null;
 	readonly unstagedAdded: number | null;
 	readonly unstagedRemoved: number | null;
-	/** A submodule, or another repository inside this one: git records only which commit it is on, so its files cannot be staged or discarded here. */
-	readonly submodule?: boolean;
+	/**
+	 * A submodule, or another repository inside this one. Git records only which commit it is on: `moved`
+	 * means another commit is checked out, which can be staged; `inside` means only its own files
+	 * changed, which can be neither staged nor discarded from here.
+	 */
+	readonly submodule?: 'moved' | 'inside';
 }
 
 /** A commit that exists only locally. */
@@ -501,13 +505,13 @@ export async function status(cwd: string, fileCap = FILE_CAP): Promise<RepoStatu
 				stagedRemoved: cs ? cs.d : null,
 				unstagedAdded: cu ? cu.a : null,
 				unstagedRemoved: cu ? cu.d : null,
-				...(fields[2]?.startsWith('S') ? { submodule: true } : {}),
+				...(fields[2]?.startsWith('S') ? { submodule: fields[2][1] === 'C' || index !== '.' ? 'moved' as const : 'inside' as const } : {}),
 			});
 		} else if (rec.startsWith('u ')) {
 			const file = rec.split(' ').slice(10).join(' ');
 			files.push({ path: file, status: 'C', staged: false, unstaged: true, untracked: false, conflict: true, added: null, removed: null, stagedAdded: null, stagedRemoved: null, unstagedAdded: null, unstagedRemoved: null });
 		} else if (rec.startsWith('? ')) {
-			files.push({ path: rec.slice(2), status: 'A', staged: false, unstaged: true, untracked: true, conflict: false, added: null, removed: null, stagedAdded: null, stagedRemoved: null, unstagedAdded: null, unstagedRemoved: null, ...(rec.endsWith('/') ? { submodule: true } : {}) });
+			files.push({ path: rec.slice(2), status: 'A', staged: false, unstaged: true, untracked: true, conflict: false, added: null, removed: null, stagedAdded: null, stagedRemoved: null, unstagedAdded: null, unstagedRemoved: null, ...(rec.endsWith('/') ? { submodule: 'inside' as const } : {}) });
 		}
 	}
 
