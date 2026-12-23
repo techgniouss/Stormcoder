@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -13,12 +13,16 @@ import * as path from 'path';
  *
  * What it will never do, whatever the caller asks: force-push, delete a branch or remote, or skip
  * hooks (`--no-verify`). Discarding a file's working-tree changes is possible only through
- * {@link discard}, which the UI reaches only after the user confirms. Paths are checked before
- * they reach git.
+ * {@link discard}, and replacing a conflicted file only through {@link resolveConflict}; the UI
+ * reaches both only after the user confirms. Paths are checked before they reach git.
  */
 
-/** How long one git command may run before it is killed. Push and pull talk to the network. */
+/** How long one ordinary git command may run before it is killed. Commit, push and pull have no limit: see {@link runLong}. */
 const TIMEOUT_MS = 120_000;
+/** Longest argument list handed to one git command, in characters. Windows allows 32,767 for the whole command line. */
+const ARGS_CHARS = 20_000;
+/** How long a background fetch may take before it is given up. */
+const FETCH_TIMEOUT_MS = 60_000;
 const MAX_BUFFER = 32 * 1024 * 1024;
 /** The largest diff or file handed to the UI; the rest is cut and flagged. */
 const TEXT_CAP = 400_000;
@@ -34,8 +38,12 @@ const DIFF_BUFFER = 8 * 1024 * 1024;
 export class GitError extends Error {
 	constructor(
 		message: string,
-		/** `rejected`: remote has newer commits. `identity`: no user.name/email. `hook`: a hook refused. `no-remote`/`detached`/`conflict`/`nothing`: preconditions. */
-		readonly kind: 'rejected' | 'identity' | 'hook' | 'no-remote' | 'detached' | 'conflict' | 'nothing' | 'path' | 'failed',
+		/**
+		 * `rejected`: remote has newer commits. `refused`: the server said no for another reason. `diverged`: both sides have commits.
+		 * `identity`: no user.name/email. `hook`: a hook refused. `markers`: conflict markers are still in the file.
+		 * `moved`: the call was made for another folder than the active one. `no-remote`/`detached`/`conflict`/`nothing`: preconditions.
+		 */
+		readonly kind: 'rejected' | 'refused' | 'diverged' | 'identity' | 'hook' | 'markers' | 'moved' | 'no-remote' | 'detached' | 'conflict' | 'nothing' | 'path' | 'failed',
 	) {
 		super(message);
 		this.name = 'GitError';
@@ -62,6 +70,8 @@ export interface RepoFile {
 	readonly stagedRemoved: number | null;
 	readonly unstagedAdded: number | null;
 	readonly unstagedRemoved: number | null;
+	/** A submodule, or another repository inside this one: git records only which commit it is on, so its files cannot be staged or discarded here. */
+	readonly submodule?: boolean;
 }
 
 /** A commit that exists only locally. */
@@ -92,6 +102,8 @@ export interface RepoStatus {
 	readonly isRepo: boolean;
 	/** True when the `git` command itself could not be run. */
 	readonly gitMissing?: boolean;
+	/** Git found a repository but refuses to read it; its own words, and the command that would allow it when git names one. */
+	readonly problem?: { readonly text: string; readonly fix?: string };
 	/** Repository root; every path below is relative to it. */
 	readonly root?: string;
 	readonly branch?: string;
@@ -100,6 +112,16 @@ export interface RepoStatus {
 	readonly ahead: number;
 	readonly behind: number;
 	readonly merging: boolean;
+	/** What git is in the middle of, waiting to be finished or abandoned. */
+	readonly operation?: RepoOperation;
+	/** The upstream is another branch's (`git switch -c x origin/main`) or is gone, so this branch itself is not published. */
+	readonly tracksOther?: boolean;
+	/** Where publishing this branch would send it (`origin/feature`), when it is not published yet and there is a remote. */
+	readonly pushTarget?: string;
+	/** When the remote was last asked for news, in ms since 1970. */
+	readonly fetchedAt?: number;
+	/** The message git prepared for the merge in progress. */
+	readonly suggestedMessage?: string;
 	readonly files: RepoFile[];
 	/** Files beyond the cap that are not in `files` (the count may be a lower bound when git's output was cut). */
 	readonly moreFiles: number;
@@ -116,10 +138,13 @@ export interface RepoStatus {
 	readonly prefix: string;
 }
 
+/** A multi-step git command that stopped halfway. */
+export type RepoOperation = 'merge' | 'rebase' | 'cherry-pick' | 'revert';
+
 /** One line of a parsed unified diff. */
 export interface DiffRow {
-	/** `h`unk header, `c`ontext, `a`dded, `d`eleted. */
-	readonly k: 'h' | 'c' | 'a' | 'd';
+	/** `h`unk header, `c`ontext, `a`dded, `d`eleted. In a conflicted file also `m`arker line, `o`ur side, `t`heir side. */
+	readonly k: 'h' | 'c' | 'a' | 'd' | 'm' | 'o' | 't';
 	readonly o?: number;
 	readonly n?: number;
 	readonly t: string;
@@ -134,6 +159,8 @@ export interface FileDiff {
 	readonly truncated: boolean;
 	/** Hunks can be staged or unstaged one by one (tracked, text, not cut short). */
 	readonly hunkable?: boolean;
+	/** Said above the rows, or instead of them. */
+	readonly note?: string;
 }
 
 /** A file's current text. */
@@ -155,27 +182,46 @@ interface RunOptions {
 	/** Let git read pathspec magic (`:(exclude)`, globs). Off by default. */
 	readonly glob?: boolean;
 	readonly maxBuffer?: number;
-	/** Stops the command (a cancelled push or pull). */
-	readonly signal?: AbortSignal;
+	/** `latin1` maps every byte to one character and back, for text that is handed to git again unread. */
+	readonly encoding?: 'utf8' | 'latin1';
+}
+
+/**
+ * Settings every call is made with. `core.fsmonitor` in a repository's own config names a program
+ * git runs on status and diff. A repository is content someone else may have written, so it is
+ * switched off for every call made here, read-only ones included.
+ */
+const BASE_CONFIG = ['-c', 'color.ui=false', '-c', 'core.fsmonitor=false'];
+
+/**
+ * The user's own display settings that would change what is parsed or applied here: names quoted and
+ * escaped, diffs without the `a/` and `b/` prefixes, submodules shown as logs, whitespace "fixed"
+ * while a hunk is staged.
+ */
+const PARSE_CONFIG = [
+	'-c', 'core.quotePath=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.srcPrefix=a/', '-c', 'diff.dstPrefix=b/',
+	'-c', 'diff.submodule=short', '-c', 'apply.whitespace=nowarn',
+];
+
+/** The environment git runs in. No prompts: a credential question would hang a window the user cannot see. */
+function gitEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+	return { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', ...extra };
 }
 
 /** Runs git and resolves with its output and exit code; rejects only when git cannot be started. */
 function run(args: string[], cwd: string, input?: string, timeout = TIMEOUT_MS, opts: RunOptions = {}): Promise<RunResult> {
 	return new Promise((resolve, reject) => {
-		// `core.fsmonitor` in a repository's own config names a program git runs on status and
-		// diff. A repository is content someone else may have written, so it is switched off for
-		// every call made here, read-only ones included.
+		const encoding = opts.encoding ?? 'utf8';
 		// `--literal-pathspecs`: a file name such as `app/[id]/page.tsx` or `*.log` is a name, never a
 		// pattern that would match (and stage or delete) other files. Only the stash call, which
 		// uses `:(exclude)` magic on purpose, turns it off.
-		const child = execFile('git', [...(opts.glob ? [] : ['--literal-pathspecs']), '-c', 'color.ui=false', '-c', 'core.fsmonitor=false', ...args], {
+		const child = execFile('git', [...(opts.glob ? [] : ['--literal-pathspecs']), ...BASE_CONFIG, ...PARSE_CONFIG, ...args], {
 			cwd,
 			maxBuffer: opts.maxBuffer ?? MAX_BUFFER,
 			windowsHide: true,
 			timeout,
-			// No prompts: a credential question would hang a window the user cannot see.
-			env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0' },
-			signal: opts.signal,
+			encoding,
+			env: gitEnv(),
 		}, (err, stdout, stderr) => {
 			if (err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
 				reject(err);
@@ -183,12 +229,115 @@ function run(args: string[], cwd: string, input?: string, timeout = TIMEOUT_MS, 
 			}
 			const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as unknown as { code: number }).code : 1) : 0;
 			const overflow = !!err && (err as NodeJS.ErrnoException).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-			resolve({ stdout: stdout ?? '', stderr: stderr ?? '', code, overflow });
+			const timedOut = !!err && !overflow && (err as { killed?: boolean }).killed === true;
+			resolve({ stdout: stdout ?? '', stderr: timedOut ? `git ${args[0]} was stopped after ${Math.round(timeout / 1000)} seconds.\n${stderr ?? ''}` : (stderr ?? ''), code, overflow });
 		});
+		// git can exit before it has read all of its input; that is reported by its exit code.
+		child.stdin?.on('error', () => undefined);
 		if (input !== undefined) {
-			child.stdin?.end(input);
+			child.stdin?.end(input, encoding);
 		}
 	});
+}
+
+/** Options for {@link runLong}. */
+interface LongOptions {
+	readonly input?: string;
+	/** Stops the command and everything it started. */
+	readonly signal?: AbortSignal;
+	readonly timeoutMs?: number;
+	readonly env?: NodeJS.ProcessEnv;
+}
+
+/** Most output kept from a long command; the end is what explains a failure. */
+const LONG_OUTPUT_CHARS = 200_000;
+
+/**
+ * Runs a git command that may take as long as it needs (a commit whose hooks run the tests, a large
+ * push) and can be cancelled together with every process it started. Hooks inherit what is passed
+ * here, so only {@link BASE_CONFIG} is: `--literal-pathspecs` would reach a hook's own
+ * `git diff -- '*.js'` through the environment and make it match nothing.
+ */
+function runLong(args: string[], cwd: string, opts: LongOptions = {}): Promise<RunResult> {
+	return new Promise((resolve, reject) => {
+		const child = spawn('git', [...BASE_CONFIG, ...args], {
+			cwd,
+			windowsHide: true,
+			// A process group of its own, so that a hook and its children can be stopped with git.
+			detached: process.platform !== 'win32',
+			env: gitEnv(opts.env),
+			stdio: ['pipe', 'pipe', 'pipe'],
+		});
+		let stdout = '';
+		let stderr = '';
+		let settled = false;
+		const kill = () => {
+			if (child.pid === undefined) {
+				return;
+			}
+			if (process.platform === 'win32') {
+				spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill());
+				return;
+			}
+			try {
+				process.kill(-child.pid, 'SIGTERM');
+			} catch {
+				child.kill();
+			}
+		};
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		if (opts.timeoutMs) {
+			timer = setTimeout(() => { stderr += `\ngit ${args[0]} was stopped after ${Math.round(opts.timeoutMs! / 1000)} seconds.`; kill(); }, opts.timeoutMs);
+		}
+		const finish = (code: number | null) => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			clearTimeout(timer);
+			opts.signal?.removeEventListener('abort', kill);
+			resolve({ stdout, stderr, code: code ?? 1, overflow: false });
+		};
+		child.stdout.setEncoding('utf8');
+		child.stderr.setEncoding('utf8');
+		child.stdout.on('data', (text: string) => { stdout = (stdout + text).slice(-LONG_OUTPUT_CHARS); });
+		child.stderr.on('data', (text: string) => { stderr = (stderr + text).slice(-LONG_OUTPUT_CHARS); });
+		child.stdin.on('error', () => undefined);
+		child.on('error', err => {
+			settled = true;
+			clearTimeout(timer);
+			reject(err);
+		});
+		child.on('close', finish);
+		// A program a hook left running can hold the pipes open; git itself is done.
+		child.on('exit', code => { setTimeout(() => finish(code), 2_000).unref(); });
+		if (opts.signal?.aborted) {
+			kill();
+		} else {
+			opts.signal?.addEventListener('abort', kill, { once: true });
+		}
+		child.stdin.end(opts.input ?? '');
+	});
+}
+
+/** Splits paths into groups that each fit on one command line. */
+function batches(paths: readonly string[]): string[][] {
+	const out: string[][] = [];
+	let cur: string[] = [];
+	let chars = 0;
+	for (const p of paths) {
+		if (cur.length && chars + p.length + 3 > ARGS_CHARS) {
+			out.push(cur);
+			cur = [];
+			chars = 0;
+		}
+		cur.push(p);
+		chars += p.length + 3;
+	}
+	if (cur.length) {
+		out.push(cur);
+	}
+	return out;
 }
 
 /** Runs git and returns stdout; throws a {@link GitError} carrying git's own words when it fails. */
@@ -200,10 +349,29 @@ async function ok(args: string[], cwd: string, input?: string, timeout?: number,
 	return r.stdout;
 }
 
-/** The repository root containing `cwd`, or undefined when it is not inside one. */
+/**
+ * The repository root containing `cwd`, or undefined when it is not inside one. A repository git
+ * refuses to read (it belongs to another user, its config is broken) is an error, not "none".
+ */
 async function repoRoot(cwd: string): Promise<string | undefined> {
 	const r = await run(['rev-parse', '--show-toplevel'], cwd);
-	return r.code === 0 ? path.resolve(r.stdout.trim()) : undefined;
+	if (r.code === 0) {
+		return path.resolve(r.stdout.trim());
+	}
+	const text = r.stderr.trim();
+	if (!text || /not a git repository|must be run in a work tree/i.test(text)) {
+		return undefined;
+	}
+	throw new GitError(text, 'failed');
+}
+
+/** The repository root for listing or reading files, where a repository git cannot read is just a folder. */
+async function readableRoot(cwd: string): Promise<string | undefined> {
+	try {
+		return await repoRoot(cwd);
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -251,17 +419,21 @@ export async function status(cwd: string, fileCap = FILE_CAP): Promise<RepoStatu
 	let root: string | undefined;
 	try {
 		root = await repoRoot(cwd);
-	} catch {
+	} catch (err) {
+		if (err instanceof GitError) {
+			const fix = /^\s*(git config --global --add safe\.directory .+)$/m.exec(err.message)?.[1];
+			return { ...empty, problem: { text: err.message.split(/\n\s*(?:To add an exception|\n)/)[0].trim(), fix } };
+		}
 		return { ...empty, gitMissing: true };
 	}
 	if (!root) {
 		return empty;
 	}
-	const [stRun, unstagedNum, stagedNum, merge, stashRaw] = await Promise.all([
+	const [stRun, unstagedNum, stagedNum, progress, stashRaw] = await Promise.all([
 		run(['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'], root),
 		run(['diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv'], root),
 		run(['diff', '--cached', '--numstat', '-z', '--no-ext-diff', '--no-textconv'], root),
-		run(['rev-parse', '-q', '--verify', 'MERGE_HEAD'], root),
+		readProgress(root),
 		run(['stash', 'list', '--format=%gd%x00%gs%x00%cr%x00%H'], root),
 	]);
 	// A status that ran past the buffer still has a usable beginning; only a real failure is an error.
@@ -285,6 +457,7 @@ export async function status(cwd: string, fileCap = FILE_CAP): Promise<RepoStatu
 	let upstream: string | undefined;
 	let ahead = 0;
 	let behind = 0;
+	let counted = false;
 	const files: RepoFile[] = [];
 	const records = st.split('\0');
 	for (let i = 0; i < records.length; i++) {
@@ -300,6 +473,7 @@ export async function status(cwd: string, fileCap = FILE_CAP): Promise<RepoStatu
 			upstream = rec.slice('# branch.upstream '.length);
 		} else if (rec.startsWith('# branch.ab ')) {
 			const m = /\+(\d+) -(\d+)/.exec(rec);
+			counted = true;
 			ahead = m ? Number(m[1]) : 0;
 			behind = m ? Number(m[2]) : 0;
 		} else if (rec.startsWith('1 ') || rec.startsWith('2 ')) {
@@ -327,17 +501,23 @@ export async function status(cwd: string, fileCap = FILE_CAP): Promise<RepoStatu
 				stagedRemoved: cs ? cs.d : null,
 				unstagedAdded: cu ? cu.a : null,
 				unstagedRemoved: cu ? cu.d : null,
+				...(fields[2]?.startsWith('S') ? { submodule: true } : {}),
 			});
 		} else if (rec.startsWith('u ')) {
 			const file = rec.split(' ').slice(10).join(' ');
 			files.push({ path: file, status: 'C', staged: false, unstaged: true, untracked: false, conflict: true, added: null, removed: null, stagedAdded: null, stagedRemoved: null, unstagedAdded: null, unstagedRemoved: null });
 		} else if (rec.startsWith('? ')) {
-			files.push({ path: rec.slice(2), status: 'A', staged: false, unstaged: true, untracked: true, conflict: false, added: null, removed: null, stagedAdded: null, stagedRemoved: null, unstagedAdded: null, unstagedRemoved: null });
+			files.push({ path: rec.slice(2), status: 'A', staged: false, unstaged: true, untracked: true, conflict: false, added: null, removed: null, stagedAdded: null, stagedRemoved: null, unstagedAdded: null, unstagedRemoved: null, ...(rec.endsWith('/') ? { submodule: true } : {}) });
 		}
 	}
 
-	const unpushed = await listUnpushed(root, upstream);
-	const canUndoCommit = unpushed.length > 0 && (await run(['rev-parse', '-q', '--verify', 'HEAD~1'], root)).code === 0 && merge.code !== 0;
+	// An upstream without counts is a branch the remote no longer has.
+	const gone = !!upstream && !counted;
+	const [unpushed, publish] = await Promise.all([listUnpushed(root, gone ? undefined : upstream), publishing(root, branch, upstream, gone)]);
+	const merging = progress.operation === 'merge';
+	// Only a commit with exactly one parent: taking back a merge would turn the other branch's work into
+	// the user's own staged changes, and the first commit has nothing to go back to.
+	const canUndoCommit = unpushed.length > 0 && !progress.operation && (await parentCount(root)) === 1;
 	let prefix = '';
 	try {
 		prefix = path.relative(fs.realpathSync(root), fs.realpathSync(cwd)).split(path.sep).join('/');
@@ -352,7 +532,65 @@ export async function status(cwd: string, fileCap = FILE_CAP): Promise<RepoStatu
 	const rank = (f: RepoFile): number => (f.conflict ? 0 : f.staged ? 1 : f.untracked ? 3 : 2);
 	const stagedTotal = files.filter(f => f.staged).length;
 	const shown = files.length > fileCap ? files.map((f, i) => ({ f, i })).sort((x, y) => rank(x.f) - rank(y.f) || x.i - y.i).map(x => x.f).slice(0, fileCap) : files;
-	return { isRepo: true, root, branch, detached, upstream, ahead, behind, merging: merge.code === 0, files: shown, moreFiles: files.length - shown.length + (stRun.overflow ? 1 : 0), moreFilesApprox: stRun.overflow, stagedTotal, unpushed, canUndoCommit, stashes: stashList.length, stashList, prefix: prefix.startsWith('..') ? '' : prefix };
+	return { isRepo: true, root, branch, detached, upstream, ahead, behind, merging, operation: progress.operation, ...publish, fetchedAt: progress.fetchedAt, suggestedMessage: merging ? progress.message : undefined, files: shown, moreFiles: files.length - shown.length + (stRun.overflow ? 1 : 0), moreFilesApprox: stRun.overflow, stagedTotal, unpushed, canUndoCommit, stashes: stashList.length, stashList, prefix: prefix.startsWith('..') ? '' : prefix };
+}
+
+/** What git is in the middle of, the message it prepared, and when it last fetched, read from its own files. */
+async function readProgress(root: string): Promise<{ operation?: RepoOperation; message?: string; fetchedAt?: number }> {
+	const names = ['MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'FETCH_HEAD', 'MERGE_MSG'];
+	const r = await run(['rev-parse', ...names.flatMap(name => ['--git-path', name])], root);
+	if (r.code !== 0) {
+		return {};
+	}
+	const [mergeHead, rebaseMerge, rebaseApply, cherryPick, revert, fetchHead, mergeMsg] = r.stdout.split('\n').map(line => path.resolve(root, line.trim()));
+	const operation: RepoOperation | undefined = fs.existsSync(rebaseMerge) || fs.existsSync(rebaseApply) ? 'rebase'
+		: fs.existsSync(mergeHead) ? 'merge'
+			: fs.existsSync(cherryPick) ? 'cherry-pick'
+				: fs.existsSync(revert) ? 'revert' : undefined;
+	let message: string | undefined;
+	let fetchedAt: number | undefined;
+	try {
+		if (operation === 'merge') {
+			message = fs.readFileSync(mergeMsg, 'utf8').split(/\r?\n/).filter(line => !line.startsWith('#')).join('\n').trim();
+		}
+	} catch {
+		message = undefined;
+	}
+	try {
+		fetchedAt = fs.statSync(fetchHead).mtimeMs;
+	} catch {
+		fetchedAt = undefined;
+	}
+	return { operation, message, fetchedAt };
+}
+
+/** How many parents the newest commit has; 0 for the first one or an empty repository. */
+async function parentCount(root: string): Promise<number> {
+	const r = await run(['rev-list', '--parents', '--max-count=1', 'HEAD'], root);
+	return r.code === 0 ? r.stdout.trim().split(' ').length - 1 : 0;
+}
+
+/** Whether the branch is really published under its own name, and where publishing would send it. */
+async function publishing(root: string, branch: string | undefined, upstream: string | undefined, gone: boolean): Promise<{ tracksOther?: boolean; pushTarget?: string }> {
+	if (!branch) {
+		return {};
+	}
+	let remote = '';
+	let tracksOther = false;
+	if (upstream) {
+		const r = await run(['for-each-ref', '--format=%(upstream:remotename)%00%(upstream:remoteref)', `refs/heads/${branch}`], root);
+		const [name = '', ref = ''] = r.stdout.trim().split('\0');
+		remote = name === '.' ? '' : name;
+		tracksOther = gone || (r.code === 0 && ref !== `refs/heads/${branch}`) || name === '.';
+		if (!tracksOther) {
+			return {};
+		}
+	}
+	if (!remote) {
+		const remotes = (await run(['remote'], root)).stdout.split('\n').filter(Boolean);
+		remote = remotes.includes('origin') ? 'origin' : remotes[0] ?? '';
+	}
+	return { tracksOther, pushTarget: remote ? `${remote}/${branch}` : undefined };
 }
 
 async function listUnpushed(root: string, upstream: string | undefined): Promise<RepoCommit[]> {
@@ -411,13 +649,21 @@ function isSymlink(abs: string): boolean {
 	}
 }
 
-/** The diff of one file: `staged` (index vs HEAD), `unstaged` (working tree vs index) or `untracked` (whole file as added). */
-export async function diff(cwd: string, rel: string, area: 'staged' | 'unstaged' | 'untracked'): Promise<FileDiff> {
+/**
+ * The diff of one file: `staged` (index vs HEAD), `unstaged` (working tree vs index), `untracked`
+ * (whole file as added) or `conflict` (the file with git's markers, each side marked). `from` is a
+ * staged rename's old name: without it the whole file would show as added.
+ */
+export async function diff(cwd: string, rel: string, area: 'staged' | 'unstaged' | 'untracked' | 'conflict', from?: string): Promise<FileDiff> {
 	const root = await repoRoot(cwd);
 	if (!root) {
 		throw new GitError('This folder is not a git repository.', 'failed');
 	}
 	const file = safeRelPath(rel);
+	if (area === 'conflict') {
+		return conflictView(root, file);
+	}
+	const old = area === 'staged' && from ? safeRelPath(from) : undefined;
 	const common = ['--no-color', '--no-ext-diff', '--no-textconv', '-U3'];
 	let r: RunResult;
 	if (area === 'untracked') {
@@ -432,14 +678,89 @@ export async function diff(cwd: string, rel: string, area: 'staged' | 'unstaged'
 		// `--no-index` exits 1 when the files differ, which is the normal case here.
 		r = await run(['diff', '--no-index', ...common, '--', process.platform === 'win32' ? 'NUL' : '/dev/null', file], root, undefined, undefined, { maxBuffer: DIFF_BUFFER });
 	} else {
-		r = await run(['diff', ...(area === 'staged' ? ['--cached'] : []), ...common, '--', file], root, undefined, undefined, { maxBuffer: DIFF_BUFFER });
+		r = await run(['diff', ...(area === 'staged' ? ['--cached'] : []), ...common, ...(old ? ['-M'] : []), '--', ...(old ? [old] : []), file], root, undefined, undefined, { maxBuffer: DIFF_BUFFER });
 	}
 	if (!r.overflow && r.code !== 0 && !(area === 'untracked' && r.code === 1)) {
 		throw new GitError(`${r.stderr}${r.stdout}`.trim() || 'git diff failed', 'failed');
 	}
 	const parsed = parseUnifiedDiff(r.stdout);
 	const truncated = parsed.truncated || r.overflow;
-	return { ...parsed, truncated, hunkable: area !== 'untracked' && !parsed.binary && !truncated && parsed.rows.length > 0 };
+	return { ...parsed, truncated, hunkable: area !== 'untracked' && !old && !parsed.binary && !truncated && parsed.rows.length > 0, ...(old && !parsed.rows.length ? { note: `Renamed from ${old}, with no other change.` } : {}) };
+}
+
+/** Which sides of a conflict still have the file: `ours` is the version being merged into, `theirs` the one coming in. */
+async function conflictSides(root: string, file: string): Promise<{ ours: boolean; theirs: boolean; any: boolean }> {
+	const out = await ok(['ls-files', '-u', '-z', '--', file], root);
+	const stages = out.split('\0').filter(Boolean).map(line => line.split('\t')[0].split(' ')[2]);
+	return { ours: stages.includes('2'), theirs: stages.includes('3'), any: stages.length > 0 };
+}
+
+/** A conflicted file as it is on disk, with the marker lines and each side told apart. */
+async function conflictView(root: string, file: string): Promise<FileDiff> {
+	const sides = await conflictSides(root, file);
+	const oneSided = sides.ours !== sides.theirs
+		? sides.ours ? 'The incoming side deleted this file; the current side changed it.' : sides.theirs ? 'The current side deleted this file; the incoming side changed it.' : 'Both sides removed or renamed this file.'
+		: undefined;
+	if (!fs.existsSync(path.join(root, file))) {
+		return { rows: [], binary: false, truncated: false, note: oneSided ?? 'This file is not on disk.' };
+	}
+	const { text, binary, truncated } = await fileText(root, file);
+	if (binary) {
+		return { rows: [], binary: true, truncated: false, note: oneSided };
+	}
+	const rows: DiffRow[] = [];
+	let side: 'c' | 'o' | 't' = 'c';
+	let markers = false;
+	const lines = text.split('\n');
+	if (lines[lines.length - 1] === '') {
+		lines.pop();
+	}
+	lines.forEach((line, i) => {
+		const n = i + 1;
+		if (/^(<{7}|\|{7}|>{7})( |\r?$)/.test(line) || (side !== 'c' && /^={7}\r?$/.test(line))) {
+			side = line[0] === '<' ? 'o' : line[0] === '=' ? 't' : 'c';
+			markers = true;
+			rows.push({ k: 'm', n, t: line });
+		} else {
+			rows.push({ k: side, n, t: line });
+		}
+	});
+	return { rows, binary: false, truncated, note: oneSided ?? (markers ? undefined : 'No conflict markers are left in this file. Mark it resolved when it looks right.') };
+}
+
+/** Whether git's conflict markers are still in a file. */
+async function hasMarkers(abs: string): Promise<boolean> {
+	try {
+		const text = await fs.promises.readFile(abs, 'latin1');
+		return /^<{7}( |\r?$)/m.test(text) && /^>{7}( |\r?$)/m.test(text);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Settles one conflicted file: `mark` accepts it as it is on disk (refused while conflict markers
+ * are still in it, unless `force`), `ours` and `theirs` replace it with that side's version, or
+ * remove it when that side had deleted it. The UI asks before the last two.
+ */
+export async function resolveConflict(cwd: string, rel: string, how: 'mark' | 'ours' | 'theirs', force = false): Promise<void> {
+	const root = await requireRoot(cwd);
+	const file = safeRelPath(rel);
+	const sides = await conflictSides(root, file);
+	if (!sides.any) {
+		throw new GitError('That file has no conflict any more.', 'nothing');
+	}
+	if (how === 'mark') {
+		if (!force && await hasMarkers(path.join(root, file))) {
+			throw new GitError('Conflict markers (<<<<<<<) are still in this file.', 'markers');
+		}
+		await ok(['add', '-A', '--', file], root);
+	} else if (sides[how]) {
+		await ok(['checkout', `--${how}`, '--', file], root);
+		await ok(['add', '-A', '--', file], root);
+	} else {
+		await ok(['rm', '-q', '-f', '--', file], root);
+	}
 }
 
 /** Splits a one-file diff into its header and its hunks, each kept as raw text so it can be re-applied. */
@@ -474,13 +795,15 @@ function splitHunks(text: string): { header: string; hunks: string[] } {
 export async function stageHunk(cwd: string, rel: string, area: 'staged' | 'unstaged', index: number, expectHeader: string): Promise<void> {
 	const root = await requireRoot(cwd);
 	const file = safeRelPath(rel);
-	const r = await run(['diff', ...(area === 'staged' ? ['--cached'] : []), '--no-color', '--no-ext-diff', '--no-textconv', '-U3', '--', file], root);
+	const r = await run(['diff', ...(area === 'staged' ? ['--cached'] : []), '--no-color', '--no-ext-diff', '--no-textconv', '-U3', '--', file], root, undefined, undefined, { encoding: 'latin1' });
 	const { header, hunks } = splitHunks(r.stdout);
 	const hunk = Number.isInteger(index) ? hunks[index] : undefined;
-	if (!hunk || hunk.split('\n')[0] !== expectHeader) {
+	// The patch is kept byte for byte (`latin1`), because a file in another encoding would otherwise be
+	// staged with its letters replaced. Only the header is decoded, to compare it with what was on screen.
+	if (!hunk || Buffer.from(hunk.split('\n')[0], 'latin1').toString('utf8') !== expectHeader) {
 		throw new GitError('That file changed since you opened it. Pick the hunk again.', 'nothing');
 	}
-	const a = await run(['apply', '--cached', '--recount', ...(area === 'staged' ? ['--reverse'] : []), '-'], root, header + hunk);
+	const a = await run(['apply', '--cached', '--recount', ...(area === 'staged' ? ['--reverse'] : []), '-'], root, header + hunk, undefined, { encoding: 'latin1' });
 	if (a.code !== 0) {
 		throw new GitError(`${a.stderr}${a.stdout}`.trim() || 'git apply failed', 'failed');
 	}
@@ -495,16 +818,30 @@ export async function discard(cwd: string, paths: string[]): Promise<void> {
 	const root = await requireRoot(cwd);
 	const st = await status(root, Infinity);
 	const known = new Map(st.files.map(f => [f.path, f]));
+	const fresh: string[] = [];
+	const tracked: string[] = [];
 	for (const p of paths.map(safeRelPath)) {
 		const f = known.get(p);
-		if (!f || f.conflict) {
+		if (!f || f.conflict || f.submodule) {
 			continue;
 		}
 		if (f.untracked) {
-			await ok(['clean', '-f', '-q', '--', p], root);
+			fresh.push(p);
 		} else if (f.unstaged) {
-			await ok(['restore', '--worktree', '--', p], root);
+			tracked.push(p);
 		}
+	}
+	// One failure (a file another program holds open) must not keep the rest from being discarded.
+	let failure: unknown;
+	for (const args of [...batches(tracked).map(group => ['restore', '--worktree', '--', ...group]), ...batches(fresh).map(group => ['clean', '-f', '-q', '--', ...group])]) {
+		try {
+			await ok(args, root);
+		} catch (err) {
+			failure ??= err;
+		}
+	}
+	if (failure) {
+		throw failure;
 	}
 }
 
@@ -565,12 +902,13 @@ export function parseMultiDiff(text: string): StashDiff {
 	}
 	const files: StashDiff['files'] = [];
 	for (const chunk of text.split(/^(?=diff --git )/m)) {
-		const m = /^diff --git a\/(.+?) b\/(.+)$/m.exec(chunk);
+		const m = /^diff --git (?:"a\/(?:[^"\\]|\\.)*"|a\/.+?) (?:"b\/((?:[^"\\]|\\.)*)"|b\/(.+))$/m.exec(chunk);
 		if (!m) {
 			continue;
 		}
 		const parsed = parseUnifiedDiff(chunk);
-		files.push({ path: m[2], rows: parsed.rows, binary: parsed.binary });
+		// A name with a quote, a tab or a backslash in it is quoted whatever `core.quotePath` says.
+		files.push({ path: m[2] ?? m[1].replace(/\\(["\\])/g, '$1').replace(/\\t/g, '\t').replace(/\\n/g, '\n'), rows: parsed.rows, binary: parsed.binary });
 	}
 	return { files, truncated };
 }
@@ -607,6 +945,20 @@ export async function stashDrop(cwd: string, ref: string): Promise<void> {
 	await ok(['stash', 'drop', await checkedStashRef(root, ref)], root);
 }
 
+/**
+ * The site behind a remote's host name: `ssh.github.com` (ssh over port 443) and the aliases people
+ * give a second account in their ssh config (`github-work`, `github.com-work`) are the site itself.
+ */
+function knownHost(host: string): string {
+	const name = host.toLowerCase();
+	for (const [site, word] of [['github.com', 'github'], ['gitlab.com', 'gitlab'], ['bitbucket.org', 'bitbucket']]) {
+		if (name === `ssh.${site}` || name === `altssh.${site}` || name.startsWith(`${site}-`) || (!name.includes('.') && new RegExp(`^${word}([-_]|$)`).test(name))) {
+			return site;
+		}
+	}
+	return name;
+}
+
 /** The page that opens a pull request (or merge request) for the current branch on its host. */
 export async function pullRequestUrl(cwd: string): Promise<string> {
 	const root = await requireRoot(cwd);
@@ -614,13 +966,14 @@ export async function pullRequestUrl(cwd: string): Promise<string> {
 	if (!st.branch) {
 		throw new GitError('Check out a branch first.', 'detached');
 	}
-	const remote = st.upstream ? st.upstream.split('/')[0] : 'origin';
+	const remote = (st.tracksOther ? st.pushTarget : st.upstream)?.split('/')[0] ?? 'origin';
 	const r = await run(['remote', 'get-url', remote], root);
-	const m = r.code === 0 ? /^(?:https?:\/\/(?:[^@/]+@)?|git@|ssh:\/\/git@)([^/:]+)[/:](.+?)(?:\.git)?\/?$/.exec(r.stdout.trim()) : null;
+	const m = r.code === 0 ? /^(?:https?:\/\/(?:[^@/]+@)?|git@|ssh:\/\/(?:[^@/]+@)?)([^/:]+)(?::\d+(?=\/))?[/:](.+?)(?:\.git)?\/?$/.exec(r.stdout.trim()) : null;
 	if (!m) {
 		throw new GitError('This repository has no remote to open a pull request on.', 'no-remote');
 	}
-	const [, host, repoPath] = m;
+	const [, rawHost, repoPath] = m;
+	const host = knownHost(rawHost);
 	const branch = encodeURIComponent(st.branch);
 	if (host === 'github.com') {
 		return `https://github.com/${repoPath}/compare/${branch}?expand=1`;
@@ -636,13 +989,18 @@ export async function pullRequestUrl(cwd: string): Promise<string> {
 
 /** The current text of a file in the project, for the Files tab. Refuses links, folders and anything outside the repository. */
 export async function fileText(cwd: string, rel: string): Promise<FileText> {
-	const root = (await repoRoot(cwd)) ?? path.resolve(cwd);
+	const root = (await readableRoot(cwd)) ?? path.resolve(cwd);
 	const file = safeRelPath(rel);
 	const abs = path.join(root, file);
 	if (isSymlink(abs)) {
 		throw new GitError('Links are not opened here.', 'path');
 	}
-	const real = fs.realpathSync(abs);
+	let real: string;
+	try {
+		real = fs.realpathSync(abs);
+	} catch {
+		throw new GitError('This file is not on disk any more.', 'path');
+	}
 	if (!real.startsWith(fs.realpathSync(root) + path.sep)) {
 		throw new GitError('Paths must be inside the project.', 'path');
 	}
@@ -667,12 +1025,7 @@ const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'out', '.stormcoder']
 
 /** Every file in the project (tracked and untracked, minus ignored ones), relative paths, capped. */
 export async function listFiles(cwd: string): Promise<{ files: string[]; truncated: boolean }> {
-	let root: string | undefined;
-	try {
-		root = await repoRoot(cwd);
-	} catch {
-		root = undefined;
-	}
+	const root = await readableRoot(cwd);
 	let files: string[];
 	if (root) {
 		const out = await ok(['ls-files', '-z', '--cached', '--others', '--exclude-standard'], root);
@@ -710,7 +1063,7 @@ export async function listFiles(cwd: string): Promise<{ files: string[]; truncat
  */
 export async function mentionFiles(cwd: string): Promise<{ files: string[]; changed: string[] }> {
 	const { files } = await listFiles(cwd);
-	const root = (await repoRoot(cwd)) ?? path.resolve(cwd);
+	const root = (await readableRoot(cwd)) ?? path.resolve(cwd);
 	const prefix = path.relative(root, path.resolve(cwd)).replace(/\\/g, '/');
 	const within = (list: readonly string[]): string[] => (prefix ? list.filter(f => f.startsWith(prefix + '/')).map(f => f.slice(prefix.length + 1)) : [...list]);
 	let changed: string[] = [];
@@ -727,7 +1080,24 @@ export async function stage(cwd: string, paths: string[]): Promise<void> {
 	const root = await requireRoot(cwd);
 	// An empty list must mean "nothing", never "everything": `git add -A --` alone stages the whole tree.
 	if (!paths.length) { return; }
-	await ok(['add', '-A', '--', ...paths.map(safeRelPath)], root);
+	for (const group of batches(paths.map(safeRelPath))) {
+		const args = ['add', '-A', '--'];
+		const r = await run([...args, ...group], root);
+		if (r.code === 0) {
+			continue;
+		}
+		const output = `${r.stderr}${r.stdout}`.trim();
+		if (!/did not match any files/i.test(output)) {
+			throw new GitError(output || 'git add failed', 'failed');
+		}
+		// git stages nothing at all when one path is gone (a temporary file, while an agent runs):
+		// leave out what is not there any more and stage the rest.
+		const now = new Set((await status(root, Infinity)).files.map(f => f.path));
+		const left = group.filter(p => now.has(p));
+		if (left.length) {
+			await ok([...args, ...left], root);
+		}
+	}
 }
 
 /** Takes the given paths out of the index; the working tree is untouched. */
@@ -735,7 +1105,9 @@ export async function unstage(cwd: string, paths: string[]): Promise<void> {
 	const root = await requireRoot(cwd);
 	// Likewise: a bare `git reset` unstages everything.
 	if (!paths.length) { return; }
-	await ok(['reset', '-q', '--', ...paths.map(safeRelPath)], root);
+	for (const group of batches(paths.map(safeRelPath))) {
+		await ok(['reset', '-q', '--', ...group], root);
+	}
 }
 
 async function requireRoot(cwd: string): Promise<string> {
@@ -746,27 +1118,27 @@ async function requireRoot(cwd: string): Promise<string> {
 	return root;
 }
 
-/** The push or pull in flight, so the view's Cancel can stop it. */
-let netAbort: AbortController | undefined;
+/** The commit, push or pull in flight, so the view's Cancel can stop it. */
+let longAbort: AbortController | undefined;
 
-/** Stops the push or pull that is running, if any. */
+/** Stops the commit, push or pull that is running, if any, with the hooks it started. */
 export function cancelNetwork(): void {
-	netAbort?.abort();
+	longAbort?.abort();
 }
 
-/** Runs a git command that talks to the remote, stoppable through {@link cancelNetwork}. */
-async function networkRun(args: string[], root: string): Promise<RunResult> {
+/** Runs a git command with no time limit, stoppable through {@link cancelNetwork}. */
+async function cancellableRun(args: string[], root: string, opts: Pick<LongOptions, 'input' | 'env'> = {}): Promise<RunResult> {
 	const controller = new AbortController();
-	netAbort = controller;
+	longAbort = controller;
 	try {
-		const r = await run(args, root, undefined, undefined, { signal: controller.signal });
-		if (controller.signal.aborted) {
+		const r = await runLong(args, root, { ...opts, signal: controller.signal });
+		if (controller.signal.aborted && r.code !== 0) {
 			throw new GitError('Cancelled.', 'nothing');
 		}
 		return r;
 	} finally {
-		if (netAbort === controller) {
-			netAbort = undefined;
+		if (longAbort === controller) {
+			longAbort = undefined;
 		}
 	}
 }
@@ -776,10 +1148,35 @@ function classify(output: string, fallback: GitError['kind']): GitError['kind'] 
 	if (/tell me who you are|empty ident name|unable to auto-detect email/i.test(output)) {
 		return 'identity';
 	}
-	if (/\[rejected\]|non-fast-forward|fetch first|failed to push some refs/i.test(output)) {
+	// `failed to push some refs` follows every failed push, so it says nothing about the reason.
+	if (/\[remote rejected\]/i.test(output)) {
+		return 'refused';
+	}
+	if (/non-fast-forward|fetch first|\[rejected\][^\n]*\(stale info\)/i.test(output)) {
 		return 'rejected';
 	}
 	return fallback;
+}
+
+/** Whether a failure is git's own and not a hook's, although the repository has hooks: signing, or a lock another git holds. */
+function notAHook(output: string): boolean {
+	return /failed to sign the data|gpg failed to sign|signing failed|index\.lock': File exists/i.test(output);
+}
+
+/** Git's words about a lock file, with what to do about it. */
+function explainLock(root: string, output: string): string {
+	const file = /'([^'\n]*\.lock)': File exists/.exec(output)?.[1];
+	if (!file) {
+		return output;
+	}
+	let age = '';
+	try {
+		const minutes = Math.floor((Date.now() - fs.statSync(path.resolve(root, file)).mtimeMs) / 60_000);
+		age = minutes >= 1 ? ` It is ${minutes} minute${minutes === 1 ? '' : 's'} old.` : '';
+	} catch {
+		return 'Another git command was using this repository. Try again.';
+	}
+	return `Another git command is using this repository, or one was stopped halfway.\nWait for it to finish and try again.${age} If no git command is running, delete this file: ${file}`;
 }
 
 /** Hooks that can veto or follow a commit or merge, and the ones that can stop a push. */
@@ -804,17 +1201,18 @@ export async function commit(cwd: string, message: string): Promise<{ hash: stri
 		throw new GitError('Write a commit message first.', 'nothing');
 	}
 	const st = await status(root);
-	if (st.merging && st.files.some(f => f.conflict)) {
+	if (st.files.some(f => f.conflict)) {
 		throw new GitError('Resolve the conflicts before committing.', 'conflict');
 	}
-	if (!st.stagedTotal) {
+	// A merge whose conflicts were all settled for the current side has nothing staged and still needs its commit.
+	if (!st.stagedTotal && !st.merging) {
 		throw new GitError('Nothing is staged.', 'nothing');
 	}
-	const r = await run(['commit', '-F', '-'], root, text + '\n');
+	const r = await cancellableRun(['commit', '-F', '-'], root, { input: text + '\n' });
 	if (r.code !== 0) {
 		const output = `${r.stderr}${r.stdout}`.trim();
 		const kind = classify(output, 'failed');
-		throw new GitError(output || 'git commit failed', kind === 'failed' && await hasHook(root, COMMIT_HOOKS) ? 'hook' : kind);
+		throw new GitError(explainLock(root, output) || 'git commit failed', kind === 'failed' && !notAHook(output) && await hasHook(root, COMMIT_HOOKS) ? 'hook' : kind);
 	}
 	return { hash: (await ok(['rev-parse', '--short', 'HEAD'], root)).trim() };
 }
@@ -831,52 +1229,125 @@ export async function push(cwd: string, publish: boolean): Promise<{ target: str
 	}
 	let args: string[];
 	let target: string;
-	if (st.upstream) {
+	if (st.upstream && !st.tracksOther) {
 		args = ['push'];
 		target = st.upstream;
 	} else if (publish) {
-		const remotes = (await ok(['remote'], root)).split('\n').filter(Boolean);
-		const remote = remotes.includes('origin') ? 'origin' : remotes[0];
-		if (!remote) {
+		if (!st.pushTarget) {
 			throw new GitError('This repository has no remote to push to.', 'no-remote');
 		}
-		args = ['push', '--set-upstream', remote, st.branch];
-		target = `${remote}/${st.branch}`;
+		target = st.pushTarget;
+		args = ['push', '--set-upstream', target.slice(0, -st.branch.length - 1), st.branch];
 	} else {
 		throw new GitError('This branch is not on a remote yet. Publish it first.', 'no-remote');
 	}
-	const r = await networkRun(args, root);
+	const r = await cancellableRun(args, root);
 	if (r.code !== 0) {
 		const output = `${r.stderr}${r.stdout}`.trim();
 		const kind = classify(output, 'failed');
-		throw new GitError(output || 'git push failed', kind === 'failed' && await hasHook(root, PUSH_HOOKS) ? 'hook' : kind);
+		if (kind === 'rejected') {
+			// A refused push does not say how far behind the branch is; asking the remote does. Best effort.
+			await fetchUpstream(root, true).catch(() => undefined);
+		}
+		if (kind === 'refused') {
+			const said = output.split('\n').filter(line => /^remote:/.test(line)).map(line => line.replace(/^remote:\s?/, '').trimEnd()).filter(line => line.trim());
+			const why = /\[remote rejected\][^\n]*\(([^)\n]*)\)/.exec(output)?.[1];
+			throw new GitError([...(why ? [`The server refused the push: ${why}`] : ['The server refused the push']), ...said].join('\n'), kind);
+		}
+		throw new GitError(output || 'git push failed', kind === 'failed' && !/could not read (username|password)|authentication failed|permission denied|could not resolve host|unable to access|could not read from remote/i.test(output) && await hasHook(root, PUSH_HOOKS) ? 'hook' : kind);
 	}
 	return { target };
 }
 
-/** Brings in the upstream's commits, only when that is a fast-forward (no merge commit, no rebase). */
-export async function pull(cwd: string): Promise<void> {
+/**
+ * Asks the branch's remote for news without touching any file or branch of the user's. In the
+ * `background` nothing may open a window or wait for an answer, so a remote that wants a sign-in
+ * simply fails.
+ */
+export async function fetchUpstream(cwd: string, background: boolean): Promise<void> {
 	const root = await requireRoot(cwd);
-	const r = await networkRun(['pull', '--ff-only'], root);
+	const env: NodeJS.ProcessEnv = {};
+	const quiet: string[] = [];
+	if (background) {
+		env.GCM_INTERACTIVE = 'never';
+		env.SSH_ASKPASS_REQUIRE = 'never';
+		env.SSH_ASKPASS = '';
+		quiet.push('-c', 'core.askPass=');
+		if (!process.env.GIT_SSH_COMMAND && !process.env.GIT_SSH && (await run(['config', '--get', 'core.sshCommand'], root)).code !== 0) {
+			env.GIT_SSH_COMMAND = 'ssh -oBatchMode=yes';
+		}
+	}
+	const r = background ? await runLong([...quiet, 'fetch', '--quiet'], root, { env, timeoutMs: FETCH_TIMEOUT_MS }) : await cancellableRun(['fetch'], root);
 	if (r.code !== 0) {
-		throw new GitError(`${r.stderr}${r.stdout}`.trim() || 'git pull failed', 'failed');
+		throw new GitError(`${r.stderr}${r.stdout}`.trim() || 'git fetch failed', 'failed');
 	}
 }
 
-/** Takes back the newest commit, keeping its changes staged. Only for a commit that is not pushed yet. */
-export async function undoCommit(cwd: string): Promise<void> {
+/**
+ * Brings in the upstream's commits. By default only when that is a fast-forward; when both sides
+ * have commits it fails with `diverged` and the user picks `merge` or `rebase`. A conflict leaves
+ * the merge or rebase in progress, to be resolved or abandoned.
+ */
+export async function pull(cwd: string, how: 'ff' | 'merge' | 'rebase' = 'ff'): Promise<void> {
+	const root = await requireRoot(cwd);
+	const args = how === 'merge' ? ['pull', '--no-rebase', '--ff', '--no-edit'] : how === 'rebase' ? ['pull', '--rebase'] : ['pull', '--ff-only'];
+	const r = await cancellableRun(args, root, { env: { GIT_EDITOR: 'true' } });
+	if (r.code === 0) {
+		return;
+	}
+	const output = `${r.stderr}${r.stdout}`.trim();
+	if (how === 'ff' && /not possible to fast-forward|diverging branches|divergent branches/i.test(output)) {
+		throw new GitError('Your branch and the remote both have new commits.', 'diverged');
+	}
+	if ((await status(root)).files.some(f => f.conflict)) {
+		throw new GitError(`The ${how === 'rebase' ? 'rebase' : 'merge'} stopped on conflicts. Resolve them below, or abort to go back to where you were.`, 'conflict');
+	}
+	throw new GitError(explainLock(root, output) || 'git pull failed', 'failed');
+}
+
+/**
+ * Takes back the newest commit, keeping its changes staged, and returns its message. Only for a
+ * commit that is not pushed yet, has one parent, and is not part of a rebase or merge in progress.
+ */
+export async function undoCommit(cwd: string): Promise<{ message: string }> {
 	const root = await requireRoot(cwd);
 	const st = await status(root);
 	if (!st.canUndoCommit) {
-		throw new GitError('The newest commit is already pushed or is the first one, so it cannot be undone here.', 'nothing');
+		throw new GitError(st.operation ? `Finish or abort the ${st.operation} first.` : 'The newest commit is already pushed, is a merge, or is the first one, so it cannot be undone here.', 'nothing');
 	}
+	const message = (await ok(['log', '-1', '--format=%B'], root)).trim();
 	await ok(['reset', '--soft', 'HEAD~1'], root);
+	return { message };
 }
 
-/** Abandons a merge in progress. */
-export async function abortMerge(cwd: string): Promise<void> {
+/** Carries on with a rebase, cherry-pick or revert once its conflicts are resolved. A merge is finished by committing it. */
+export async function continueOperation(cwd: string): Promise<void> {
 	const root = await requireRoot(cwd);
-	await ok(['merge', '--abort'], root);
+	const st = await status(root);
+	if (!st.operation || st.operation === 'merge') {
+		throw new GitError('There is nothing to continue.', 'nothing');
+	}
+	if (st.files.some(f => f.conflict)) {
+		throw new GitError('Resolve the conflicts first.', 'conflict');
+	}
+	// The prepared message is kept as it is: an editor would open where nobody can see it.
+	const r = await cancellableRun([st.operation, '--continue'], root, { env: { GIT_EDITOR: 'true' } });
+	if (r.code !== 0) {
+		if ((await status(root)).files.some(f => f.conflict)) {
+			throw new GitError(`The ${st.operation} stopped on the next conflict.`, 'conflict');
+		}
+		throw new GitError(`${r.stderr}${r.stdout}`.trim() || `git ${st.operation} --continue failed`, 'failed');
+	}
+}
+
+/** Abandons the merge, rebase, cherry-pick or revert in progress and goes back to where it started. The UI asks first. */
+export async function abortOperation(cwd: string): Promise<void> {
+	const root = await requireRoot(cwd);
+	const { operation } = await status(root);
+	if (!operation) {
+		throw new GitError('There is nothing to abort.', 'nothing');
+	}
+	await ok([operation, '--abort'], root);
 }
 
 /**
@@ -955,7 +1426,7 @@ export async function workingTreeSections(cwd: string, limits: WorkingTreeDiffLi
 	const sections: DiffSection[] = tracked.split(/(?<=\n)(?=diff --git )/)
 		.filter(chunk => chunk.startsWith('diff --git '))
 		.map(chunk => ({ key: chunk.slice(0, chunk.indexOf('\n') >= 0 ? chunk.indexOf('\n') : undefined), text: cap(chunk) }));
-	const fresh = (await ok(['ls-files', '--others', '--exclude-standard'], root, undefined, limits.timeoutMs)).split('\n').filter(Boolean);
+	const fresh = (await ok(['ls-files', '--others', '--exclude-standard', '-z'], root, undefined, limits.timeoutMs)).split('\0').filter(Boolean);
 	for (const rel of fresh.slice(0, limits.maxNewFiles)) {
 		const file = path.join(root, rel);
 		const outside = path.relative(root, file);
@@ -1011,8 +1482,11 @@ export async function workingTreeDiff(cwd: string, limits: WorkingTreeDiffLimits
 
 /** A chat's own checkout of the repository: where it is, and the branch it is on. */
 export interface Worktree {
+	/** The folder to work in: the opened folder's place inside the checkout, which is the checkout itself unless a subfolder is open. */
 	readonly path: string;
 	readonly branch: string;
+	/** What git said although the worktree was created (a `post-checkout` hook that failed). */
+	readonly note?: string;
 }
 
 /**
@@ -1031,7 +1505,8 @@ export function worktreeBranchName(title: string, id: string): string {
  * Creates a worktree of the repository containing `cwd` at `dir`, on a new branch `branch`
  * cut from the current `HEAD`. `dir` must not exist yet. Throws a {@link GitError} when
  * `cwd` is not in a repository, the repository has no commit to branch from, or the branch
- * already exists.
+ * already exists. When `cwd` is a subfolder of the repository, the returned path is that same
+ * subfolder of the worktree, so the chat sees the project it was started from and nothing above it.
  */
 export async function addWorktree(cwd: string, dir: string, branch: string): Promise<Worktree> {
 	const root = await repoRoot(cwd);
@@ -1048,13 +1523,61 @@ export async function addWorktree(cwd: string, dir: string, branch: string): Pro
 		throw new GitError('The worktree folder already exists.', 'path');
 	}
 	fs.mkdirSync(path.dirname(dir), { recursive: true });
-	await ok(['worktree', 'add', '-b', branch, dir, 'HEAD'], root);
-	return { path: path.resolve(dir), branch };
+	const prefix = (await ok(['rev-parse', '--show-prefix'], cwd)).replace(/\r?\n$/, '').replace(/\/$/, '');
+	// The app's data folder is already a long path on Windows; a deep repository inside it can pass the old limit.
+	const r = await run(['-c', 'core.longpaths=true', 'worktree', 'add', '-b', branch, dir, 'HEAD'], root);
+	let note: string | undefined;
+	if (r.code !== 0) {
+		const output = `${r.stderr}${r.stdout}`.trim() || 'git worktree failed';
+		// A failing `post-checkout` hook is reported after the checkout is complete: the worktree is there and usable.
+		const head = fs.existsSync(dir) ? await run(['symbolic-ref', '--short', 'HEAD'], dir) : undefined;
+		const complete = head?.code === 0 && head.stdout.trim() === branch && (await run(['diff', '--quiet', 'HEAD'], dir)).code === 0;
+		if (!complete) {
+			if (fs.existsSync(dir)) {
+				await run(['worktree', 'remove', dir], root);
+			}
+			await run(['worktree', 'prune'], root);
+			throw new GitError(output, 'failed');
+		}
+		note = output;
+	}
+	const folder = path.join(path.resolve(dir), ...prefix.split('/').filter(Boolean));
+	// The opened subfolder may hold nothing git tracks, and then is not in the checkout.
+	fs.mkdirSync(folder, { recursive: true });
+	return { path: folder, branch, ...(note ? { note } : {}) };
 }
 
-/** Whether a worktree has anything uncommitted: changed, staged or untracked files. */
+/**
+ * Whether removing a worktree would lose something: changed, staged or untracked files, or
+ * commits made on a detached `HEAD` that no branch, tag or remote holds.
+ */
 export async function worktreeDirty(dir: string): Promise<boolean> {
-	return (await ok(['status', '--porcelain', '--untracked-files=normal'], dir)).trim().length > 0;
+	if ((await ok(['status', '--porcelain', '--untracked-files=normal'], dir)).trim().length > 0) {
+		return true;
+	}
+	if ((await run(['symbolic-ref', '-q', 'HEAD'], dir)).code === 0) {
+		return false;
+	}
+	return (await ok(['rev-list', '--max-count=1', 'HEAD', '--not', '--branches', '--tags', '--remotes'], dir)).trim().length > 0;
+}
+
+/** The checkout `dir` belongs to, when it is one of this repository's linked worktrees; `dir` may be a subfolder, or one that is gone. */
+async function linkedWorktree(root: string, dir: string): Promise<string | undefined> {
+	let at = path.resolve(dir);
+	while (!fs.existsSync(at) && path.dirname(at) !== at) {
+		at = path.dirname(at);
+	}
+	const real = (p: string): string => {
+		try {
+			return fs.realpathSync.native(p);
+		} catch {
+			return path.resolve(p);
+		}
+	};
+	const top = await readableRoot(at);
+	const list = (await ok(['worktree', 'list', '--porcelain'], root)).split(/\r?\n/).filter(line => line.startsWith('worktree ')).map(line => line.slice('worktree '.length));
+	// The first entry is the repository's own folder, which is never removed.
+	return top && list.slice(1).some(p => real(p) === real(top)) ? top : undefined;
 }
 
 /**
@@ -1067,10 +1590,80 @@ export async function removeWorktree(cwd: string, dir: string): Promise<void> {
 	if (!root) {
 		throw new GitError('A worktree needs a git repository. This folder is not one.', 'failed');
 	}
-	if (fs.existsSync(dir)) {
-		await ok(['worktree', 'remove', dir], root);
+	const checkout = await linkedWorktree(root, dir);
+	if (checkout) {
+		await ok(['worktree', 'remove', checkout], root);
 	}
 	await run(['worktree', 'prune'], root);
+}
+
+/** What merging a worktree chat's branch into the project would do. */
+export interface WorktreeMerge {
+	/** The chat's branch, and the branch the project folder is on. */
+	readonly branch: string;
+	readonly into: string;
+	readonly commits: RepoCommit[];
+	/** The chat's folder has changes that are not committed, so they would not be part of the merge. */
+	readonly dirty: boolean;
+}
+
+/** Reads what {@link mergeWorktree} would merge. `project` and `dir` must be checkouts of the same repository. */
+export async function worktreeMergeInfo(project: string, dir: string): Promise<WorktreeMerge> {
+	const [root, checkout] = [await requireRoot(project), await requireRoot(dir)];
+	const common = async (at: string): Promise<string> => fs.realpathSync(path.resolve(at, (await ok(['rev-parse', '--git-common-dir'], at)).trim()));
+	if (await common(root) !== await common(checkout)) {
+		throw new GitError('This chat does not work in a worktree of the open project.', 'path');
+	}
+	const [into, from] = [await status(root), await status(checkout)];
+	if (!from.branch) {
+		throw new GitError('This chat\'s folder is not on a branch, so there is nothing to merge by name.', 'detached');
+	}
+	if (!into.branch) {
+		throw new GitError('The project folder is not on a branch. Check one out first.', 'detached');
+	}
+	if (into.operation || into.files.some(f => f.conflict)) {
+		throw new GitError(`The project folder is in the middle of a ${into.operation ?? 'merge'}. Finish or abort it first.`, 'conflict');
+	}
+	const log = await ok(['log', `refs/heads/${into.branch}..refs/heads/${from.branch}`, '--max-count=200', '--format=%h%x00%s'], root);
+	const commits = log.split('\n').filter(Boolean).map(line => { const [hash, subject] = line.split('\0'); return { hash, subject: subject ?? '' }; });
+	return { branch: from.branch, into: into.branch, commits, dirty: from.files.length > 0 };
+}
+
+/**
+ * Merges a worktree chat's branch into the branch the project folder is on. Only committed work is
+ * merged, and hooks run. On a conflict the merge is taken back at once, so the project is exactly as
+ * it was; git itself refuses to start when the user's uncommitted changes are in the way.
+ * `expectInto` is the branch the user was asked about: another one checked out since is refused.
+ */
+export async function mergeWorktree(project: string, dir: string, expectInto?: string): Promise<{ into: string; commits: number }> {
+	const info = await worktreeMergeInfo(project, dir);
+	if (expectInto !== undefined && info.into !== expectInto) {
+		throw new GitError(`The project folder is on ${info.into} now, not ${expectInto}. Nothing was merged.`, 'moved');
+	}
+	if (info.dirty) {
+		throw new GitError('Commit this chat\'s changes first. Only commits can be merged.', 'nothing');
+	}
+	if (!info.commits.length) {
+		throw new GitError(`${info.into} already has everything from ${info.branch}.`, 'nothing');
+	}
+	const root = await requireRoot(project);
+	const r = await runLong(['-c', 'merge.autoStash=false', 'merge', '--ff', '--no-edit', info.branch], root, { env: { GIT_EDITOR: 'true' } });
+	if (r.code === 0) {
+		return { into: info.into, commits: info.commits.length };
+	}
+	const output = `${r.stderr}${r.stdout}`.trim();
+	const after = await status(root);
+	const conflicts = after.files.filter(f => f.conflict).map(f => f.path);
+	if (after.merging) {
+		const undone = await run(['merge', '--abort'], root);
+		if (undone.code !== 0) {
+			throw new GitError(`The merge stopped and could not be taken back. The project folder is still in the middle of it.\n${undone.stderr.trim()}`, 'conflict');
+		}
+	}
+	if (conflicts.length) {
+		throw new GitError(`The merge was taken back, because ${conflicts.length === 1 ? 'a file conflicts' : `${conflicts.length} files conflict`} with ${info.into}. Your project is as it was.\n${conflicts.slice(0, 5).join('\n')}${conflicts.length > 5 ? `\nand ${conflicts.length - 5} more` : ''}\nAsk the agent in this chat to merge ${info.into} into its branch and resolve them, commit, then try again.`, 'conflict');
+	}
+	throw new GitError(explainLock(root, output) || 'git merge failed', 'failed');
 }
 
 // ---- The working tree's changes, one file at a time ------------------------------------------

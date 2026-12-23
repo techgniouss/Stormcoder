@@ -3733,9 +3733,11 @@ ${context.content}` }
 			return refuse('Chats in their own worktree are not available with the Claude Code engine yet.');
 		}
 		const created = this.sessionStore.createSession(true, mode);
+		let note: string | undefined;
 		try {
-			const worktree = await addWorktree(project, path.join(this.worktreeHome(project), created.id), worktreeBranchName('', created.id));
+			const { note: said, ...worktree } = await addWorktree(project, path.join(this.worktreeHome(project), created.id), worktreeBranchName('', created.id));
 			this.sessionStore.setWorktree(created.id, worktree);
+			note = said;
 		} catch (err) {
 			this.sessionStore.closeSession(created.id);
 			this.persistSessionState();
@@ -3748,6 +3750,10 @@ ${context.content}` }
 		this.postTranscript(created.id);
 		const worktree = this.sessionStore.getSession(created.id)?.worktree;
 		this.sessionPost(created.id)({ type: 'info', message: `This chat works in its own git worktree on branch ${worktree?.branch}. Its changes stay out of your project folder until you merge that branch.` });
+		if (note) {
+			// To the desktop alone: a hook's output can name folders on this machine.
+			this.bus.postTo(origin, { type: 'info', sessionId: created.id, message: `Git reported a problem while creating the worktree:\n${note.slice(0, 500)}` });
+		}
 	}
 
 	/**
@@ -3775,7 +3781,7 @@ ${context.content}` }
 		}
 		const close = 'Close and Keep the Folder';
 		const choice = await vscode.window.showWarningMessage(
-			`This chat's worktree has uncommitted changes on ${worktree.branch}. Closing the chat keeps the folder, so nothing is lost: ${worktree.path}`,
+			`This chat's worktree (${worktree.branch}) has uncommitted changes, or commits that no branch holds. Closing the chat keeps the folder, so nothing is lost: ${worktree.path}`,
 			{ modal: true }, close);
 		return choice === close ? 'keep' : 'cancel';
 	}
@@ -3850,8 +3856,8 @@ ${context.content}` }
 		for (const model of picked) {
 			const created = this.sessionStore.createSession(false, mode);
 			try {
-				const worktree = await addWorktree(project, path.join(this.worktreeHome(project), created.id), worktreeBranchName(model, created.id));
-				this.sessionStore.setWorktree(created.id, worktree);
+				const { path: folder, branch } = await addWorktree(project, path.join(this.worktreeHome(project), created.id), worktreeBranchName(model, created.id));
+				this.sessionStore.setWorktree(created.id, { path: folder, branch });
 			} catch (err) {
 				this.sessionStore.closeSession(created.id);
 				say(`Could not create a worktree for ${model}: ${err instanceof Error ? err.message : String(err)}`);
