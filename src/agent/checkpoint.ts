@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as vscode from 'vscode';
+import { lineStat } from './diffStat';
 
 /** One successful `write_file`/`edit_file`: the file, and its text either side of the write. */
 export interface FileWrite {
@@ -69,6 +70,11 @@ export class RunCheckpoint {
 	/** Every changed file's path, with "(new)" on the ones the run created. */
 	describe(): string[] {
 		return [...this.files.values()].map(f => f.before === undefined ? `${f.path} (new)` : f.path);
+	}
+
+	/** Each changed file with the lines the run added and removed in all, for the "Changed files" list. */
+	stats(): { path: string; created: boolean; added: number; removed: number }[] {
+		return [...this.files.values()].map(f => ({ path: f.path, created: f.before === undefined, ...lineStat(f.before ?? '', f.after) }));
 	}
 
 	/**

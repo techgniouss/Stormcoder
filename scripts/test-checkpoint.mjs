@@ -44,6 +44,12 @@ const uri = path => ({ path, toString: () => `file://${path}` });
 	cp.record({ uri: uri('d.ts'), path: 'd.ts', before: 'D0', after: 'D1' });
 	assert.deepStrictEqual(cp.describe(), ['a.ts', 'b.ts (new)', 'c.ts', 'd.ts']);
 
+	// What the "Changed files" list shows: the run's net effect per file, not each write's.
+	assert.deepStrictEqual(cp.stats().slice(0, 2), [
+		{ path: 'a.ts', created: false, added: 1, removed: 1 },
+		{ path: 'b.ts', created: true, added: 1, removed: 0 },
+	]);
+
 	const fs = memoryFs({ 'a.ts': 'A2', 'b.ts': 'B1', 'c.ts': 'C1 plus the user\'s own edit', 'd.ts': 'D1' });
 	fs.writeFile = (orig => async (u, b) => { if (u.path === 'd.ts') { throw new Error('read-only'); } return orig(u, b); })(fs.writeFile);
 	const report = await cp.restore(fs);

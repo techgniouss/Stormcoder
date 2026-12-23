@@ -84,7 +84,8 @@ export const REMOTE_ALLOWED: readonly string[] = [
  * not obviously safe belongs here, not in `REMOTE_ALLOWED`.
  *
  * Six entries are denied for reasons that are not obvious from the name alone:
- *  - `openExternal` would let a remote client open any URL on the developer's desktop.
+ *  - `openExternal` would let a remote client open any URL on the developer's desktop, and
+ *    `openFile` / `fileRefs` start its editor or probe which files the project has.
  *  - `setBaseUrl` and `setApproval` let a remote client *lower the security posture* (point a
  *    provider at an attacker-controlled endpoint, or turn off approval prompts) before doing
  *    anything else; that escalation path must not exist.
@@ -167,6 +168,8 @@ export const REMOTE_DENIED: readonly string[] = [
 	'mcpReconnect',
 	'mcpOpenConfig',
 	'openExternal',
+	'openFile',
+	'fileRefs',
 	'adopt',
 	'requestPairing',
 	'setRemoteEnabled',

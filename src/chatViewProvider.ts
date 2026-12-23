@@ -14,8 +14,9 @@ import { describeRestore, FileWrite, RunCheckpoint } from './agent/checkpoint';
 import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, shouldCompact } from './agent/compaction';
 import { contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
 import { contextWindowFor, requestBudgets } from './agent/contextWindow';
-import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, RunOrigin } from './agent/guardrails';
-import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, stopBackgroundCommands } from './agent/tools';
+import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, resolveWorkspacePath, RunOrigin } from './agent/guardrails';
+import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, renderDiff, stopBackgroundCommands } from './agent/tools';
+import { lineStat } from './agent/diffStat';
 import { AutoOrchestrator, describePinnedModelError, fallbackNote, isModelError, nextCandidate, reviewSystem } from './auto/orchestrator';
 import { EngineHost, buildTranscriptSeed, parseTarget, readEngineSetting } from './engine/engineHost';
 import type { EngineCallbacks } from './engine/claudeEngine';
@@ -238,6 +239,11 @@ interface WebviewToHost {
 	/** `mentionSearch`: what follows the `@`, and which request this answers. */
 	mentionQuery?: string;
 	mentionRequest?: number;
+	/** `fileRefs`: file names found in an answer. `openFile`: one of them, the line, and where to open it. */
+	paths?: string[];
+	path?: string;
+	line?: number;
+	where?: string;
 	/** `send`: project files named with `@`, read into the turn's attached context by the host. */
 	mentions?: string[];
 	provider?: string;
@@ -1488,8 +1494,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		}
 	}
 
+	/**
+	 * The diff of each file a run just wrote, by run and path, until the `toolEnd` of the call
+	 * that wrote it carries it to the transcript (see {@link takeWriteDiff}).
+	 */
+	private readonly writeDiffs = new Map<string, { diff: string; added: number; removed: number }>();
+
+	/**
+	 * What an edit call changed, for its row in the transcript; nothing for any other call. By
+	 * path, since a write is recorded without its call's id: two edits of one file never run at
+	 * the same time.
+	 */
+	private takeWriteDiff(runId: string, call: { args?: unknown }, isError: boolean): { diff?: string; added?: number; removed?: number } {
+		const args = (call.args ?? {}) as { path?: unknown; file_path?: unknown; notebook_path?: unknown };
+		const raw = args.path ?? args.file_path ?? args.notebook_path;
+		if (isError || typeof raw !== 'string') {
+			return {};
+		}
+		const key = `${runId}\n${resolveWorkspacePath(raw)?.display ?? raw}`;
+		const found = this.writeDiffs.get(key);
+		this.writeDiffs.delete(key);
+		return found ?? {};
+	}
+
 	/** Records a file write a run made, for `/undo`. Called by the run's {@link SessionApprover}. */
 	recordRunWrite(sessionId: string, runId: string, write: FileWrite): void {
+		const diff = renderDiff(write.before ?? '', write.after);
+		this.writeDiffs.set(`${runId}\n${write.path}`, {
+			// A new file has no old side, so not even the empty line an empty text counts as.
+			diff: write.before ? diff : diff.replace('\n-\n', '\n'),
+			...lineStat(write.before ?? '', write.after),
+		});
+		if (this.writeDiffs.size > 50) {
+			this.writeDiffs.delete(this.writeDiffs.keys().next().value as string);
+		}
 		const list = this.checkpoints.get(sessionId) ?? [];
 		let entry = list.find(c => c.runId === runId);
 		if (!entry) {
@@ -1527,7 +1565,62 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		// Draws the Undo button. `checkpointRunId`, not `runId`: clients drop a message whose
 		// `runId` belongs to a superseded run, and the "undone" reply below can arrive after
 		// a newer run in the tab has started.
-		post({ type: 'checkpoint', checkpointRunId: runId, files });
+		post({ type: 'checkpoint', checkpointRunId: runId, files, stats: entry.checkpoint.stats() });
+	}
+
+	/**
+	 * A path from an answer or a tool row as an existing file of the chat's own folder, or
+	 * undefined. The same resolution and workspace check the agent's file tools go through, so a
+	 * model cannot get anything outside the project opened by writing its path.
+	 */
+	private async projectFile(raw: string): Promise<{ uri: vscode.Uri; display: string } | undefined> {
+		const target = raw.length <= 1024 ? resolveWorkspacePath(raw) : undefined;
+		if (!target || !checkPath(target.root, target.relative, false, loadGuardrails()).ok) {
+			return undefined;
+		}
+		try {
+			// The real path too: a link inside the project can point out of it.
+			const [real, root] = await Promise.all([fs.promises.realpath(target.uri.fsPath), fs.promises.realpath(target.root.fsPath)]);
+			const inside = path.relative(root, real);
+			if (inside.startsWith('..') || path.isAbsolute(inside) || !(await fs.promises.stat(real)).isFile()) {
+				return undefined;
+			}
+			return { uri: target.uri, display: target.display };
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** Runs `task` in the folder a chat works in (its worktree, if it has one); not at all when that is gone. */
+	private async inChatFolder(sessionId: string | undefined, task: () => Promise<void>): Promise<void> {
+		const worktree = sessionId ? this.sessionStore.getSession(sessionId)?.worktree : undefined;
+		if (!worktree || fs.existsSync(worktree.path)) {
+			await this.inSessionFolder(sessionId, undefined, task);
+		}
+	}
+
+	/** Says which of the file names in an answer are files of the project, so those become links. */
+	private async handleFileRefs(message: WebviewToHost, origin: string): Promise<void> {
+		const asked = Array.isArray(message.paths) ? message.paths.filter(p => typeof p === 'string').slice(0, 200) : [];
+		await this.inChatFolder(message.sessionId, async () => {
+			const found = await Promise.all(asked.map(async raw => ({ path: raw, file: (await this.projectFile(raw))?.display })));
+			this.bus.postTo(origin, { type: 'fileRefs', sessionId: message.sessionId, files: found.filter(f => f.file) });
+		});
+	}
+
+	/** Opens a project file in the user's editor at a line, or shows it in its folder. */
+	private async handleOpenFile(message: WebviewToHost): Promise<void> {
+		await this.inChatFolder(message.sessionId, async () => {
+			const file = await this.projectFile(typeof message.path === 'string' ? message.path : '');
+			if (!file) {
+				void vscode.window.showWarningMessage('That file is not in the project any more.');
+				return;
+			}
+			const line = Number.isInteger(message.line) && (message.line as number) > 0 ? message.line : undefined;
+			if (!await vscode.env.openFile(file.uri, { line, reveal: message.where === 'folder' })) {
+				void vscode.window.showWarningMessage(`${file.display} could not be opened from here.`);
+			}
+		});
 	}
 
 	/**
@@ -2210,6 +2303,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				break;
 			case 'mentionSearch':
 				await this.handleMentionSearch(message, origin);
+				break;
+			case 'fileRefs':
+				await this.handleFileRefs(message, origin);
+				break;
+			case 'openFile':
+				await this.handleOpenFile(message);
 				break;
 			case 'attachContext':
 				await this.handleAttachContext();
@@ -3303,7 +3402,7 @@ ${context.content}` }
 					if (content.trim()) { finalText = content; this.recordAssistantTurn(sessionId, content); }
 				},
 				onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
-				onToolEnd: (call, result, isError, parentCallId) => post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId }),
+				onToolEnd: (call, result, isError, parentCallId) => post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) }),
 				onNote: text => post({ type: 'info', message: text }),
 				onTodos: items => post({ type: 'todos', items }),
 				onMcpStatus: servers => this.reportEngineMcp(sessionId, servers, post),
@@ -4447,7 +4546,7 @@ ${context.content}` }
 						onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
 						onToolEnd: (call, result, isError, parentCallId) => {
 							if (!parentCallId) { autoWorkLog.record(call, result, isError); }
-							post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId });
+							post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) });
 						},
 						note: text => post({ type: 'info', message: text }),
 						onTodos: items => post({ type: 'todos', items }),
@@ -4861,7 +4960,7 @@ ${context.content}` }
 			},
 			onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
 			onToolEnd: (call, result, isError, parentCallId) =>
-				{ if (!parentCallId) { workLog.record(call, result, isError); } post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId }); },
+				{ if (!parentCallId) { workLog.record(call, result, isError); } post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) }); },
 			onNote: text => post({ type: 'info', message: text }),
 		});
 		this.sessionStore.attachWorkNotes(sessionId, workLog.render());
@@ -4924,7 +5023,7 @@ ${context.content}` }
 				onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
 				onToolEnd: (call, result, isError, parentCallId) => {
 					if (!parentCallId) { workLog.record(call, result, isError); }
-					post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId });
+					post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) });
 				},
 				onNote: text => post({ type: 'info', message: text }),
 				onTodos: items => post({ type: 'todos', items }),

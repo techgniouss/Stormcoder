@@ -95,10 +95,10 @@ const StormPrompts = loadPrompts();
  * `deepStrictEqual` against literals written here despite being identical in content.
  * The real `postMessage` structured-clones them anyway, so this matches production.
  */
-function harness() {
+function harness(deps = {}) {
 	const container = new El('main');
 	const posted = [];
-	const api = StormPrompts.create({ container, post: m => posted.push(JSON.parse(JSON.stringify(m))) });
+	const api = StormPrompts.create({ container, guardMs: 0, post: m => posted.push(JSON.parse(JSON.stringify(m))), ...deps });
 	return { container, posted, api, card: () => container.children[container.children.length - 1] };
 }
 
@@ -319,7 +319,7 @@ const askRequest = {
 	let focused = 0;
 	const container = new El('main');
 	const posted = [];
-	const api = StormPrompts.create({ container, post: m => posted.push(JSON.parse(JSON.stringify(m))), focusComposer: () => { focused++; } });
+	const api = StormPrompts.create({ container, guardMs: 0, post: m => posted.push(JSON.parse(JSON.stringify(m))), focusComposer: () => { focused++; } });
 	api.render({ ...approvalRequest });
 	const card = container.children[0];
 	assert.strictEqual(card.getAttribute('role'), 'alertdialog');
@@ -340,6 +340,99 @@ const askRequest = {
 	assert.strictEqual(a.getAttribute('aria-pressed'), 'true');
 	ask.findAll('prompt-btn').find(x => x.getAttribute('data-act') === 'send').fire('click');
 	assert.deepStrictEqual(posted[posted.length - 1].response.answers, ['Patch it', 'Rewrite it']);
+}
+
+// 13. A card never takes the keyboard from someone who is typing, and never puts focus on a
+// button that would answer it: "don't run that" used to approve at its first space.
+for (const request of [approvalRequest, askRequest]) {
+	for (const free of [false, true]) {
+		const focused = [];
+		const proto = El.prototype;
+		proto.focus = function () { focused.push(this); };
+		const h = harness({ mayTakeFocus: () => free });
+		h.api.render({ ...request });
+		delete proto.focus;
+		assert.deepStrictEqual(focused.map(n => n === h.card()), free ? [true] : [], `${request.type}: ${free ? 'the card itself, not a button' : 'focus stays where it was'}`);
+	}
+}
+
+// 14. A card ignores every way of answering it for its first half second, then works.
+{
+	let clock = 1000;
+	const timers = [];
+	const h = harness({ guardMs: undefined, now: () => clock, later: (fn, ms) => timers.push({ fn, at: clock + ms }) });
+	h.api.render({ ...approvalRequest });
+	const allow = h.card().findAll('prompt-btn')[0];
+	assert.strictEqual(allow.disabled, true, 'the buttons say they are not ready');
+	allow.fire('click');
+	h.card().find('prompt-feedback').fire('keydown', { key: 'Enter' });
+	assert.strictEqual(h.api.key('s1', 'allow'), true, 'the key is swallowed');
+	clock += 499;
+	allow.fire('click');
+	assert.deepStrictEqual(h.posted, [], 'nothing was answered in the first 500 ms');
+	clock += 1;
+	for (const t of timers) { assert.ok(t.at <= clock); t.fn(); }
+	assert.strictEqual(allow.disabled, false);
+	allow.fire('click');
+	assert.strictEqual(h.posted.length, 1);
+
+	h.api.render({ ...askRequest });
+	h.card().findAll('prompt-option')[0].fire('click');
+	assert.strictEqual(h.posted.length, 1, 'a question waits as well');
+	clock += 500;
+	h.card().findAll('prompt-option')[0].fire('click');
+	assert.strictEqual(h.posted.length, 2);
+}
+
+// 15. The card's own keys answer the approval of the chat on screen, one card at a time.
+{
+	const h = harness();
+	assert.strictEqual(h.api.key('s1', 'deny'), false, 'no card: Esc is free to mean something else');
+	h.api.track({ ...approvalRequest, id: 'elsewhere', sessionId: 's2' });
+	h.api.render({ ...askRequest });
+	assert.strictEqual(h.api.key('s1', 'allow'), false, 'a question has no allow');
+	assert.ok(h.api.waiting('s2') && h.api.waiting('s1') && !h.api.waiting('s3'));
+	h.api.render({ ...approvalRequest });
+	h.api.render({ ...approvalRequest, id: 'p2' });
+	assert.strictEqual(h.api.key('s1', 'deny'), true);
+	assert.deepStrictEqual(h.posted.map(p => [p.promptId, p.response.approved]), [['p1', false]]);
+	assert.strictEqual(h.api.key('s1', 'allow'), true);
+	assert.deepStrictEqual(h.posted.map(p => [p.promptId, p.response.approved]), [['p1', false], ['p2', true]]);
+}
+
+// 16. A diff is coloured line by line, a long one says how much more there is, and a cut
+// preview of a new file says it was cut.
+{
+	const h = harness();
+	h.api.render({ ...approvalRequest });
+	assert.deepStrictEqual(h.card().findAll('diff-line').map(l => [...l.classList._all][1]), ['diff-hunk', 'diff-del', 'diff-add']);
+
+	const long = Array.from({ length: 60 }, (_, i) => `+line ${i}`).concat('… [12 more diff line(s)]').join('\n');
+	h.api.render({ ...approvalRequest, id: 'p2', preview: long });
+	const card = h.card();
+	assert.strictEqual(card.findAll('diff-line').length, 40);
+	const more = card.find('diff-more');
+	assert.strictEqual(more.textContent, 'Show all 61 lines');
+	more.fire('click');
+	assert.strictEqual(card.find('prompt-preview').textContent, long, 'the whole preview, in order');
+	assert.strictEqual(card.findAll('diff-note').length, 1, 'the host\'s own cut stands out');
+
+	h.api.render({ ...approvalRequest, id: 'p3', previewLanguage: '', preview: 'x'.repeat(4000) });
+	assert.ok(h.card().find('diff-cut'), 'a cut new file says so');
+	h.api.render({ ...approvalRequest, id: 'p4', previewLanguage: '', preview: 'x'.repeat(3999) });
+	assert.ok(!h.card().find('diff-cut'));
+}
+
+// 17. The record of an answered card names the command that ran, and keeps the diff.
+{
+	const h = harness();
+	h.api.render({ ...approvalRequest, title: 'Run a command?', detail: 'In C:\\proj (timeout 300s).', preview: 'npm test', previewLanguage: 'shell' });
+	assert.strictEqual(h.card().getAttribute('aria-label'), 'Run a command? npm test');
+	h.card().findAll('prompt-btn')[0].fire('click');
+	assert.strictEqual(h.card().find('prompt-resolved-command').textContent, 'npm test');
+	h.api.render({ ...approvalRequest, id: 'p2' });
+	h.card().findAll('prompt-btn')[2].fire('click');
+	assert.strictEqual(h.card().find('prompt-record').find('prompt-preview').textContent, approvalRequest.preview);
 }
 
 console.log('test-prompt-cards: all assertions passed');

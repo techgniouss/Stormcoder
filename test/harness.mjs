@@ -35,6 +35,11 @@ export async function startMock(reply, { chunkDelay = 0 } = {}) {
 			seen.push(json);
 			const out = await reply(json);
 			const send = (delta, finish) => res.write(`data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason: finish ?? null }] })}\n\n`);
+			// `{ status: 400, error: '…' }` is a provider that refuses the request.
+			if (out && out.status) {
+				res.writeHead(out.status, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: out.error || 'refused' } }));
+				return;
+			}
 			res.writeHead(200, { 'content-type': 'text/event-stream' });
 			if (typeof out === 'string') {
 				// Streamed in small pieces so the UI's incremental rendering is exercised.

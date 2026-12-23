@@ -16,6 +16,7 @@ import { readJsonFile, writeJsonFile } from '../host/env';
 import { createSecretCodec, keychainAvailable } from './secrets';
 import { prepareViewHtml } from './viewHtml';
 import { buildMenu } from './menu';
+import { openLocalFile } from './openFile';
 import { UpdateService, UpdaterBackend } from '../host/updater';
 import * as extension from '../src/extension';
 
@@ -368,6 +369,7 @@ if (!app.requestSingleInstanceLock()) {
 			codec: createSecretCodec({ userDataDir, safeStorage, useKeychain, log: (level, ...parts) => logMain(level, ...parts) }),
 			send: (channel, payload) => { if (window && !window.isDestroyed()) { window.webContents.send(channel, payload); } },
 			openExternal: async url => { await shell.openExternal(url); return true; },
+			openFile: openLocalFile,
 			readClipboard: async () => clipboard.readText(),
 			writeClipboard: async text => clipboard.writeText(text),
 			trashItem: file => shell.trashItem(file),
