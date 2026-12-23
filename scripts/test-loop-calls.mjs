@@ -181,5 +181,20 @@ for (const [closing, requests] of [
 	assert.strictEqual(log.render(), '', 'a finished one is not worth telling');
 }
 
+// 9. A hook does not see the app's provider keys either, and `make` is suggested by target only.
+{
+	const { runHooks } = require('../out/agent/hooks.js');
+	const { detectVerificationCommands } = require('../out/agent/tools.js');
+	write('hook.js', "console.log('key ' + (process.env.OPENAI_API_KEY ?? 'unset')); process.exit(2);");
+	process.env.OPENAI_API_KEY = 'sk-1';
+	const out = await runHooks([{ event: 'PreToolUse', command: 'node hook.js' }], 'PreToolUse', { tool: 'x' }, ws);
+	delete process.env.OPENAI_API_KEY;
+	assert.match(out.feedback, /key unset/);
+
+	const make = async text => { write('Makefile', text); return (await detectVerificationCommands()).map(c => c.command).filter(c => c.startsWith('make')); };
+	assert.deepStrictEqual(await make('install:\n\tcp a b\n'), []);
+	assert.deepStrictEqual(await make('install:\n\tcp a b\ntest: build\n\tgo test\n'), ['make test']);
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('test-loop-calls: all assertions passed');
