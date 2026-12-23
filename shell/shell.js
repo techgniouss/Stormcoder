@@ -952,7 +952,7 @@
 
 	// ------------------------------------------------------------------ updates
 
-	/** @type {{ status: string, current: string, version?: string, percent?: number, releaseUrl?: string, error?: string, manual: boolean, seq: number }} */
+	/** @type {{ status: string, why?: string, current: string, version?: string, percent?: number, releaseUrl?: string, error?: string, manual: boolean, seq: number }} */
 	let update = { status: 'idle', current: '', manual: false, seq: 0 };
 	const announced = new Set();
 
@@ -985,6 +985,7 @@
 		const v = update.version || '';
 		const items = [];
 		if (update.status === 'ready') { items.push({ label: 'Restart and install ' + v, icon: IC.refresh, onSelect: () => api.command('app.installUpdate') }); }
+		if (update.status === 'available' && update.why !== 'unsupported') { items.push({ label: 'Try the update again', icon: IC.refresh, onSelect: () => api.command('app.checkUpdates') }); }
 		if (update.status === 'available') { items.push({ label: 'Download ' + v + ' from GitHub', icon: IC.link, onSelect: () => api.command('app.openRelease') }); }
 		if (update.status === 'downloading') { items.push({ label: 'Downloading in the background\u2026', disabled: true, onSelect: () => undefined }); }
 		if (update.status === 'checking') { items.push({ label: 'Checking for updates…', disabled: true, onSelect: () => undefined }); }
@@ -1002,8 +1003,15 @@
 			void toast({ level: 'info', text: 'Stormcoder ' + v + ' is ready to install.', actions: ['Restart to update', 'Later'] })
 				.then(choice => { if (choice === 'Restart to update') { void api.command('app.installUpdate'); } });
 		} else if (update.status === 'available' && update.manual && once('available:' + v + ':' + update.seq)) {
-			void toast({ level: 'info', text: 'Stormcoder ' + v + ' is available. This install cannot update itself, so download it from GitHub.', actions: ['Open release page', 'Later'] })
-				.then(choice => { if (choice === 'Open release page') { void api.command('app.openRelease'); } });
+			const retry = update.why === 'unsupported' ? [] : ['Try again'];
+			const why = update.why === 'download' ? 'could not be downloaded. Try again, or get it from GitHub.'
+				: update.why === 'install' ? 'could not be installed. Try again, or get it from GitHub.'
+					: 'is available. This install cannot update itself, so download it from GitHub.';
+			void toast({ level: retry.length ? 'warn' : 'info', text: 'Stormcoder ' + v + ' ' + why, actions: [...retry, 'Open release page', 'Later'] })
+				.then(choice => {
+					if (choice === 'Open release page') { void api.command('app.openRelease'); }
+					if (choice === 'Try again') { void api.command('app.checkUpdates'); }
+				});
 		} else if (update.manual && update.status === 'uptodate') {
 			void toast({ level: 'info', text: 'You are on the latest version (' + update.current + ').', actions: [] });
 		} else if (update.manual && update.status === 'error') {
