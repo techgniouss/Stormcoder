@@ -10,7 +10,7 @@ import { stripThinking, stripThinkingTags, visibleText } from '../persona/thinki
 import { TodoItem, UPDATE_TODOS_TOOL, parseTodoUpdate } from '../persona/todos';
 import { isKeyFailure } from '../providers/resilience';
 import { MALFORMED_ARGS, extractTextToolCalls } from '../providers/toolCalls';
-import { AgentStep, CONTINUE_PROMPT, ChatImage, ChatProvider, ChatMessage, ToolCall, ToolSpec, endsInRepeatLoop, isAbortError, isFirstByteTimeout, isTransientProviderError, modelSupportsVision } from '../providers/types';
+import { AgentStep, CONTINUE_PROMPT, ChatImage, ChatProvider, ChatMessage, ToolCall, ToolSpec, MAX_RATE_LIMIT_WAIT_MS, endsInRepeatLoop, isAbortError, isFirstByteTimeout, isTransientProviderError, modelSupportsVision } from '../providers/types';
 import { budgetsForCeiling } from './contextWindow';
 import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, compactionThreshold, shouldCompact } from './compaction';
 import { capToolOutput, compactToolSpecs, elidedToolCallIds, estimateMessagesTokens, estimateTokens, estimateToolsTokens, isContextLengthError, needsCompactPrompt, parseTokenLimit, pruneToolOutput, trimMessages, withSystemPrompt } from './context';
@@ -1019,7 +1019,9 @@ export class AgentRunner {
 				// recover on their own, so those still end the run at once.
 				const waitableRateLimit = !this.fastFailRateLimit && isKeyFailure(message) && !/\bhttp (401|402|403)\b/i.test(message)
 					&& /\bhttp 429\b|rate limited|overloaded|rate_limit_exceeded/i.test(message)
-					&& !/per day|daily|monthly|weekly|insufficient_quota|credit balance|usage_limit_reached/i.test(message);
+					&& !/per day|daily|monthly|weekly|insufficient_quota|credit balance|usage_limit_reached/i.test(message)
+					// Longer than the transport itself would wait is a spent quota, not a busy moment.
+					&& Number(/try again in ~?(\d+)s/i.exec(message)?.[1] ?? 0) * 1_000 <= MAX_RATE_LIMIT_WAIT_MS;
 				if (firstByteTimeout || (isKeyFailure(message) && this.onKeyFailure && !waitableRateLimit) || (!isTransientProviderError(message) && !waitableRateLimit) || stepRetries >= MAX_STEP_RETRIES) {
 					// Ending with a result rather than throwing keeps everything the run
 					// accomplished on screen and says plainly why it stopped.
@@ -1151,6 +1153,7 @@ export class AgentRunner {
 					// teach a weak model to emit the same garbage as its own call on every later step.
 					toolCalls: result.toolCalls.map(neutraliseMalformedArgs),
 					thinkingBlocks: result.thinkingBlocks,
+					reasoning: result.reasoning,
 				});
 				// The turn arrived, so any earlier empty replies were a transient blip.
 				emptyRounds = 0;
