@@ -48,9 +48,33 @@ const fullPath = process.env.PATH;
 const withRipgrep = !!vs.workspace.findTextInFiles;
 const plain = { caseSensitive: false, context: 0, filesOnly: false };
 
+const DEFAULT = { protectedPaths: ['.git', '.env', '.ssh'], deniedCommands: [], allowedCommands: [] };
+
 for (const engine of withRipgrep ? ['scan', 'ripgrep'] : ['scan']) {
 	process.env.PATH = engine === 'scan' ? '/nonexistent' : fullPath;
 	assert.strictEqual(!!vs.workspace.findTextInFiles, engine === 'ripgrep');
+
+	// 0. Private files behind a link, of a folder or their own: what counts is where it leads.
+	write('kept/.ssh/config', 'Host hunter2\n');
+	write('kept/open/notes.md', 'hunter2 in the open\n');
+	write('.env', 'TOKEN=hunter2\n');
+	let links = true;
+	try {
+		fs.symlinkSync(path.join(ws, 'kept', '.ssh'), path.join(ws, 'conf'), 'junction');
+		fs.symlinkSync(path.join(ws, 'kept', 'open'), path.join(ws, 'open'), 'junction');
+		fs.symlinkSync(path.join(ws, '.env'), path.join(ws, 'notes.txt'));
+	} catch { links = false; }
+	if (links) {
+		const strict = { ...DEFAULT, approval: 'auto-edits' };
+		const find = async (args, allowed) => (await tools.executeTool({ id: '1', name: 'search_files', args: { query: 'hunter2', ...args } }, { ...approver, allowedBefore: s => s === allowed }, strict)).result;
+		for (const args of [{ path: 'conf' }, { path: 'conf', isRegex: true }, { path: 'conf', context: 1 }, { path: 'conf/config' }, { glob: 'conf/**' }, { path: 'notes.txt' }, { glob: '*.txt' }, { path: 'conf', filesOnly: true }]) {
+			assert.ok(!/Host hunter2|TOKEN/.test(await find(args)), `${engine} ${JSON.stringify(args)}`);
+		}
+		assert.match(await find({ path: 'conf' }), /private files are not searched: conf\/config/);
+		assert.match(await find({ path: 'open' }), /open\/notes\.md:1: hunter2 in the open/);
+		assert.match(await find({ path: 'conf' }, 'read_private:kept/.ssh/config'), /Host hunter2/);
+	}
+	for (const name of ['conf', 'open', 'notes.txt', '.env', 'kept']) { fs.rmSync(path.join(ws, name), { recursive: true, force: true }); }
 
 	// 1. Globs the way ripgrep and other agents take them.
 	const all = ['src/a.ts', 'src/app/[id]/page.tsx', 'src/app/i/page.tsx', 'src/deep/b.tsx'];

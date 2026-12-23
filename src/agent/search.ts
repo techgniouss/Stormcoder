@@ -3,6 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import * as fs from 'fs';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { Worker } from 'worker_threads';
 import { isAbortError } from '../providers/types';
@@ -60,6 +62,32 @@ export interface SearchOptions {
 	readonly filesOnly: boolean;
 	/** Files (by project-relative path) whose lines may not be shown. */
 	readonly withheld?: (rel: string) => boolean;
+}
+
+/**
+ * Whether the lines of a file may not be shown because a link leads to a private one: the file
+ * itself, or a folder on the way to it. Asked only of files that have something to show.
+ */
+function withheldByLink(withheld: SearchOptions['withheld']): (found: WorkspacePath) => boolean {
+	const folders = new Map<string, string>();
+	const real = (folder: string): string => {
+		if (!folders.has(folder)) {
+			folders.set(folder, fs.realpathSync.native(folder));
+		}
+		return folders.get(folder)!;
+	};
+	return found => {
+		if (!withheld || found.uri.scheme !== 'file') {
+			return false;
+		}
+		try {
+			const file = found.uri.fsPath;
+			const at = fs.lstatSync(file).isSymbolicLink() ? fs.realpathSync.native(file) : path.join(real(path.dirname(file)), path.basename(file));
+			return withheld(path.relative(real(found.root.fsPath), at).split(path.sep).join('/'));
+		} catch {
+			return true; // it was there a moment ago, and where it leads is not known
+		}
+	};
 }
 
 /** Names the private files a search left out, so their absence is not read as "no match there". */
@@ -301,6 +329,8 @@ async function viaRipgrep(query: string, isRegex: boolean, where: { include: vsc
 	}
 	const report = new Report(opts);
 	const left = new Set<string>();
+	const linked = withheldByLink(opts.withheld);
+	const checked = new Map<string, boolean>();
 	let limitHit = false;
 	try {
 		const done = await vscode.workspace.findTextInFiles(
@@ -318,7 +348,10 @@ async function viaRipgrep(query: string, isRegex: boolean, where: { include: vsc
 					return;
 				}
 				const file = found.display;
-				if (opts.withheld?.(found.relative)) {
+				if (!checked.has(file)) {
+					checked.set(file, opts.withheld?.(found.relative) || linked(found));
+				}
+				if (checked.get(file)) {
 					left.add(file);
 					return;
 				}
@@ -459,6 +492,7 @@ async function scan(query: string, isRegex: boolean, where: { include: vscode.Gl
 	};
 	const large: string[] = [];
 	const left = new Set<string>();
+	const linked = withheldByLink(opts.withheld);
 	const slow: string[] = [];
 	let searched = 0;
 	let bytesRead = 0;
@@ -471,7 +505,7 @@ async function scan(query: string, isRegex: boolean, where: { include: vscode.Gl
 			return 0;
 		}
 	};
-	const searchBatch = async (batch: Array<{ uri: vscode.Uri; file: string }>): Promise<void> => {
+	const searchBatch = async (batch: Array<{ uri: vscode.Uri; at: WorkspacePath }>): Promise<void> => {
 		const sizes = await Promise.all(batch.map(f => size(f.uri)));
 		for (let from = 0; from < batch.length && !report.full() && !cut;) {
 			let to = from;
@@ -482,7 +516,7 @@ async function scan(query: string, isRegex: boolean, where: { include: vscode.Gl
 			}
 			const read = await Promise.all(batch.slice(from, to).map(async (f, k) => {
 				if (sizes[from + k] > limits.fileBytes) {
-					large.push(f.file);
+					large.push(f.at.display);
 					return undefined;
 				}
 				try {
@@ -493,7 +527,8 @@ async function scan(query: string, isRegex: boolean, where: { include: vscode.Gl
 			}));
 			for (let k = 0; k < read.length && !report.full(); k++) {
 				const bytes = read[k];
-				const { file } = batch[from + k];
+				const { at } = batch[from + k];
+				const file = at.display;
 				throwIfStopped(signal);
 				if (Date.now() > deadline || bytesRead > limits.totalBytes) {
 					cut = true;
@@ -513,6 +548,10 @@ async function scan(query: string, isRegex: boolean, where: { include: vscode.Gl
 				if (!found) {
 					slow.push(file);
 				}
+				if (found?.length && linked(at)) {
+					left.add(file);
+					continue;
+				}
 				found?.forEach(line => report.add(file, line));
 			}
 			from = to;
@@ -520,7 +559,7 @@ async function scan(query: string, isRegex: boolean, where: { include: vscode.Gl
 	};
 
 	try {
-		let batch: Array<{ uri: vscode.Uri; file: string }> = [];
+		let batch: Array<{ uri: vscode.Uri; at: WorkspacePath }> = [];
 		// The cap only matters to a host that cannot walk lazily.
 		for await (const uri of walk(where.include, where.exclude, 20_000)) {
 			throwIfStopped(signal);
@@ -533,7 +572,7 @@ async function scan(query: string, isRegex: boolean, where: { include: vscode.Gl
 				left.add(at.display);
 				continue;
 			}
-			if (at && batch.push({ uri, file: at.display }) >= BATCH_FILES) {
+			if (at && batch.push({ uri, at }) >= BATCH_FILES) {
 				await searchBatch(batch);
 				batch = [];
 				if (report.full() || cut) {
