@@ -2795,6 +2795,9 @@ function handleAppMessage(msg) {
 			const s = sessionFor(msg);
 			if (!s) { break; }
 			if (typeof msg.content === 'string' && msg.content) { s.pending = msg.content; }
+			// Empty is the runner's word for "drop what was streamed": an attempt that failed and is
+			// about to be made again. Kept, the answer would stand there twice (as in media/main.js).
+			else if (msg.content === '') { s.pending = ''; }
 			commitPending(s);
 			break;
 		}
