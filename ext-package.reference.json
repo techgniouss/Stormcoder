@@ -382,7 +382,7 @@
         },
         "stormcoder.openai.model": {
           "type": "string",
-          "default": "gpt-4o-mini",
+          "default": "gpt-6.2-sol",
           "description": "%config.openai.model%"
         },
         "stormcoder.openai.baseUrl": {
@@ -397,7 +397,7 @@
         },
         "stormcoder.anthropic.model": {
           "type": "string",
-          "default": "claude-sonnet-5",
+          "default": "claude-sonnet-5-6",
           "description": "%config.anthropic.model%"
         },
         "stormcoder.anthropic.baseUrl": {
@@ -440,7 +440,7 @@
         },
         "stormcoder.gemini.model": {
           "type": "string",
-          "default": "gemini-2.5-flash",
+          "default": "gemini-3.8-flash",
           "description": "%config.gemini.model%"
         },
         "stormcoder.gemini.baseUrl": {
@@ -460,7 +460,7 @@
         },
         "stormcoder.openrouter.model": {
           "type": "string",
-          "default": "deepseek/deepseek-chat-v3-0324:free",
+          "default": "openai/gpt-oss-120b:free",
           "description": "%config.openrouter.model%"
         },
         "stormcoder.openrouter.baseUrl": {
@@ -475,7 +475,7 @@
         },
         "stormcoder.groq.model": {
           "type": "string",
-          "default": "llama-3.3-70b-versatile",
+          "default": "openai/gpt-oss-120b",
           "description": "%config.groq.model%"
         },
         "stormcoder.groq.baseUrl": {
@@ -525,7 +525,7 @@
         },
         "stormcoder.kimi.model": {
           "type": "string",
-          "default": "kimi-k2.5",
+          "default": "kimi-k3.2-flash",
           "description": "%config.kimi.model%"
         },
         "stormcoder.kimi.baseUrl": {
@@ -555,7 +555,7 @@
         },
         "stormcoder.zai.model": {
           "type": "string",
-          "default": "glm-4.6-flash",
+          "default": "glm-4.7-flash",
           "description": "%config.zai.model%"
         },
         "stormcoder.zai.baseUrl": {
