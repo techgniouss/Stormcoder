@@ -177,6 +177,104 @@ test('Undo still works after a restart, brings back the user\'s own edit, and th
 	model.close();
 });
 
+test('cards: looking is free, a saved command is remembered for the project alone, a private file is asked about once', async () => {
+	const steps = [];
+	const model = await mock(() => steps.shift() ?? 'done');
+	const run = command => ({ tool: { name: 'run_command', args: { command } } });
+	const read = path => ({ tool: { name: 'read_file', args: { path } } });
+	const app = await start({ port: model.port, files: { 'a.txt': 'one\n', '.env': 'TOKEN=hunter2\n' }, settings: { 'stormcoder.guardrails.approval': 'auto-edits' } });
+	/** Sends a message whose run makes `calls`, answers each card in turn, and returns the cards. */
+	const go = async (calls, answers = [], more = {}) => {
+		steps.push(...calls);
+		const from = app.messages.length;
+		const cards = [];
+		const answer = setInterval(() => {
+			for (const m of app.messages.slice(from).filter(x => x.type === 'approvalRequest' && !cards.includes(x))) {
+				cards.push(m);
+				app.post({ type: 'promptResponse', promptId: m.id, response: answers.shift() ?? { approved: false } });
+			}
+		}, 20);
+		try {
+			await app.ask('go', { mode: 'agent', ...more });
+		} finally {
+			clearInterval(answer);
+		}
+		return { cards, results: app.messages.slice(from).filter(m => m.type === 'toolEnd').map(m => m.result) };
+	};
+
+	const looked = await go([run('git --version && ls'), run('cat a.txt | head -1')]);
+	assert.deepEqual([looked.cards.length, looked.results.length], [0, 2]);
+	assert.match(looked.results[1], /one/);
+
+	const first = await go([run('echo hi > b.txt')], [{ approved: true, project: true }]);
+	assert.equal(first.cards[0].saveable, true);
+	assert.equal((await go([run('echo hi > b.txt')])).cards.length, 0, 'the next message does not ask again');
+	assert.equal((await go([run('echo ho > b.txt')])).cards.length, 1, 'another command does');
+	const careful = await go([run('rm b.txt')], [{ approved: true, project: true }]);
+	assert.deepEqual([careful.cards[0].saveable, /Take care: It deletes files/.test(careful.cards[0].detail)], [undefined, true]);
+	app.post({ type: 'savedCommands' });
+	assert.deepEqual((await app.wait(m => m.type === 'savedCommands')).commands, [{ command: 'echo hi > b.txt', dir: '' }], 'and one with a caution is never saved, whatever the answer says');
+	const project = fs.readdirSync(app.project, { recursive: true }).map(String);
+	assert.ok(!project.some(f => /storm|openvs/i.test(f)), 'nothing of it is in the project');
+	app.post({ type: 'setApproval', approval: 'always' });
+	await sleep(50);
+	const strict = await go([run('echo hi > b.txt'), run('ls')]);
+	assert.deepEqual([strict.cards.length, strict.cards[0].saveable], [2, undefined], 'Always Ask means every command');
+	app.post({ type: 'setApproval', approval: 'auto-edits' });
+	await sleep(50);
+	app.post({ type: 'savedCommands', forget: { command: 'echo hi > b.txt', dir: '' } });
+	assert.deepEqual((await app.wait(m => m.type === 'savedCommands')).commands, []);
+	assert.equal((await go([run('echo hi > b.txt')])).cards.length, 1, 'taken off the list, it is asked about again');
+
+	// Private files: in an Ask chat too, once per chat.
+	const denied = await go([read('.env')], [], { mode: 'ask' });
+	assert.match(denied.cards[0].title, /read \.env/);
+	assert.ok(!denied.results.join().includes('hunter2'));
+	const search = await go([{ tool: { name: 'search_files', args: { query: 'hunter2' } } }]);
+	assert.ok(!search.results.join().includes('TOKEN') && search.cards.length === 0, 'a search does not show its lines');
+	const allowed = await go([read('.env'), read('./.env')], [{ approved: true }], { mode: 'ask' });
+	assert.equal(allowed.cards.length, 1);
+	assert.match(allowed.results[1], /hunter2|already/);
+	assert.match((await go([{ tool: { name: 'search_files', args: { query: 'hunter2' } } }])).results[0], /TOKEN=hunter2/);
+	app.post({ type: 'createSession', activate: true, mode: 'agent' });
+	await sleep(50);
+	assert.equal((await go([read('.env')])).cards.length, 1, 'another chat asks for itself');
+	model.close();
+});
+
+test('switching to Always Ask holds for the run that is going on', async () => {
+	let go;
+	const held = new Promise(r => { go = r; });
+	const model = await mock(async (_r, n) => {
+		if (n === 1) { return { tool: { name: 'run_command', args: { command: 'echo 1 > one.txt' } } }; }
+		if (n === 2) { await held; return { tool: { name: 'run_command', args: { command: 'echo 2 > two.txt' } } }; }
+		return 'done';
+	});
+	const app = await start({ port: model.port });
+	const run = app.ask('go', { mode: 'agent' });
+	await app.wait(m => m.type === 'toolEnd');
+	app.post({ type: 'setApproval', approval: 'always' });
+	await sleep(50);
+	const card = app.next(m => m.type === 'approvalRequest');
+	go();
+	app.post({ type: 'promptResponse', promptId: (await card).id, response: { approved: false } });
+	await run;
+	assert.deepEqual([fs.existsSync(path.join(app.project, 'one.txt')), fs.existsSync(path.join(app.project, 'two.txt'))], [true, false]);
+	model.close();
+});
+
+test('Undo takes back what a formatting hook did after the edit', async () => {
+	const model = await mock((_r, n) => n === 1 ? { tool: { name: 'edit_file', args: { path: 'a.txt', oldText: 'one', newText: 'ONE' } } } : 'done');
+	const hook = `node -e "const f=require('fs');f.writeFileSync('a.txt',f.readFileSync('a.txt','utf8')+'formatted')"`;
+	const app = await start({ port: model.port, files: { 'a.txt': 'one\n' }, settings: { 'stormcoder.hooks': [{ event: 'PostToolUse', matcher: 'edit_file', command: hook }] } });
+	const { runId } = await app.ask('go', { mode: 'agent' });
+	assert.equal(fs.readFileSync(path.join(app.project, 'a.txt'), 'utf8'), 'ONE\nformatted');
+	app.post({ type: 'undoRun', sessionId: app.id(), runId });
+	await app.wait(m => m.type === 'checkpoint');
+	assert.equal(fs.readFileSync(path.join(app.project, 'a.txt'), 'utf8'), 'one\n');
+	model.close();
+});
+
 test('the run id is the window\'s, through every push made during the run', async () => {
 	let go;
 	const held = new Promise(r => { go = r; });
