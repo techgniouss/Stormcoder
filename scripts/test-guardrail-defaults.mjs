@@ -8,6 +8,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import Module from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
 
 let timeoutSetting;
 const load = Module._load;
@@ -175,7 +177,16 @@ for (const allowed of [
 	for (const plain of ['npm test', 'npm run build', 'git commit -m "x"', 'git status', 'ls -la src', 'cargo build --release', 'pytest -k name', 'npm test 2>/dev/null', 'dir /s /b']) {
 		assert.equal(commandCaution(plain, g), undefined, `nothing to say: ${plain}: ${commandCaution(plain, g)?.text}`);
 	}
-	assert.equal(typeof currentBranch(new URL('..', import.meta.url).pathname.replace(/^\/([A-Z]:)/i, '$1')), 'string', 'the branch of a worktree is found too');
+	const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-branch-'));
+	const linked = path.join(repo, 'linked');
+	const gitDir = path.join(repo, '.git', 'worktrees', 'linked');
+	fs.mkdirSync(gitDir, { recursive: true });
+	fs.mkdirSync(linked);
+	fs.writeFileSync(path.join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+	fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/side/work\n');
+	fs.writeFileSync(path.join(linked, '.git'), `gitdir: ${gitDir}\n`);
+	assert.deepEqual([currentBranch(repo), currentBranch(linked)], ['main', 'side/work'], 'the branch of a worktree is found too');
+	fs.rmSync(repo, { recursive: true, force: true });
 }
 
 // A long generated line is checked in a moment, not in minutes: this runs on the thread the app lives on.

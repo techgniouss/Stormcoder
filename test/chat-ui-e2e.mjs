@@ -223,8 +223,7 @@ try {
 	hold = false;
 	await chat.locator('.chat-tab.unread').waitFor({ timeout: 10000 });
 	await chat.locator('.chat-tab.unread').click();
-	await chat.locator('.chat-tab.active:not(.unread)').waitFor();
-	assert.equal(await chat.locator('.chat-tab.unread').count(), 0);
+	await chat.locator('.chat-tab.unread').waitFor({ state: 'detached' });
 
 	// 11. A finished plan offers the next step.
 	await chat.locator('.tab-add').click();

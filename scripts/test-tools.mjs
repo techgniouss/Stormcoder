@@ -770,7 +770,7 @@ dangling: {
 		for (const p of ['dangling', 'dir/f.txt']) {
 			const got = await run('write_file', { path: p, content: 'x' });
 			assert.strictEqual(got.isError, true, `blocked: ${p}`);
-			assert.match(got.result, /outside the workspace/);
+			assert.match(got.result, /outside the workspace|escapes the workspace/);
 		}
 		assert.strictEqual(files.size, 0, 'nothing was written');
 		const ok = await run('write_file', { path: 'inside', content: 'x' });

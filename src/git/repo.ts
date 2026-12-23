@@ -524,7 +524,7 @@ export async function status(cwd: string, fileCap = FILE_CAP): Promise<RepoStatu
 	const canUndoCommit = unpushed.length > 0 && !progress.operation && (await parentCount(root)) === 1;
 	let prefix = '';
 	try {
-		prefix = path.relative(fs.realpathSync(root), fs.realpathSync(cwd)).split(path.sep).join('/');
+		prefix = placeInside(root, cwd);
 	} catch {
 		prefix = '';
 	}
@@ -1061,6 +1061,11 @@ export async function listFiles(cwd: string): Promise<{ files: string[]; truncat
 	return { files: files.slice(0, TREE_CAP), truncated: files.length > TREE_CAP };
 }
 
+/** Where `cwd` is below the repository root, with `/`. Resolved by the system: git names the root in full, while `cwd` may hold a link or a Windows short name. */
+function placeInside(root: string, cwd: string): string {
+	return path.relative(fs.realpathSync.native(root), fs.realpathSync.native(cwd)).split(path.sep).join('/');
+}
+
 /**
  * The project's files for `@` mentions, relative to `cwd` (not to the repository root, which can be a
  * folder above it), and which of them git sees changed.
@@ -1068,7 +1073,7 @@ export async function listFiles(cwd: string): Promise<{ files: string[]; truncat
 export async function mentionFiles(cwd: string): Promise<{ files: string[]; changed: string[] }> {
 	const { files } = await listFiles(cwd);
 	const root = (await readableRoot(cwd)) ?? path.resolve(cwd);
-	const prefix = path.relative(root, path.resolve(cwd)).replace(/\\/g, '/');
+	const prefix = fs.existsSync(cwd) ? placeInside(root, cwd) : '';
 	const within = (list: readonly string[]): string[] => (prefix ? list.filter(f => f.startsWith(prefix + '/')).map(f => f.slice(prefix.length + 1)) : [...list]);
 	let changed: string[] = [];
 	try {

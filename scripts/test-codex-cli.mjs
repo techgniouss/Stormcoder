@@ -135,7 +135,7 @@ await test('the process gets an allow-listed environment: no provider key, but i
 		assert.equal(env.GITHUB_TOKEN, undefined);
 		assert.equal(env.CODEX_HOME, '/home/u/.codex');
 		assert.equal(env.CODEX_API_KEY, 'codex-key');
-		assert.ok(env.PATH);
+		assert.ok(Object.keys(env).some(k => k.toUpperCase() === 'PATH'), 'spelled Path on Windows');
 	} finally {
 		for (const k of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GITHUB_TOKEN', 'CODEX_HOME', 'CODEX_API_KEY']) { delete process.env[k]; }
 		Object.assign(process.env, saved);

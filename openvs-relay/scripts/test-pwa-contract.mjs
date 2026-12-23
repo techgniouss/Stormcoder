@@ -96,9 +96,11 @@ assert.ok(hostSends.size > 20, `expected the host's outbound message set to be f
  *                    the reply goes to the desktop window alone.
  *  - `turnRejected` / `historyResults` — answers to the desktop window's own "Edit and resend" and
  *                    History search, neither of which a phone has; sent to that window alone.
+ *  - `fileRefs` — which file names in an answer the desktop can open; a phone has no editor to open them in.
+ *  - `savedCommands` — the project's always-allowed commands, a desktop Settings list.
  *  - `contextUsage` — the figures of the desktop composer's context meter; a phone asks with `/context`.
  */
-const EXCLUDED_FROM_PWA = new Set(['selectProvider', 'newChat', 'inline', 'editProposal', 'context', 'pickedImages', 'memoryState', 'page', 'dictation', 'testKeyResult', 'mentionResults', 'turnRejected', 'historyResults', 'contextUsage']);
+const EXCLUDED_FROM_PWA = new Set(['selectProvider', 'newChat', 'inline', 'editProposal', 'context', 'pickedImages', 'memoryState', 'page', 'dictation', 'testKeyResult', 'mentionResults', 'turnRejected', 'historyResults', 'contextUsage', 'fileRefs', 'savedCommands']);
 
 for (const excluded of EXCLUDED_FROM_PWA) {
 	assert.ok(hostSends.has(excluded), `"${excluded}" is in the exclusion list but the host no longer sends it — remove it from EXCLUDED_FROM_PWA`);

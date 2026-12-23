@@ -45,6 +45,8 @@ jobs:
       - run: npm ci
       - run: npx playwright-core install --with-deps chromium
       - run: npm run build
+      # The phone suites load modules of the engine on their own.
+      - run: node scripts/build-tests.mjs
       - run: node test/run.mjs
   # Most people run the app on Windows, where paths, shells and locked files behave differently.
   windows:
