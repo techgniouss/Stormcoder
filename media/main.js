@@ -1325,6 +1325,8 @@
 			case 'write_file': return `Write ${path}`;
 			case 'edit_file': return `Edit ${path}`;
 			case 'run_command': return `Run ${trimLabel(String(a.command ?? ''), 80)}${a.cwd ? ` (in ${a.cwd})` : ''}`;
+			case 'command_output': return `${a.stop ? 'Stop' : 'Check'} background command ${String(a.id ?? '')}`.trim();
+			case 'read_output': return a.query ? `Search earlier output for ${JSON.stringify(String(a.query))}` : 'Read more of an earlier output';
 			case 'update_todos': return 'Update checklist';
 			case 'ask_user': return `Ask: ${trimLabel(String(a.question ?? ''), 70)}`;
 			case 'spawn_subagent': return `Delegate: ${trimLabel(String(a.goal ?? ''), 70)}`;
@@ -1340,11 +1342,11 @@
 	 */
 	function toolIcon(name) {
 		switch (name) {
-			case 'read_file': return 'file';
+			case 'read_file': case 'read_output': return 'file';
 			case 'list_dir': case 'glob_files': return 'folder';
 			case 'search_files': return 'search';
 			case 'write_file': case 'edit_file': return 'pencil';
-			case 'run_command': return 'terminal';
+			case 'run_command': case 'command_output': return 'terminal';
 			case 'update_todos': return 'checklist';
 			case 'ask_user': return 'question';
 			case 'spawn_subagent': return 'branch';

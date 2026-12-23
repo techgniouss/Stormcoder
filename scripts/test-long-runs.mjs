@@ -49,7 +49,7 @@ async function play(steps, opts = {}, approver = {}) {
 	const requests = [];
 	const notes = [];
 	const provider = {
-		info: { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatterns: [], visionModelPatterns: [], cachesPrompts: opts.caches ?? false },
+		info: { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatterns: [], visionModelPatterns: opts.blind ? [/vision/] : [], cachesPrompts: opts.caches ?? false },
 		async listModels() { return []; },
 		async streamChat(req) { req.onToken('SUMMARY OF THE OLD TURNS'); return { truncated: false }; },
 		async runAgentStep(req) {
@@ -157,6 +157,39 @@ async function play(steps, opts = {}, approver = {}) {
 	assert.ok(last.some(m => m.content === 'INDEX THE PAGES, and never touch page 3'), 'the request is still there');
 	const summary = last.find(m => m.content.includes('SUMMARY OF THE OLD TURNS'));
 	assert.match(summary.content, /## Your checklist \(current\)\n- \[in_progress\] read the pages\n- \[pending\] write the index/);
+}
+
+// 6. Screenshots from an MCP server reach the model, only the newest stay in the conversation, and
+//    a model that cannot see them is told so.
+{
+	const signals = [];
+	const mcp = {
+		tools: () => [{ name: 'mcp__web__shot', description: 'screenshot', parameters: { type: 'object', properties: {} } }],
+		isReadOnly: () => true,
+		call: async (_name, args, signal) => { signals.push(signal); return { result: `shot ${args.n}`, isError: false, images: [{ mimeType: 'image/png', data: `P${args.n}`, estimatedTokens: 1_600 }] }; },
+	};
+	const shots = () => [...Array.from({ length: 9 }, (_, i) => does(call('mcp__web__shot', { n: i + 1 }))), says('Done.')];
+	const seen = await play(shots(), { mcp });
+	const pictures = seen.requests.map(r => r.flatMap(m => (m.images ?? []).map(i => i.data)));
+	assert.deepStrictEqual(pictures[1], ['P1'], 'the picture is in the very next request');
+	assert.ok(pictures.every(p => p.length <= 4), `never more than four at once: ${JSON.stringify(pictures)}`);
+	assert.ok(pictures.at(-1).includes('P9'), 'the ninth is shown too: these do not run out');
+	assert.ok(seen.requests.at(-1).some(m => /An older MCP picture was here/.test(m.content)));
+	assert.ok(signals.every(s => s instanceof AbortSignal), 'Stop reaches the server');
+
+	const blind = await play(shots().slice(-2), { mcp, blind: true });
+	assert.ok(blind.requests.every(r => r.every(m => !m.images)), 'no picture goes to a text-only model');
+	assert.match(blind.results[0].result, /cannot view images/);
+
+	// A model that turns out not to take pictures: the run drops them and goes on.
+	const refused = await play([
+		shots()[0],
+		() => { throw new Error('Fake request failed (HTTP 400): image input is not supported'); },
+		shots()[1], says('Done.'),
+	], { mcp });
+	assert.strictEqual(refused.outcome.reason, 'done', JSON.stringify(refused.outcome));
+	assert.ok(refused.requests.slice(2).every(r => r.every(m => !m.images)), 'and no more are sent');
+	assert.ok(refused.notes.some(t => /did not accept the pictures/.test(t)));
 }
 
 fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

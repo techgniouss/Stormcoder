@@ -36,7 +36,7 @@
 		switch (name) {
 			case 'run_command': return 'command';
 			case 'write_file': case 'edit_file': return 'edit';
-			case 'read_file': case 'list_dir': return 'read';
+			case 'read_file': case 'list_dir': case 'read_output': return 'read';
 			case 'search_files': case 'glob_files': case 'fetch_url': return 'search';
 			default: return 'other';
 		}

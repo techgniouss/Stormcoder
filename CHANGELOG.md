@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+Ideas from [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (MIT), rebuilt for Stormcoder's own engine, guardrails and Undo. No code was copied.
+
+- **Undo covers commands.** Files that a shell command changed, created or deleted during a run are now part of that run's Undo, not only the ones the file tools wrote. Secrets, ignored files and files over 2 MB are left alone, and the notice says when something could not be kept. Turn it off with `stormcoder.agent.undoCommands`.
+- **Nothing is lost when output is cut.** When a long result is shortened, the agent can read or search the part that was left out instead of running the command again.
+- **Long chats.** Compacting keeps the request, the newest step and the checklist, builds on the previous summary, and is refused when the summary was cut off or came out bigger than what it replaced.
+- **Commands.** A command that runs past its timeout moves to the background instead of being killed, and the agent is told when it finishes. A command that waits for typed input no longer hangs, and a server left behind by a script no longer holds the run. On Windows, PowerShell runs without your profile, in UTF-8, and reports the real exit code.
+- **Your edits are safe.** The agent can no longer overwrite a file you changed after it last read it, including while an approval card was open.
+- **Going in circles.** A run that repeats the same successful call is told so after 3, 5 and 8 times.
+- **Providers.** Errors sent in the middle of a reply are retried or reported like any other, a rate limit longer than a minute stops the run at once with the wait it was given, context sizes come from the provider's own model list when it reports them, and reasoning and Gemini thought signatures are sent back to the models that require them.
+- **MCP.** Screenshots and other pictures from MCP tools reach models that can see them, and Stop also tells the MCP server to stop.
+- **Guardrails on Windows.** The built-in list now catches the PowerShell and cmd spellings of recursive deletes, encoded commands, scripts run straight from a download, and shutdowns.
+
 ## 1.4.6
 
 - **Chat.** Tool-only turns no longer leave blank gaps. Tool cards, phase headers and settled approvals come back after a window reload, and steering badges survive a transcript refresh. Copy gives the source markdown, errors carry Retry and Open settings buttons, and the message queue persists and pauses on Stop.

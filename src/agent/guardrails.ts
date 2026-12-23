@@ -254,6 +254,15 @@ const BUILTIN_DENIED: readonly { readonly re: RegExp; readonly what: string }[] 
 	{ re: /\bgit\b[^;&|\n]*\bbranch\b[^;&|\n]*(\s-[a-z]*D[a-z]*\b|\s--delete\b[^;&|\n]*(--force|-f)\b|\s(--force|-f)\b[^;&|\n]*--delete\b)/, what: 'git branch -D' },
 	{ re: /\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*(--force(-with-lease)?|\s-[a-z]*f[a-z]*)\b/i, what: 'forced git push' },
 	{ re: /\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*(\s|:|\/)(main|master)(\s|$|[;&|])/i, what: 'git push to main/master' },
+	// The same steps as they are spelled on Windows, where no OS sandbox stands behind this list.
+	{ re: /(^|[\s;&|({])(remove-item|ri|del|erase|rd|rmdir)\b[^;&|\n]*\s-r(e(c(u(r(se?)?)?)?)?)?(?![\w-])/i, what: 'recursive Remove-Item' },
+	{ re: /\b(get-childitem|gci|dir|ls)\b[^;\n]*\s-r(e(c(u(r(se?)?)?)?)?)?(?![\w-])[^;\n]*\|\s*(remove-item|ri|del|erase|rm|rd|rmdir)\b/i, what: 'recursive Remove-Item' },
+	{ re: /(^|[\s;&|({])(rd|rmdir|del|erase)\b[^;&|\n]*(\s|\/[a-z])\/s(?=\s|$|["'&|;)]|\/[a-z](?![\w\\.-]))/i, what: 'recursive rd or del' },
+	{ re: /\[(system\.)?io\.directory\]::delete\b/i, what: 'recursive folder delete' },
+	{ re: /\b(powershell|pwsh)(\.exe)?(\s+-(?!e(\s|c\s|n))\w+(\s+[^\s-]\S*)?)*\s+-(e|ec|en|enc[a-z]*)(\s|$)/i, what: 'an encoded PowerShell command' },
+	{ re: /\b(irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|downloadstring)\b[^;\n]*\|\s*(iex|invoke-expression)\b/i, what: 'running a downloaded script' },
+	{ re: /\b(iex|invoke-expression)\b[^;\n]*\b(irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|downloadstring)\b/i, what: 'running a downloaded script' },
+	{ re: /\b(stop-computer|restart-computer|format-volume|clear-disk|initialize-disk)\b/i, what: 'shutting down the PC or erasing a disk' },
 ];
 
 /** Verbs whose every path argument is written, moved or removed. */

@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { spawn } from 'child_process';
+import type { ChatImage } from '../providers/types';
 
 const PROTOCOL_VERSION = '2024-11-05';
 
@@ -30,6 +31,14 @@ const MAX_STDERR_CHARS = 4_000;
  * oversized line is dropped whole, through to its newline.
  */
 const MAX_LINE_CHARS = 16 * 1024 * 1024;
+
+/** The reason sent with `notifications/cancelled` when the user stops the run. */
+export const CANCEL_REASON = 'The user stopped the run.';
+
+/** The rejection a cancelled request ends with, which the agent loop recognizes as Stop. */
+export function abortError(): Error {
+	return new DOMException('Aborted', 'AbortError');
+}
 
 /** How long a server gets to exit after SIGTERM before it is killed outright. */
 const KILL_GRACE_MS = 2_000;
@@ -78,7 +87,7 @@ export interface McpToolDef {
  * Flattens a `tools/call` result's content blocks to text. Lives here so both transports
  * summarize a result identically.
  *
- * Non-text blocks are described, never inlined. A server that returns a screenshot sends
+ * Non-text blocks are described, never inlined (pictures travel beside the text, see `readCallResult`). A server that returns a screenshot sends
  * base64 in `data`, and serializing the block whole put megabytes of it into the
  * conversation — which is not merely wasteful: a tool result is re-sent on every later
  * step, so on a small per-request allowance one such result ends the run.
@@ -91,8 +100,8 @@ export function flattenContent(content: unknown): string {
 		}
 		if (block?.type === 'image' || block?.type === 'audio') {
 			const bytes = typeof block.data === 'string' ? Math.round(block.data.length * 0.75) : 0;
-			return `(${block.type} returned${block.mimeType ? ` as ${block.mimeType}` : ''}`
-				+ `${bytes ? `, ~${Math.round(bytes / 1024)}KB` : ''} — not shown; this conversation carries text only)`;
+			const what = `(${block.type} returned${block.mimeType ? ` as ${block.mimeType}` : ''}${bytes ? `, ~${Math.round(bytes / 1024)}KB` : ''}`;
+			return viewableImage(block) ? `${what})` : `${what} — not shown: only PNG, JPEG, WebP and GIF pictures up to ${MAX_IMAGE_BASE64 / (1024 * 1024)} MB can be)`;
 		}
 		if (block?.type === 'resource' || block?.type === 'resource_link') {
 			const resource = block.resource ?? block;
@@ -105,6 +114,52 @@ export function flattenContent(content: unknown): string {
 		return JSON.stringify(block);
 	}).join('\n').trim();
 	return text || '(no output)';
+}
+
+/** The largest picture passed on to a model, in base64 characters: providers refuse bigger ones, and a refusal ends the run. */
+const MAX_IMAGE_BASE64 = 5 * 1024 * 1024;
+
+/** The most pictures one tool result may hand over. */
+const MAX_IMAGES_PER_RESULT = 3;
+
+/** What one picture is counted as in the context budget. Providers bill by pixels, never by encoded size. */
+const IMAGE_TOKENS = 1_600;
+
+/** How each picture format's bytes begin, in base64. A server's own `mimeType` is not trusted: a wrong one is refused with a 400. */
+const IMAGE_SIGNATURES: ReadonlyArray<readonly [RegExp, string]> = [
+	[/^iVBORw0KGgo/, 'image/png'],
+	[/^\/9j\//, 'image/jpeg'],
+	[/^R0lGOD/, 'image/gif'],
+	[/^UklGR.{6}XRUJQ/, 'image/webp'],
+];
+
+/** The picture in a content block, or undefined when it is not one a model can be shown. */
+function viewableImage(block: Record<string, any>): ChatImage | undefined {
+	if (block?.type !== 'image' || typeof block.data !== 'string') {
+		return undefined;
+	}
+	const data = block.data.replace(/^data:[^,]*,/, '').replace(/\s+/g, '');
+	if (!data || data.length > MAX_IMAGE_BASE64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
+		return undefined;
+	}
+	const mimeType = IMAGE_SIGNATURES.find(([start]) => start.test(data))?.[1];
+	return mimeType ? { mimeType, data, estimatedTokens: IMAGE_TOKENS } : undefined;
+}
+
+/** What a `tools/call` returned: its text, its pictures when it has any, and whether it failed. */
+export interface McpCallResult {
+	readonly text: string;
+	readonly isError: boolean;
+	readonly images?: ChatImage[];
+}
+
+/** Reads a `tools/call` result. Shared by both transports, so they report the same thing. */
+export function readCallResult(result: any): McpCallResult {
+	const blocks: Array<Record<string, any>> = Array.isArray(result?.content) ? result.content : [];
+	const all = blocks.map(viewableImage).filter((image): image is ChatImage => image !== undefined);
+	const images = all.slice(0, MAX_IMAGES_PER_RESULT);
+	const more = all.length > images.length ? `\n(only the first ${images.length} of ${all.length} pictures are shown)` : '';
+	return { text: flattenContent(result?.content) + more, isError: result?.isError === true, ...(images.length ? { images } : {}) };
 }
 
 /** How to launch an MCP server process. */
@@ -220,10 +275,9 @@ export class McpStdioClient {
 		return listAllTools(params => this.request('tools/list', params));
 	}
 
-	/** Calls a tool and returns its content flattened to text, with an error flag. */
-	async callTool(name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
-		const result = await this.request('tools/call', { name, arguments: args }, CALL_TIMEOUT_MS);
-		return { text: flattenContent(result?.content), isError: result?.isError === true };
+	/** Calls a tool and returns its text and pictures. Aborting `signal` also tells the server to stop working on it. */
+	async callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpCallResult> {
+		return readCallResult(await this.request('tools/call', { name, arguments: args }, CALL_TIMEOUT_MS, signal));
 	}
 
 	dispose(): void {
@@ -324,7 +378,10 @@ export class McpStdioClient {
 		}
 	}
 
-	private request(method: string, params: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
+	private request(method: string, params: unknown, timeoutMs = REQUEST_TIMEOUT_MS, signal?: AbortSignal): Promise<any> {
+		if (signal?.aborted) {
+			return Promise.reject(abortError());
+		}
 		if (this.closed || !this.proc?.stdin?.writable) {
 			return Promise.reject(new Error(`MCP client is not connected.${this.stderrTail()}`));
 		}
@@ -337,13 +394,27 @@ export class McpStdioClient {
 					reject(new Error(`MCP request "${method}" timed out after ${Math.round(timeoutMs / 1000)}s.`));
 				}
 			}, timeoutMs);
-			this.pending.set(id, { resolve, reject, timer });
+			const onAbort = () => {
+				if (this.pending.delete(id)) {
+					clearTimeout(timer);
+					this.notify('notifications/cancelled', { requestId: id, reason: CANCEL_REASON });
+					reject(abortError());
+				}
+			};
+			const settled = () => signal?.removeEventListener('abort', onAbort);
+			this.pending.set(id, {
+				resolve: value => { settled(); resolve(value); },
+				reject: err => { settled(); reject(err); },
+				timer,
+			});
+			signal?.addEventListener('abort', onAbort, { once: true });
 			// The write itself can throw synchronously on a destroyed stream; failing the one
 			// request is correct, crashing the host is not.
 			try {
 				this.proc!.stdin!.write(payload);
 			} catch (err) {
 				clearTimeout(timer);
+				settled();
 				this.pending.delete(id);
 				reject(new Error(`MCP request "${method}" could not be sent: ${err instanceof Error ? err.message : String(err)}`));
 			}

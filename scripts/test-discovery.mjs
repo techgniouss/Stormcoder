@@ -336,7 +336,7 @@ const run = async (name, args) => tools.executeTool({ id: '1', name, args }, app
 		assert.strictEqual(refused.ok, false);
 		assert.match(refused.error, /sandbox/);
 	}
-	assert.match(sandboxedSpawn({ ...base, platform: 'win32' }).error, /not supported on win32/);
+	assert.match(sandboxedSpawn({ ...base, platform: 'win32' }).error, /not supported on Windows/);
 }
 
 // 14. A real sandbox, where bubblewrap exists: writes land in the workspace and are refused

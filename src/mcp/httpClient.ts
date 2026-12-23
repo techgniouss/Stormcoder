@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { McpToolDef, flattenContent, listAllTools } from './client';
+import { CANCEL_REASON, McpCallResult, McpToolDef, abortError, listAllTools, readCallResult } from './client';
 
 /**
  * Handshake and `tools/list` budget — the same reasoning as the stdio client's: a server
@@ -165,10 +165,9 @@ export class McpHttpClient {
 		return listAllTools(params => this.request('tools/list', params));
 	}
 
-	/** Calls a tool and returns its content flattened to text, with an error flag. */
-	async callTool(name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
-		const result = await this.request('tools/call', { name, arguments: args }, this.config.requestTimeoutMs ?? CALL_TIMEOUT_MS);
-		return { text: flattenContent(result?.content), isError: result?.isError === true };
+	/** Calls a tool and returns its text and pictures. Aborting `signal` also tells the server to stop working on it. */
+	async callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpCallResult> {
+		return readCallResult(await this.request('tools/call', { name, arguments: args }, this.config.requestTimeoutMs ?? CALL_TIMEOUT_MS, signal));
 	}
 
 	dispose(): void {
@@ -206,12 +205,15 @@ export class McpHttpClient {
 		return headers;
 	}
 
-	private async request(method: string, params: unknown, timeoutMs = this.config.requestTimeoutMs ?? REQUEST_TIMEOUT_MS): Promise<any> {
+	private async request(method: string, params: unknown, timeoutMs = this.config.requestTimeoutMs ?? REQUEST_TIMEOUT_MS, signal?: AbortSignal): Promise<any> {
 		if (this.closed) {
 			return Promise.reject(new Error('MCP client is not connected.'));
 		}
 		if (this.endpointReady) {
 			await this.endpointReady;
+		}
+		if (signal?.aborted) {
+			throw abortError();
 		}
 		const id = this.nextId++;
 		const body = JSON.stringify({ jsonrpc: '2.0', id, method, params });
@@ -221,7 +223,21 @@ export class McpHttpClient {
 					reject(new Error(`MCP request "${method}" timed out after ${Math.round(timeoutMs / 1000)}s.`));
 				}
 			}, timeoutMs);
-			this.pending.set(id, { resolve, reject, timer });
+			const onAbort = () => {
+				if (this.pending.delete(id)) {
+					clearTimeout(timer);
+					// Closing the connection is not a cancellation to an MCP server; this message is.
+					this.notify('notifications/cancelled', { requestId: id, reason: CANCEL_REASON });
+					reject(abortError());
+				}
+			};
+			const settle = () => signal?.removeEventListener('abort', onAbort);
+			this.pending.set(id, {
+				resolve: value => { settle(); resolve(value); },
+				reject: err => { settle(); reject(err); },
+				timer,
+			});
+			signal?.addEventListener('abort', onAbort, { once: true });
 		});
 
 		// The POST is fired without awaiting its body here in the legacy case: there the
@@ -229,7 +245,7 @@ export class McpHttpClient {
 		// Not awaited: a failure rejects this request's own pending entry, and `settled` is
 		// returned straight away so its rejection (error or timeout) always has a handler. A
 		// reply delivered on an SSE response must not wait for that response to close either.
-		void this.postWithRecovery(body, timeoutMs, method).catch((err: unknown) => {
+		void this.postWithRecovery(body, timeoutMs, method, signal).catch((err: unknown) => {
 			const entry = this.pending.get(id);
 			if (entry) {
 				this.pending.delete(id);
@@ -245,7 +261,7 @@ export class McpHttpClient {
 	 * the session), starts a fresh session once and retries. Initialize and the legacy
 	 * transport have no session to recover, so their 404s are reported as they are.
 	 */
-	private async postWithRecovery(body: string, timeoutMs: number, method: string): Promise<void> {
+	private async postWithRecovery(body: string, timeoutMs: number, method: string, signal?: AbortSignal): Promise<void> {
 		// A re-handshake in progress is about to replace the session id: posting now would go out
 		// without one (or with the dead one), so wait for it. Initialize itself IS that handshake.
 		if (method !== 'initialize' && this.reinitializing) {
@@ -253,7 +269,7 @@ export class McpHttpClient {
 		}
 		const used = this.sessionId;
 		try {
-			await this.post(body, timeoutMs);
+			await this.post(body, timeoutMs, signal);
 		} catch (err) {
 			if (!(err instanceof HttpStatusError) || err.status !== 404 || !this.sessionId
 				|| method === 'initialize' || this.transport !== 'streamable' || !this.initParams || this.closed) {
@@ -262,7 +278,7 @@ export class McpHttpClient {
 			if (this.sessionId !== used) {
 				// A concurrent request already renewed the session while this one was in flight.
 				await this.reinitializing;
-				await this.post(body, timeoutMs);
+				await this.post(body, timeoutMs, signal);
 				return;
 			}
 			this.reinitializing ??= (async () => {
@@ -271,7 +287,7 @@ export class McpHttpClient {
 				this.notify('notifications/initialized', {});
 			})().finally(() => { this.reinitializing = undefined; });
 			await this.reinitializing;
-			await this.post(body, timeoutMs);
+			await this.post(body, timeoutMs, signal);
 		}
 	}
 
@@ -280,7 +296,7 @@ export class McpHttpClient {
 	 * very response — as JSON, or as a brief SSE stream when the server wants to interleave
 	 * notifications — and is dispatched from here.
 	 */
-	private async post(body: string, timeoutMs: number): Promise<void> {
+	private async post(body: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
 		const abort = new AbortController();
 		let timedOut = false;
 		// The timer covers the whole exchange, body included: an SSE response whose stream
@@ -289,6 +305,10 @@ export class McpHttpClient {
 		// A dispose must cut a request short rather than leave it running to its timeout.
 		const onDispose = () => abort.abort();
 		this.streamAbort.signal.addEventListener('abort', onDispose);
+		signal?.addEventListener('abort', onDispose);
+		if (signal?.aborted) {
+			abort.abort();
+		}
 		try {
 			await this.exchange(body, abort.signal);
 		} catch (err) {
@@ -299,6 +319,7 @@ export class McpHttpClient {
 		} finally {
 			clearTimeout(timer);
 			this.streamAbort.signal.removeEventListener('abort', onDispose);
+			signal?.removeEventListener('abort', onDispose);
 		}
 	}
 

@@ -112,4 +112,52 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
 	assert.equal(alive, false, 'dispose escalates to SIGKILL');
 }
 
+// --- pictures and Stop -----------------------------------------------------------------------
+{
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-stdio3-'));
+	const script = path.join(dir, 'server3.cjs');
+	const log = path.join(dir, 'log');
+	fs.writeFileSync(script, `
+const fs = require('fs');
+const send = m => process.stdout.write(JSON.stringify(m) + '\\n');
+require('readline').createInterface({ input: process.stdin }).on('line', line => {
+	const m = JSON.parse(line);
+	if (m.method === 'initialize') { send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2024-11-05', capabilities: {} } }); }
+	if (m.method === 'notifications/cancelled') { fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(m.params)); }
+	if (m.method === 'tools/call' && m.params.name === 'slow') { fs.writeFileSync(${JSON.stringify(log)}, 'id ' + m.id); }
+	if (m.method === 'tools/call' && m.params.name === 'echo') { send({ jsonrpc: '2.0', id: m.id, result: { content: m.params.arguments.content } }); }
+});
+`);
+	const c = new McpStdioClient({ command: process.execPath, args: [script] });
+	await c.start();
+	const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+	const webp = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x24, 1, 2, 3]), Buffer.from('WEBPVP8 '), Buffer.alloc(20)]).toString('base64');
+	const image = (data, mimeType = 'image/png') => ({ type: 'image', data, mimeType });
+
+	const shot = await c.callTool('echo', { content: [{ type: 'text', text: 'here' }, image(PNG, 'image/jpeg'), image(webp)] });
+	assert.deepEqual(shot.images.map(i => i.mimeType), ['image/png', 'image/webp'], 'the bytes decide the type, not the label');
+	assert.equal(shot.images[0].data, PNG);
+	assert.ok(!shot.text.includes(PNG.slice(0, 40)), 'the picture is never inlined as text');
+
+	const bad = await c.callTool('echo', { content: [image('not base64!'), image(Buffer.from('<svg/>').toString('base64'), 'image/svg+xml'), image('iVBORw0KGgo' + 'A'.repeat(6 * 1024 * 1024))] });
+	assert.equal(bad.images, undefined, 'broken, unsupported and oversized pictures are not passed on');
+	assert.equal(bad.text.match(/not shown/g).length, 3, 'and the result says so');
+
+	const many = await c.callTool('echo', { content: Array.from({ length: 5 }, () => image(PNG)) });
+	assert.equal(many.images.length, 3);
+	assert.match(many.text, /only the first 3 of 5 pictures/);
+
+	// Stop: the caller is released at once and the server is told which call to give up on.
+	const stop = new AbortController();
+	const slow = c.callTool('slow', {}, stop.signal);
+	const wait = async re => { for (let i = 0; i < 200; i++) { const t = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : ''; if (re.test(t)) { return t; } await new Promise(r => setTimeout(r, 25)); } throw new Error(`never saw ${re}`); };
+	const id = Number((await wait(/^id \d+$/)).slice(3));
+	stop.abort();
+	await assert.rejects(slow, err => err.name === 'AbortError');
+	assert.equal(JSON.parse(await wait(/requestId/)).requestId, id);
+	await assert.rejects(c.callTool('echo', { content: [] }, stop.signal), err => err.name === 'AbortError', 'nothing is sent once stopped');
+	assert.equal((await c.callTool('echo', { content: [{ type: 'text', text: 'still here' }] })).text, 'still here', 'the connection stays usable');
+	c.dispose();
+}
+
 console.log('test-mcp-stdio.mjs: all assertions passed');
