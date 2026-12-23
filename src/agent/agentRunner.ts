@@ -1018,8 +1018,12 @@ export class AgentRunner {
 			callbacks.onStepStart();
 			const startedStep = this.now();
 			let raw: AgentStep;
+			let stepOutputStarted = false;
 			try {
-				raw = await this.step(messages, params, callbacks);
+				raw = await this.step(messages, params, { ...callbacks, onToken: delta => {
+					stepOutputStarted ||= !!delta;
+					callbacks.onToken(delta);
+				} });
 			} catch (err) {
 				// An abort is the user's decision and belongs to the caller. The signal is
 				// checked as well as the error shape: whatever a runtime chooses to throw on
@@ -1041,11 +1045,15 @@ export class AgentRunner {
 				// when the user configured a backup key for exactly this. Tried before the
 				// generic transient-retry check, and outside stepRetries' budget: rotating to a
 				// working key is progress, not a flaky-provider retry.
+				let spareKey: string | undefined;
 				if (isKeyFailure(message) && this.onKeyFailure && !failedCredentials.has(params.apiKey)) {
 					failedCredentials.add(params.apiKey);
 					const nextKey = await Promise.resolve(this.onKeyFailure(message, params.apiKey)).catch(() => undefined);
 					if (nextKey !== undefined && !failedCredentials.has(nextKey)) {
-						params.apiKey = nextKey;
+						spareKey = nextKey;
+					}
+					if (spareKey !== undefined && !stepOutputStarted) {
+						params.apiKey = spareKey;
 						callbacks.onNote(`${message} — retrying with a different stored account or API key…`);
 						continue;
 					}
@@ -1097,6 +1105,8 @@ export class AgentRunner {
 				const delayMs = waitableRateLimit && hintedS !== undefined
 					? Math.max(baseDelayMs, Math.min(Number(hintedS) * 1_000, 60_000))
 					: baseDelayMs;
+				// The step is going to be asked for again anyway, so not with the key that just ran out.
+				params.apiKey = spareKey ?? params.apiKey;
 				stepRetries++;
 				callbacks.onNote(`${message} — retrying step (${stepRetries}/${MAX_STEP_RETRIES}) in ${Math.round(delayMs / 1000)}s…`);
 				await delay(delayMs, params.signal);
