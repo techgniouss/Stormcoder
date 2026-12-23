@@ -50,6 +50,9 @@ function valid(messages) {
 	assert.deepEqual(third.slice(0, second.length - 1), second.slice(0, -1));
 	valid(third);
 
+	replay.undone('chat', 'r2');
+	assert.match(replay.weave('chat', [...history, says('Fixed b.'), user('and c')], ['r1', 'r1', 'r2', 'r2', 'r3'], claude, 50_000).at(-2).content, /^Fixed b\.\n\n\[Afterwards the user undid/);
+
 	// Another model of the same provider: no signed reasoning. Another provider: ids it accepts, too.
 	const other = replay.weave('chat', history, ['r1', 'r1', 'r2'], { ...claude, model: 'claude-y' }, 50_000);
 	assert.ok(!other.some(m => m.thinkingBlocks) && other.some(m => m.toolCallId === 'c1'));

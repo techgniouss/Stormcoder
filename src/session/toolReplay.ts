@@ -33,6 +33,7 @@ const WORKSPACE_STATE = '# Current workspace state';
 const CONTEXT_TURN = 'Context for the request:';
 const PICTURES_GONE = '(The pictures were shown at that point; read the file again to see one.)';
 const ENDED = '[This reply ended here.]';
+const UNDONE = '[Afterwards the user undid the file changes made during this reply: those files are as they were before it.]';
 const STOPPED = '[The user stopped this reply here.]';
 
 /** What a run was made with and how much of it may be kept. */
@@ -57,6 +58,8 @@ interface RunRecord {
 	/** The run did not come to an answer: the transcript says how it ended. */
 	readonly cut: boolean;
 	readonly stopped: boolean;
+	/** The user took back the files it changed. */
+	undone?: boolean;
 	readonly tokens: number;
 }
 
@@ -176,6 +179,14 @@ export class ToolReplay {
 		}
 	}
 
+	/** Notes that a run's file changes were taken back, or its calls would go on saying that the files are written. */
+	undone(sessionId: string, runId: string): void {
+		const run = this.chats.get(sessionId)?.find(r => r.runId === runId);
+		if (run) {
+			run.undone = true;
+		}
+	}
+
 	/** Forgets a chat's runs. */
 	forget(sessionId: string): void {
 		this.chats.delete(sessionId);
@@ -223,6 +234,10 @@ export class ToolReplay {
 			const said = new Set(run.turns.filter(m => m.role === 'user').map(m => m.content));
 			if (run.cut) {
 				out.push({ role: 'assistant', content: endingOf(run, history.slice(start + 1, end + 1)) });
+			}
+			const closing = out[out.length - 1];
+			if (run.undone && closing.role === 'assistant') {
+				out[out.length - 1] = { ...closing, content: `${closing.content}\n\n${UNDONE}` };
 			}
 			// Something another chat's agent put in meanwhile belongs to no run; the run may have been told it.
 			out.push(...history.slice(start + 1, end + 1).filter((m, i) => runIds[start + 1 + i] !== run.runId && !said.has(m.content)));

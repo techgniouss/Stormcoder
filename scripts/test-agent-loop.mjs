@@ -2346,6 +2346,45 @@ async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', c
 	assert.ok(!/require user approval/.test(implementerSystem));
 }
 
+// 51a. A planner that uses up its exploration is not replaced by another that starts from nothing, its
+// last step is asked for the plan, and the user's own token ceiling holds in every phase.
+{
+	const planned = [];
+	const sizes = [];
+	let last = '';
+	const provider = {
+		info: { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatterns: [], visionModelPatterns: [] },
+		async listModels() { return []; },
+		async streamChat(request) { request.onToken('1. do the thing\nVERDICT: PASS'); return { finishReason: 'stop' }; },
+		async runAgentStep(request) {
+			sizes.push(m.estimateMessagesTokens(request.messages) + m.estimateToolsTokens(request.tools));
+			if (request.tools.some(t => t.name === 'write_file')) { return { content: 'implemented', toolCalls: [] }; }
+			planned.push(request.model);
+			last = request.messages.at(-1).content;
+			return { content: '', toolCalls: [{ id: `p${planned.length}`, name: 'read_file', args: { path: 'a.ts', offset: planned.length } }] };
+		},
+	};
+	const registry = {
+		getProvider: () => provider, getMaxTokens: () => 1_000, getApiKey: async () => 'k', getBaseUrl: () => 'u',
+		cooldowns: { markCooldown() { }, clear() { } }, noteApiKeySuccess() { }, rotateApiKey: async () => false,
+	};
+	const router = { ...autoRouter, isReviewEnabled: () => false, resolveRoleCandidates: async role => ['one', 'two', 'three'].map(model => ({ role, roleLabel: role, providerId: 'fake', providerLabel: 'Fake', model, source: 'inferred', ready: true })) };
+	const config = vscodeStub.workspace.getConfiguration;
+	vscodeStub.workspace.getConfiguration = () => ({ get: k => (k === 'agent.maxContextTokens' ? 12_000 : undefined) });
+	const noop = () => { };
+	try {
+		await new AutoOrchestrator(registry, router, approver, 50).run(
+			{ history: [...Array.from({ length: 40 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'w'.repeat(4_000) })), { role: 'user', content: 'refactor the module and update every caller' }], baseSystemPrompt: 'base', signal: new AbortController().signal },
+			{ phase: noop, token: noop, agentStepStart: noop, agentStepEnd: noop, onToolStart: noop, onToolEnd: noop, note: noop },
+		);
+	} finally {
+		vscodeStub.workspace.getConfiguration = config;
+	}
+	assert.ok(planned.length <= 20 && planned.every(model => model === 'one'), `${planned.length} steps by ${[...new Set(planned)]}`);
+	assert.match(last, /last step of this turn/);
+	assert.ok(Math.max(...sizes) <= 12_600, `the pinned ceiling holds: ${Math.max(...sizes)}`);
+}
+
 // 51b. Auto's planner explores with read-only tools only, and a review that ends
 // "VERDICT: ISSUES" sends the implementer back once (never twice) with the findings.
 {

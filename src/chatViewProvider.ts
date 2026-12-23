@@ -1921,6 +1921,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		}
 		if (remaining.length === 0) {
 			this.sessionStore.markUndone(sessionId, entry.runId);
+			this.toolReplay.undone(sessionId, entry.runId);
 			this.saveSoon(sessionId);
 		}
 		// Every connected client's Undo button for that run goes away, or lists what is left.
