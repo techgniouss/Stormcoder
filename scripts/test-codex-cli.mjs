@@ -251,6 +251,25 @@ await test('a missing binary names the install step and the setting', async () =
 	await assert.rejects(p, err => /was not found/.test(err.message) && /stormcoder\.codex-cli\.cliPath/.test(err.message));
 });
 
+await test('on Windows a missing CLI, which is only the shell\'s exit code there, names the install step too', async () => {
+	const real = Object.getOwnPropertyDescriptor(process, 'platform');
+	Object.defineProperty(process, 'platform', { value: 'win32' });
+	try {
+		const child = new FakeChild();
+		spawnImpl = binary => {
+			if (binary !== 'where') { return child; }
+			const lookup = new FakeChild();
+			setImmediate(() => lookup.emit('close', 1));
+			return lookup;
+		};
+		const promise = new CodexCliProvider().streamChat(request());
+		child.emit('close', 1);
+		await assert.rejects(promise, /was not found.*Install the Codex CLI/s);
+	} finally {
+		Object.defineProperty(process, 'platform', real);
+	}
+});
+
 await test('Stop kills the process politely, then hard, and reports an abort', async () => {
 	const child = new FakeChild();
 	spawnImpl = () => child;

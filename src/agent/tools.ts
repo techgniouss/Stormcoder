@@ -1359,7 +1359,7 @@ const CLOBBER_MIN_CHARS = 200;
  * workspace has no local path to resolve, and the error path is "allow", matching how an
  * unresolvable root is treated.
  */
-async function linkEscape(target: WorkspacePath, g: Guardrails): Promise<string | undefined> {
+export async function linkEscape(target: WorkspacePath, g: Guardrails): Promise<string | undefined> {
 	if (target.uri.scheme !== 'file') {
 		return undefined;
 	}

@@ -9,7 +9,7 @@ import * as vscode from 'vscode';
 import { FileWrite } from '../agent/checkpoint';
 import { Guardrails, autoApproves, autoApprovesWrites, checkCommand, checkPath } from '../agent/guardrails';
 import { runHooks } from '../agent/hooks';
-import { ApprovalRequest, ToolApprover, isPrivateHost, normalizeToolCall } from '../agent/tools';
+import { ApprovalRequest, AskOption, MAX_ASK_OPTIONS, ToolApprover, commandSignature, isPrivateHost, linkEscape, normalizeToolCall } from '../agent/tools';
 import { ToolCall } from '../providers/types';
 import { ANTHROPIC_ONLY_TOOLS, UpstreamKind } from './capabilities';
 
@@ -108,11 +108,6 @@ export function patternEscapes(pattern: string): boolean {
 	return /(^|[{,!(|@])\s*([\\/~]|[A-Za-z]:)/.test(pattern) || /(^|[\\/{,(|])\.\.([\\/},)|]|$)/.test(pattern);
 }
 
-/** The first word of a command, for approval identities ("always allow `npm` here"). */
-function commandSignature(command: string): string {
-	return `run_command:${command.trim().split(/\s+/)[0] ?? ''}`;
-}
-
 function deny(message: string): ToolVerdict {
 	return { behavior: 'deny', message };
 }
@@ -126,6 +121,16 @@ function refused(action: string, feedback?: string): ToolVerdict {
 async function ask(approver: ToolApprover, request: ApprovalRequest, action: string): Promise<ToolVerdict> {
 	const { approved, feedback } = await approver.confirm(request);
 	return approved ? { behavior: 'allow' } : refused(action, feedback);
+}
+
+/** Why a command may not write the file the harness says it would, or undefined when it may. Files outside the project are the command check's business. */
+export function protectedTarget(file: string, ctx: BridgeContext): string | undefined {
+	const rel = ctx.root ? relativeToRoot(ctx.root, file) : undefined;
+	if (!ctx.root || !rel?.ok) {
+		return undefined;
+	}
+	const check = checkPath(vscode.Uri.file(ctx.root), rel.rel, true, ctx.guardrails);
+	return check.ok ? undefined : check.reason ?? 'Path blocked.';
 }
 
 /**
@@ -197,7 +202,11 @@ async function decide(toolName: string, input: Record<string, unknown>, ctx: Bri
 		if (state) {
 			state.subagents++;
 		}
-		return { behavior: 'allow' };
+		// In the background its card would end at once with a note meant for the model, and its report would never show.
+		return input.run_in_background === true ? { behavior: 'allow', updatedInput: { ...input, run_in_background: false } } : { behavior: 'allow' };
+	}
+	if (toolName === 'AskUserQuestion') {
+		return meta.fromSubagent ? deny('Only the main conversation can ask the user. Report the question back instead.') : askUser(input, ctx.approver);
 	}
 	if (HARNESS_ONLY_TOOLS.has(toolName)) {
 		return { behavior: 'allow' };
@@ -321,10 +330,15 @@ async function decide(toolName: string, input: Record<string, unknown>, ctx: Bri
 	if (!check.ok) {
 		return deny(check.reason ?? 'Path blocked.');
 	}
+	// The name is fine; where it leads may not be (a link to `.env`, or to a folder outside the project).
+	const escape = await linkEscape({ uri: vscode.Uri.file(path.resolve(root, rel.rel)), root: rootUri, relative: rel.rel, display: rel.rel }, g);
+	if (escape) {
+		return deny(escape);
+	}
 	if (autoApprovesWrites(g)) {
 		return { behavior: 'allow' };
 	}
-	const existing = await readText(path.resolve(root, rel.rel));
+	const existing = await readBytes(path.resolve(root, rel.rel));
 	return ask(ctx.approver, {
 		kind: 'write',
 		signature: `write_file:${rel.rel}`,
@@ -333,6 +347,36 @@ async function decide(toolName: string, input: Record<string, unknown>, ctx: Bri
 		preview: previewWrite(toolName, input),
 		previewLanguage: toolName === 'Write' ? '' : 'diff',
 	}, 'change');
+}
+
+/**
+ * Puts the harness's questions to the user, one card each, and hands the answers back in the call's own
+ * input, which is where the harness looks for them.
+ */
+async function askUser(input: Record<string, unknown>, approver: ToolApprover): Promise<ToolVerdict> {
+	const questions = (Array.isArray(input.questions) ? input.questions : []) as Record<string, unknown>[];
+	const answers: Record<string, string> = {};
+	for (const entry of questions) {
+		const question = str(entry?.question).trim();
+		const offered = (Array.isArray(entry?.options) ? entry.options as Record<string, unknown>[] : [])
+			.map((option): AskOption => ({ label: str(option?.label).trim(), description: str(option?.description).trim() || undefined }))
+			.filter(option => option.label);
+		if (!question) {
+			continue;
+		}
+		const surplus = offered.slice(MAX_ASK_OPTIONS).map(option => option.label);
+		const answer = (await approver.ask({
+			question,
+			options: offered.slice(0, MAX_ASK_OPTIONS),
+			multiSelect: entry.multiSelect === true,
+			detail: surplus.length ? `Also offered, type to choose: ${surplus.join(' · ')}` : undefined,
+		})).trim();
+		if (!answer) {
+			return deny('The user dismissed the question without answering. Proceed with the most reasonable option and say which you chose.');
+		}
+		answers[str(entry.question)] = answer;
+	}
+	return Object.keys(answers).length ? { behavior: 'allow', updatedInput: { ...input, answers } } : deny('The call holds no question.');
 }
 
 /**
@@ -389,13 +433,18 @@ function previewWrite(toolName: string, input: Record<string, unknown>): string 
 	return clip(edits.map(e => `- ${str(e.old_string).split('\n').join('\n- ')}\n+ ${str(e.new_string).split('\n').join('\n+ ')}`).join('\n'));
 }
 
-/** A file's text, or undefined when it does not exist or cannot be read as text. */
-async function readText(file: string): Promise<string | undefined> {
+/** A file's contents, or undefined when it does not exist or cannot be read. */
+async function readBytes(file: string): Promise<Buffer | undefined> {
 	try {
-		return await fs.promises.readFile(file, 'utf8');
+		return await fs.promises.readFile(file);
 	} catch {
 		return undefined;
 	}
+}
+
+/** Whether text decoded from these bytes gives them back: false for UTF-16, Windows-1252 and binary files. */
+function isUtf8(bytes: Buffer): boolean {
+	return Buffer.from(bytes.toString('utf8'), 'utf8').equals(bytes);
 }
 
 /**
@@ -410,6 +459,16 @@ export function toStormcoderCall(id: string, name: string, input: Record<string,
 			args: { path: pathOf(input), edits: edits.map(e => ({ oldText: str(e.old_string), newText: str(e.new_string), replaceAll: e.replace_all === true })) },
 		});
 	}
+	if (name === 'TodoWrite') {
+		return { id, name: 'update_todos', args: input };
+	}
+	if (name === 'AskUserQuestion') {
+		const questions = Array.isArray(input.questions) ? input.questions as Record<string, unknown>[] : [];
+		return { id, name: 'ask_user', args: { ...input, question: questions.map(q => str(q?.question)).filter(Boolean).join(' · ') } };
+	}
+	if (name === 'Agent' || name === 'Task') {
+		return { id, name: 'spawn_subagent', args: { ...input, goal: str(input.description) || str(input.prompt) } };
+	}
 	return normalizeToolCall({ id, name, args: input });
 }
 
@@ -420,11 +479,11 @@ export function toStormcoderCall(id: string, name: string, input: Record<string,
  * outside what can be captured.
  */
 export class FileTracker {
-	private readonly pending = new Map<string, { abs: string; rel: string; before: string | undefined }>();
+	private readonly pending = new Map<string, { abs: string; rel: string; before: Buffer | undefined }>();
 
 	constructor(private readonly root: string | undefined, private readonly approver: ToolApprover) { }
 
-	/** Captures the file's current text for a write tool call. */
+	/** Captures the file's current contents for a write tool call. */
 	async before(toolUseId: string, toolName: string, input: Record<string, unknown>): Promise<void> {
 		if (!this.root || !WRITE_TOOLS.has(toolName)) {
 			return;
@@ -434,7 +493,7 @@ export class FileTracker {
 			return;
 		}
 		const abs = path.resolve(this.root, rel.rel);
-		this.pending.set(toolUseId, { abs, rel: rel.rel, before: await readText(abs) });
+		this.pending.set(toolUseId, { abs, rel: rel.rel, before: await readBytes(abs) });
 	}
 
 	/** Records the write once the tool has run. A failed call that changed nothing records nothing. */
@@ -444,11 +503,17 @@ export class FileTracker {
 		if (!entry) {
 			return;
 		}
-		const after = await readText(entry.abs);
-		if (after === undefined || after === entry.before) {
+		const after = await readBytes(entry.abs);
+		if (after === undefined || (entry.before && after.equals(entry.before))) {
 			return;
 		}
-		const write: FileWrite = { uri: vscode.Uri.file(entry.abs), path: entry.rel, before: entry.before, after };
+		const { before } = entry;
+		const write: FileWrite = {
+			uri: vscode.Uri.file(entry.abs), path: entry.rel, before: before?.toString('utf8'), after: after.toString('utf8'),
+			// The harness edits files in any encoding. Where text would lose something, Undo works from the bytes.
+			...(before && !isUtf8(before) ? { beforeBytes: before } : {}),
+			...(!isUtf8(after) ? { afterBytes: after } : {}),
+		};
 		this.approver.recordWrite?.(write);
 	}
 

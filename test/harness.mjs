@@ -8,7 +8,7 @@ import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '..');
 
-/** Starts a mock model. `reply(request)` returns text, or `{ tool: { name, args } }` for a tool call. */
+/** Starts a mock model. `reply(request)` returns text, or `{ reasoning?, text?, tool?: { name, args } }`. */
 export async function startMock(reply, { chunkDelay = 0 } = {}) {
 	const seen = [];
 	/** Every GET's path, so a test can assert that something did not phone home. */
@@ -44,7 +44,9 @@ export async function startMock(reply, { chunkDelay = 0 } = {}) {
 				}
 				send({}, 'stop');
 			} else {
+				if (out.reasoning) { send({ role: 'assistant', reasoning_content: out.reasoning }); }
 				if (out.text) { send({ role: 'assistant', content: out.text }); }
+				if (!out.tool) { send({}, 'stop'); res.end('data: [DONE]\n\n'); return; }
 				send({ tool_calls: [{ index: 0, id: 'call_' + seen.length, type: 'function', function: { name: out.tool.name, arguments: JSON.stringify(out.tool.args) } }] });
 				send({}, 'tool_calls');
 			}
