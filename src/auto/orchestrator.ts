@@ -7,6 +7,7 @@ import * as vscode from 'vscode';
 import { AgentCallbacks, AgentOptions, AgentRunner, RunResult } from '../agent/agentRunner';
 import { streamBudgeted } from '../agent/budgetedStream';
 import { contextTurn } from '../agent/context';
+import type { RequestParts } from '../agent/contextUsage';
 import { compactionWindowFor, requestBudgets } from '../agent/contextWindow';
 import { Guardrails } from '../agent/guardrails';
 import { ToolApprover, asString, commandTextOf, normalizeToolCall } from '../agent/tools';
@@ -52,6 +53,8 @@ export interface AutoRunParams {
 	readonly thinking?: boolean;
 	/** `stormcoder.persona.compactPrompt` is `always`: the implementer starts on the compact prompt and condensed schemas. */
 	readonly forceCompactPrompt?: boolean;
+	/** Told what each request of the implementer consists of; see `AgentOptions.onContext`. */
+	readonly onContext?: (assignment: RoleAssignment, parts: RequestParts) => void;
 	/** The skills the base prompt lists, for the planner and the implementer to open. */
 	readonly skills?: readonly Skill[];
 	readonly signal: AbortSignal;
@@ -276,6 +279,8 @@ export class AutoOrchestrator {
 
 	/** See {@link AutoRunParams.skills}; set when the run starts. */
 	private skills: readonly Skill[] = [];
+	/** See {@link AutoRunParams.onContext}. */
+	private onContext: AutoRunParams['onContext'];
 
 	/** Whether this run already said it uses the compact prompt; once covers every phase. */
 	private compactNoted = false;
@@ -352,6 +357,7 @@ export class AutoOrchestrator {
 		this.startedAt = Date.now();
 		this.forceCompactPrompt = !!params.forceCompactPrompt;
 		this.skills = params.skills ?? [];
+		this.onContext = params.onContext;
 		// One credential sweep for all three roles rather than one per role.
 		const memo: CredentialMemo = new Map();
 		// The planner and the implementer are both handed the conversation, so if it carries
@@ -741,6 +747,7 @@ Check each one against the actual code. Fix the ones that are real using your to
 				fastFailRateLimit: candidates.slice(i + 1).some(c => c.ready),
 				...this.budgetFor(provider, a, maxTokens),
 				keepHead: seed.length,
+				onContext: parts => this.onContext?.(a, parts),
 				steering,
 				...this.runLimits(),
 				...this.keyResilienceOptions(a.providerId, a.model),

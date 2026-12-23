@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import type { ContextUsage } from '../agent/contextUsage';
 import type { ReasoningEffort } from '../providers/types';
 
 /**
@@ -252,6 +253,8 @@ export type SessionSummary = Omit<SessionState, 'messages'> & {
 	 * longer be edited. Absent when nothing was compacted, empty when everything was.
 	 */
 	compactedBefore?: string;
+	/** What fills its context, as of its last request; absent until it made one. */
+	contextUsage?: ContextUsage;
 	/** The files the chat's last run changed, while that can still be undone. */
 	undo?: { readonly runId: string; readonly files: string[] };
 };

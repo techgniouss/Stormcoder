@@ -13,8 +13,9 @@ import { describeRestore, FileWrite, RunCheckpoint } from './agent/checkpoint';
 import { CommandTracker } from './agent/workspaceSnapshot';
 import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, compactionThreshold, hasTurnsToCompact, shouldCompact } from './agent/compaction';
 import { ATTACHED_SHARE, contextTurn, estimateMessagesTokens, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
-import { compactionWindowFor, outputFloorFor, replyHeadroom, requestBudgets, summaryThinkingRoom } from './agent/contextWindow';
-import { inEstimate } from './agent/tokenRatio';
+import { compactionWindowFor, contextWindowFor, outputFloorFor, replyHeadroom, requestBudgets, summaryThinkingRoom } from './agent/contextWindow';
+import { inEstimate, tokenRatio } from './agent/tokenRatio';
+import { ContextUsage, contextUsage, describeContextUsage, RequestParts } from './agent/contextUsage';
 import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, resolveWorkspacePath, RunOrigin } from './agent/guardrails';
 import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, renameCommandOwner, renderDiff, stopBackgroundCommands, stopOwnerCommands } from './agent/tools';
 import { lineStat } from './agent/diffStat';
@@ -865,10 +866,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		const userBase = this.registry.getSystemPrompt();
 		const rules = await this.rules.getRules(rulesLimit(budgetTokens));
 		const memory = await this.memoryBlock(sessionId);
-		return {
-			full: await this.withSkills(appendMemory(appendRules(personaBase(env, userBase), rules), memory), tools, budgetTokens),
-			compact: appendMemory(appendRules(personaBase(env, userBase, true), rules, COMPACT_RULES_CHARS), memory, COMPACT_MEMORY_CHARS),
-		};
+		const plain = { full: personaBase(env, userBase), compact: personaBase(env, userBase, true) };
+		const full = await this.withSkills(appendMemory(appendRules(plain.full, rules), memory), tools, budgetTokens);
+		const compact = appendMemory(appendRules(plain.compact, rules, COMPACT_RULES_CHARS), memory, COMPACT_MEMORY_CHARS);
+		if (sessionId) {
+			this.guidanceTokens.set(sessionId, {
+				full: estimateTokens(full) - estimateTokens(plain.full), compact: estimateTokens(compact) - estimateTokens(plain.compact),
+				// The mode's own instructions come on top; the full prompt is longer than this by far.
+				compactSystem: estimateTokens(compact) + 400,
+			});
+		}
+		return { full, compact };
 	}
 
 	/** Project memory as read when each chat session first needed it; see {@link memoryBlock}. */
@@ -1272,6 +1280,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			provider: session.provider,
 			model: session.model,
 			effort: session.effort,
+			contextUsage: this.contextUse.get(session.id),
 			worktree: session.worktree,
 			// Set only while Stop holds the queue back: see `pauseQueue`.
 			...(this.queueDrains.isPaused(session.id) ? { queuePaused: true } : {}),
@@ -5014,7 +5023,7 @@ ${context.content}` }
 			try {
 				await withProviderResilience(this.registry, providerId, model, async apiKey => {
 					text = '';
-					truncated = (await provider.streamChat({ ...params, apiKey, messages, maxTokens, onToken: delta => { text += delta; } }))?.truncated === true;
+					truncated = (await provider.streamChat({ ...params, apiKey, messages, maxTokens: maxTokens + summaryThinkingRoom(providerId, model), onToken: delta => { text += delta; } }))?.truncated === true;
 				});
 			} catch (err) {
 				problem = err instanceof Error ? err.message : String(err);
@@ -5034,6 +5043,9 @@ ${context.content}` }
 		if (!this.sessionStore.applyCompaction(sessionId, summary, res.replaced, basis)) {
 			return 'The conversation changed while it was being summarized, so the summary was not used.';
 		}
+		// What the tools returned in earlier messages goes with the turns it belonged to: that is most of what there is to free.
+		this.toolReplay.forget(sessionId);
+		this.refreshContextUse(sessionId);
 		post({ type: 'compacted', summary, replaced: res.replaced, compactedBefore: this.sessionStore.compactedBefore(sessionId) });
 		return `Compacted ${res.replaced} earlier message(s) (~${Math.round(res.before / 1000)}k → ~${Math.round(res.after / 1000)}k tokens).`;
 	}
@@ -5096,6 +5108,7 @@ ${context.content}` }
 			compare: prompt => { void this.compareModels(sessionId, prompt, origin); },
 			memory: args => { void this.handleMemorySlash(args, text => this.tell(origin, sessionId, text), sessionId); },
 			effort: args => { this.tell(origin, sessionId, this.effortCommand(sessionId, args)); },
+			context: () => { void this.contextReport(sessionId).then(text => this.tell(origin, sessionId, text)); },
 			undoRun: () => { void this.undoLastRun(sessionId, origin); },
 			listSkills: () => skillsSnapshot,
 		};
@@ -5230,6 +5243,12 @@ ${context.content}` }
 						forceCompactPrompt: compactSetting === 'always',
 						thinking: vscode.workspace.getConfiguration('stormcoder').get<boolean>('persona.thinking') !== false,
 						skills: await this.runSkills(),
+						onContext: (a, parts) => {
+							const used = this.registry.getProvider(a.providerId);
+							if (used) {
+								this.noteContext(sessionId, used, a.model, this.configuredContextTokens(a.model, this.registry.getMaxTokens(), a.providerId), parts);
+							}
+						},
 						steering: () => this.drainSteering(sessionId, runId),
 					},
 					{
@@ -5435,6 +5454,9 @@ ${context.content}` }
 		let truncated = false;
 		let compactPrompt = false;
 		const contextBudget = this.configuredContextTokens(params.model, params.maxTokens, provider.info.id);
+		const system = messages[0]?.role === 'system' ? estimateTokens(messages[0].content) : 0;
+		const parts = { system, tools: 0, chat: estimateMessagesTokens(messages) - system };
+		this.noteContext(sessionId, provider, params.model, contextBudget, parts);
 		try {
 			// Trims to the budget and, if the backend still refuses the request as too big,
 			// retries once inside the ceiling it named. Shared with the Auto pipeline's text
@@ -5457,6 +5479,7 @@ ${context.content}` }
 		// succeeded — the same "after a successful request" hook point `keyResilienceOptions`
 		// uses for the agent-loop path.
 		this.maybeNoticeRateLimit(provider, params.model, post);
+		this.noteContext(sessionId, provider, params.model, contextBudget, parts);
 		if (compactPrompt) {
 			this.noticeCompactPrompt(provider.info.id, params.model,
 				`${params.model}'s request budget (~${Math.round(contextBudget / 1000)}k tokens) is too small for the full instructions, so it is sent the compact prompt: condensed instructions, project rules shortened, active skills left out.`, post);
@@ -5681,6 +5704,83 @@ ${context.content}` }
 		return { ok: true, delivered: 'queued' };
 	}
 
+	/** What fills each chat's context, as of its last request; see {@link noteContext}. */
+	private readonly contextUse = new Map<string, ContextUsage>();
+	/** The size of the rules, memory and skills in the last full and compact prompt of a chat, in estimated tokens. */
+	private readonly guidanceTokens = new Map<string, { full: number; compact: number; compactSystem: number }>();
+
+	/** Where a chat on this model is summarized, in real tokens. */
+	private compactsAt(provider: ChatProvider, model: string, contextBudget: number): number {
+		return compactionThreshold(this.windowFor(provider.info.id, model), contextBudget, provider.info.cachesPrompts ? CACHED_COMPACT_TRIGGER : COMPACT_TRIGGER);
+	}
+
+	/** Takes in what a request of a chat consists of, and tells the desktop window's meter. */
+	private noteContext(sessionId: string, provider: ChatProvider, model: string, contextBudget: number, parts: RequestParts): void {
+		const guidance = this.guidanceTokens.get(sessionId);
+		const rules = !guidance ? 0 : parts.system <= guidance.compactSystem ? guidance.compact : guidance.full;
+		const known = this.contextUse.get(sessionId);
+		const next = contextUsage(parts, rules, tokenRatio(provider.info.id, model), model, this.compactsAt(provider, model, contextBudget),
+			contextWindowFor(model, this.modelCache.get(provider.info.id), vscode.workspace.getConfiguration('stormcoder').get<number>('agent.maxContextTokens')));
+		if (known && JSON.stringify(known) === JSON.stringify(next)) {
+			return;
+		}
+		this.setContextUse(sessionId, next);
+	}
+
+	/** Shows a chat's meter as `usage`, or takes it away. The desktop's alone: a phone has no room for it. */
+	private setContextUse(sessionId: string, usage: ContextUsage | undefined): void {
+		if (usage) {
+			this.contextUse.delete(sessionId);
+			this.contextUse.set(sessionId, usage);
+			for (const old of [...this.contextUse.keys()].filter(id => !this.sessionStore.getSession(id))) {
+				this.contextUse.delete(old);
+				this.guidanceTokens.delete(old);
+			}
+		} else if (!this.contextUse.delete(sessionId)) {
+			return;
+		}
+		this.bus.postTo(WEBVIEW_SINK_ID, { type: 'contextUsage', sessionId, usage: usage ?? null });
+	}
+
+	/** After the chat's own turns changed without a request (a summary, an edit), the meter follows them. */
+	private refreshContextUse(sessionId: string): void {
+		const known = this.contextUse.get(sessionId);
+		const history = this.sessionStore.sendableMessages(sessionId);
+		if (!known || !history.length) {
+			this.setContextUse(sessionId, undefined);
+			return;
+		}
+		const chat = estimateMessagesTokens(this.sanitizeHistory(history));
+		this.setContextUse(sessionId, { ...known, used: known.used - known.parts.chat + chat, parts: { ...known.parts, chat } });
+	}
+
+	/** `/context`: what fills this chat's context, from its last request or, before there is one, from what the next would carry. */
+	private async contextReport(sessionId: string): Promise<string> {
+		if (this.engineHost.enabled) {
+			return 'The Claude Code engine manages this chat\'s context itself, so Stormcoder has no figures for it.';
+		}
+		const known = this.contextUse.get(sessionId);
+		if (known) {
+			return describeContextUsage(known);
+		}
+		const session = this.sessionStore.getSession(sessionId);
+		const providerId = session?.provider && session.provider !== AUTO_PROVIDER ? session.provider : this.registry.getDefaultProviderId();
+		const provider = this.registry.getProvider(providerId);
+		if (!session || !provider) {
+			return 'Pick a model first: how much fits depends on it.';
+		}
+		const model = session.provider === providerId && session.model?.trim() || this.registry.getModel(providerId);
+		const budget = this.configuredContextTokens(model, this.effectiveMaxTokens(session.mode, false, providerId, model), providerId);
+		const tools = session.mode === 'agent' || this.modelToolCapable(providerId, provider, model);
+		const prompts = await this.systemPrompts(session.mode, false, tools && session.mode !== 'agent', sessionId, budget);
+		this.noteContext(sessionId, provider, model, budget, {
+			system: estimateTokens(prompts.full), tools: tools ? TOOL_DEFINITION_TOKENS : 0,
+			chat: estimateMessagesTokens(this.sanitizeHistory(this.sessionStore.sendableMessages(sessionId))),
+		});
+		const usage = this.contextUse.get(sessionId);
+		return usage ? describeContextUsage(usage) : 'There is nothing to measure yet.';
+	}
+
 	/** What {@link ToolReplay} needs to know about the model a request goes to. */
 	private replayTarget(provider: ChatProvider, model: string, contextBudget: number): ReplayTarget {
 		return { provider: provider.info.id, model, budget: inEstimate(provider.info.id, model, contextBudget), cached: !!provider.info.cachesPrompts };
@@ -5727,6 +5827,7 @@ ${context.content}` }
 		const approver = this.approverFor(sessionId, runId, params.signal);
 		const runner = new AgentRunner(provider, approver, Math.min(configured, MAX_READ_ONLY_STEPS), {
 			readOnly: true,
+			onContext: parts => this.noteContext(sessionId, provider, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id), parts),
 			skills: await this.runSkills(),
 			guardrails,
 			maxContextTokens: this.configuredContextTokens(params.model, params.maxTokens, provider.info.id),
@@ -5784,6 +5885,7 @@ ${context.content}` }
 		this.dropForeignSteering(sessionId, runId);
 		const runner = new AgentRunner(provider, this.approverFor(sessionId, runId, params.signal), maxSteps, {
 			mcp: this.mcp,
+			onContext: parts => this.noteContext(sessionId, provider, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id), parts),
 			skills: await this.runSkills(),
 			guardrails,
 			maxContextTokens: this.configuredContextTokens(params.model, params.maxTokens, provider.info.id),
@@ -6664,6 +6766,7 @@ ${CHAT_APP_HTML}
 	<script nonce="${nonce}" src="${mediaUri('highlight.js')}"></script>
 	<script nonce="${nonce}" src="${mediaUri('glyphs.js')}"></script>
 	<script nonce="${nonce}" src="${mediaUri('toolGroups.js')}"></script>
+	<script nonce="${nonce}" src="${mediaUri('contextMeter.js')}"></script>
 	<script nonce="${nonce}" src="${mediaUri('markdown.js')}"></script>
 	<script nonce="${nonce}" src="${mediaUri('main.js')}"></script>
 </body>

@@ -18,6 +18,7 @@ import { promptTokens, withUsage } from '../usage/usageLog';
 import { budgetsForCeiling, summaryThinkingRoom } from './contextWindow';
 import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, compactionThreshold, shouldCompact } from './compaction';
 import { capToolOutput, compactToolSpecs, elidedToolCallIds, estimateMessagesTokens, estimateTokens, estimateToolsTokens, isContextLengthError, needsCompactPrompt, parseTokenLimit, pruneToolOutput, replayedReasoningTokens, trimMessages, withSystemPrompt } from './context';
+import type { RequestParts } from './contextUsage';
 import { runHooks } from './hooks';
 import { USE_SKILL_TOOL, openSkill } from './skillTool';
 import { inEstimate, noteTokens } from './tokenRatio';
@@ -539,6 +540,8 @@ export interface AgentOptions {
 	 * small-budget model makes the same switch on every run. Absent, the run notes it itself.
 	 */
 	onCompactPrompt?: (notice: string) => void;
+	/** Told what each request of the run consists of, before it is sent and again once the provider has counted it. */
+	onContext?: (parts: RequestParts) => void;
 	/** The skills this run may open with `use_skill`. The system prompt lists them. */
 	skills?: readonly Skill[];
 	/** Send {@link compactSystemPrompt} and the condensed schemas from the first request, whatever the budget. */
@@ -670,6 +673,7 @@ export class AgentRunner {
 	private compactionsWithoutRelief = 0;
 	private contextBudget: number;
 	private readonly skills: readonly Skill[];
+	private readonly onContext?: (parts: RequestParts) => void;
 	/** Ids of the skills opened so far, to be named again after a summary. */
 	private readonly openedSkills = new Set<string>();
 	/** The run's own conversation, for {@link transcript}. */
@@ -818,6 +822,7 @@ export class AgentRunner {
 		this.onStepSuccess = opts?.onStepSuccess;
 		this.a2a = opts?.a2a;
 		this.skills = this.depth ? [] : opts?.skills ?? [];
+		this.onContext = opts?.onContext;
 		this.compactSystem = opts?.compactSystemPrompt;
 		this.onCompactPrompt = opts?.onCompactPrompt;
 		// The user chose it, so there is nothing to announce.
@@ -2103,9 +2108,14 @@ export class AgentRunner {
 	/** One model step, with the prompt size its provider reports taken into account from the next step on. */
 	private counted(request: () => AgentRequest): Promise<AgentStep> {
 		const built = request();
-		const estimated = this.lastPromptTokens + this.toolOverhead() + this.reasoningOverhead(built.messages);
+		const system = built.messages[0]?.role === 'system' ? estimateTokens(built.messages[0].content) : 0;
+		const parts: RequestParts = { system, tools: this.toolOverhead(), chat: this.lastPromptTokens - system + this.reasoningOverhead(built.messages) };
+		this.onContext?.(parts);
 		return withUsage(
-			usage => noteTokens(this.provider.info.id, built.model, estimated, promptTokens(usage)),
+			usage => {
+				noteTokens(this.provider.info.id, built.model, parts.system + parts.tools + parts.chat, promptTokens(usage));
+				this.onContext?.(parts);
+			},
 			() => this.provider.runAgentStep!(built),
 		);
 	}

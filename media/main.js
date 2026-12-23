@@ -37,7 +37,7 @@
 	 * @typedef {{ label: string, content: string, keep?: boolean }} Attached text attached to the composer; `keep` marks what an edited prompt already had, whose text only the host holds
 	 * @typedef {{ mentions?: string[], images?: {mimeType:string,data:string}[], context?: Attached }} Extras what a queued message carries besides its text
 	 * @typedef {{ content: string, status: 'pending'|'in_progress'|'completed' }} Todo
-	 * @typedef {{ id: string, title: string, messages: Msg[], streaming: boolean, pending: string|null, queue: string[], queueExtras?: Extras[], queuePaused?: boolean, todos?: Todo[], runId?: string, runMode?: string, steerable?: boolean, compactSummary?: string, compactedBefore?: string, mode?: string, effort?: string, provider?: string, model?: string, lastSent?: { turnId: string, extras: Extras }, undo?: { runId: string, files: string[] }, worktree?: { path: string, branch: string } }} Session
+	 * @typedef {{ id: string, title: string, messages: Msg[], streaming: boolean, pending: string|null, queue: string[], queueExtras?: Extras[], queuePaused?: boolean, todos?: Todo[], runId?: string, runMode?: string, steerable?: boolean, contextUsage?: any, compactSummary?: string, compactedBefore?: string, mode?: string, effort?: string, provider?: string, model?: string, lastSent?: { turnId: string, extras: Extras }, undo?: { runId: string, files: string[] }, worktree?: { path: string, branch: string } }} Session
 	 */
 	/**
 	 * All chat tabs — the RENDERING CACHE, not the source of truth. Session ownership lives
@@ -212,6 +212,8 @@
 		modelSelect: /** @type {HTMLSelectElement} */ ($('modelSelect')),
 		effortSelect: /** @type {HTMLSelectElement} */ ($('effortSelect')),
 		modelGone: /** @type {HTMLButtonElement} */ ($('modelGone')),
+		contextMeter: $('contextMeter'),
+		contextPopover: $('contextPopover'),
 		autoSummary: $('autoSummary'),
 		refreshModels: $('refreshModels'),
 		settingsButton: $('settingsButton'),
@@ -681,8 +683,17 @@
 		els.messages.setAttribute('aria-busy', String(!!cur()?.streaming));
 	}
 
+	/** The ring that shows how full the active chat's context is; it belongs to the chat, like the transcript. */
+	const contextMeter = typeof StormContextMeter === 'undefined' ? undefined : StormContextMeter.create({
+		button: els.contextMeter,
+		popover: els.contextPopover,
+		canCompact: () => !cur()?.streaming,
+		onCompact: () => { const s = cur(); if (s) { postSlash(s, '/compact', {}, false); } },
+	});
+
 	function drawTranscript() {
 		const s = cur();
+		contextMeter?.show(s?.contextUsage);
 		const keepScroll = renderKeepScroll;
 		renderStashChip();
 		if (pendingEdit && (!s || pendingEdit.sessionId !== s.id)) { pendingEdit = null; }
@@ -5814,7 +5825,7 @@
 	const CHAT_ONLY_MESSAGES = [
 		'token', 'agentStepStart', 'agentStepEnd', 'toolStart', 'toolEnd',
 		'done', 'newChat', 'inline', 'autoPhase', 'autoSummary', 'editProposal', 'compacted', 'steerable', 'steerRejected', 'turnRejected',
-		'historyResults', 'approvalRequest', 'askRequest', 'promptCancel', 'mentionResults',
+		'historyResults', 'contextUsage', 'approvalRequest', 'askRequest', 'promptCancel', 'mentionResults',
 		// Session-ownership traffic (see i-need-your-help-unified-scott.md's "remote control"
 		// plan): the detached Settings tab shares no live conversation, so a `sessions`/
 		// `transcript` push (or a run announcing itself via `runStart`) has nothing to attach
@@ -6255,6 +6266,13 @@
 					if (known) { known.undone = true; }
 				}
 				if (s.id === activeSessionId) { renderChanges(s); linkFiles(); scrollToBottom(); }
+				break;
+			}
+			case 'contextUsage': {
+				const s = sessionFor(msg);
+				if (!s) { break; }
+				s.contextUsage = msg.usage || undefined;
+				if (s.id === activeSessionId) { contextMeter?.show(s.contextUsage); }
 				break;
 			}
 			case 'todos': {
