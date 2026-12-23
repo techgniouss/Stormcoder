@@ -544,6 +544,21 @@ export interface AgentOptions {
 /** Numbers the runs nobody named, so their background commands do not mix. */
 let anonymousRuns = 0;
 
+/** Most chats whose seen files are remembered; the one used longest ago goes first. */
+const MAX_SEEN_CHATS = 40;
+const SEEN_BY_CHAT = new Map<string, SeenFiles>();
+
+/** What a chat has seen, across its messages: the user edits files between two of them as well. */
+function seenByChat(owner: string): SeenFiles {
+	const seen = SEEN_BY_CHAT.get(owner) ?? new SeenFiles();
+	SEEN_BY_CHAT.delete(owner);
+	SEEN_BY_CHAT.set(owner, seen);
+	for (const old of [...SEEN_BY_CHAT.keys()].slice(0, Math.max(0, SEEN_BY_CHAT.size - MAX_SEEN_CHATS))) {
+		SEEN_BY_CHAT.delete(old);
+	}
+	return seen;
+}
+
 /**
  * Runs the autonomous agent loop: repeatedly asks the model what to do, executes any
  * requested tools (with approval + guardrails for side effects), and feeds the results
@@ -564,8 +579,8 @@ export class AgentRunner {
 	private request?: ChatMessage;
 	/** Tool output the model was shown only part of. */
 	private readonly outputs = new OutputStore();
-	/** The version of each file this run last read or wrote. */
-	private readonly seen = new SeenFiles();
+	/** The version of each file this chat last read or wrote. A delegate keeps its own: it has not seen what its parent has. */
+	private readonly seen: SeenFiles;
 	/** When each file in {@link answeredReads} was read, so a change made outside the run is noticed. */
 	private readonly readStamps = new Map<string, string>();
 	/** The call that ran last and how many times in a row, for {@link REPEAT_REMINDERS}. */
@@ -574,6 +589,8 @@ export class AgentRunner {
 	private readonly movedCommands = new Set<string>();
 	/** How many writes the run had made when each background command started. */
 	private readonly startedAtWrite = new Map<string, number>();
+	/** Every command this runner started that went on after its call. */
+	private readonly startedCommands = new Set<string>();
 	private writes = 0;
 	/** Whether this run was handed work, so the completion gate never treats it as chat. */
 	private readonly expectsWork: boolean;
@@ -748,6 +765,7 @@ export class AgentRunner {
 		this.compactTrigger = provider.info.cachesPrompts ? CACHED_COMPACT_TRIGGER : COMPACT_TRIGGER;
 		this.maxRunMs = opts?.maxRunMs ?? DEFAULT_MAX_RUN_MS;
 		this.owner = opts?.owner ?? approver.owner ?? `run-${++anonymousRuns}`;
+		this.seen = this.depth ? new SeenFiles() : seenByChat(this.owner);
 		this.traceTiming = opts?.traceTiming ?? false;
 		this.now = opts?.now ?? Date.now;
 		this.onKeyFailure = opts?.onKeyFailure;
@@ -926,8 +944,9 @@ export class AgentRunner {
 
 			// A background command that has ended says so once, here, rather than being polled for.
 			// The same place as steering, for the same reason.
-			if (!this.readOnly && this.depth === 0) {
-				for (const notice of takeFinishedCommands(this.owner)) {
+			if (!this.readOnly) {
+				// A delegate hears only of the commands it started itself; the rest are its parent's.
+				for (const notice of takeFinishedCommands(this.owner, this.outputs, this.depth ? this.startedCommands : undefined)) {
 					messages.splice(messages.length - carryTurns, 0, { role: 'user', content: notice.text });
 					callbacks.onNote(`Background command ${notice.finished.ok ? 'finished' : 'ended'}: ${truncate(notice.finished.command, 80)}`);
 					this.recordFinished(notice.finished);
@@ -1473,7 +1492,12 @@ export class AgentRunner {
 			this.recordFinished(outcome.finished);
 			return;
 		}
+		if (outcome?.leftoverId) {
+			this.movedCommands.add(outcome.leftoverId);
+			this.startedCommands.add(outcome.leftoverId);
+		}
 		if (outcome?.backgroundId) {
+			this.startedCommands.add(outcome.backgroundId);
 			this.startedAtWrite.set(outcome.backgroundId, this.writes);
 			if (!asBoolean(call.args.background)) {
 				this.movedCommands.add(outcome.backgroundId);
@@ -1505,12 +1529,12 @@ export class AgentRunner {
 			// run that did all its work through an MCP filesystem server would sail past
 			// the verification gate untouched.
 			this.unverifiedWrites = true;
+			this.writes++;
 		}
 	}
 
 	/** A background command ended. If it checked the code, and the code is still what it checked, that counts. */
 	private recordFinished(done: { readonly id: string; readonly command: string; readonly ok: boolean }): void {
-		this.movedCommands.delete(done.id);
 		if (done.ok && this.startedAtWrite.get(done.id) === this.writes) {
 			this.ranCommands.push(done.command);
 			if (isVerificationCommand(done.command)) {
@@ -2138,6 +2162,7 @@ export class AgentRunner {
 				// A write-capable delegate may have changed anything; the parent must not
 				// then declare the task verified on the strength of an earlier build.
 				this.unverifiedWrites = true;
+				this.writes++;
 			}
 			if (this.guardrails.parallelResearch && readOnly.length > 1) {
 				outcomes.push(...await Promise.all(readOnly.map(runOne)));

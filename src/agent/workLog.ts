@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { ToolCall } from '../providers/types';
-import { asBoolean, commandTextOf, isVerificationCommand, normalizeToolCall } from './tools';
+import { STILL_RUNNING_PREFIX, asBoolean, commandTextOf, isVerificationCommand, normalizeToolCall } from './tools';
 
 /** Most characters the digest keeps; the oldest lines are dropped first. */
 const MAX_DIGEST_CHARS = 3_000;
@@ -33,7 +33,10 @@ export class WorkLog {
 		const path = typeof call.args.path === 'string' ? call.args.path : '';
 		const flag = isError ? ' (failed)' : '';
 		let line: string | undefined;
-		if (call.name === 'run_command' && !asBoolean(call.args.background) && isVerificationCommand(commandTextOf(call.args))) {
+		// A check that went on in the background has not passed or failed yet.
+		const check = call.name === 'run_command' && !asBoolean(call.args.background) && !result.startsWith(STILL_RUNNING_PREFIX)
+			&& isVerificationCommand(commandTextOf(call.args));
+		if (check) {
 			this.lastVerify = commandTextOf(call.args).replace(/\s+/g, ' ').trim().slice(0, 60);
 			this.lastVerifyFailed = isError;
 		}
@@ -42,7 +45,7 @@ export class WorkLog {
 				this.changed.add(path);
 				this.verifiedSinceWrite = false;
 				this.lastVerifyFailed = false;
-			} else if (call.name === 'run_command' && !asBoolean(call.args.background) && isVerificationCommand(commandTextOf(call.args))) {
+			} else if (check) {
 				this.verifiedSinceWrite = true;
 			}
 		}

@@ -69,9 +69,12 @@ function powerShellKind(path: string | undefined): 'pwsh' | 'powershell' | undef
 const POWERSHELL_UTF8 = 'try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; $OutputEncoding = [Console]::OutputEncoding } catch { }\n';
 /**
  * `-Command` turns every failure into exit code 1. This passes on the code the program really
- * returned. On its own line, so a command that ends in a comment does not swallow it.
+ * returned. On its own line, so a command that ends in a comment does not swallow it. Windows
+ * PowerShell 5.1 also calls a program that wrote to a redirected stderr (`2>&1`) a failure when it
+ * exited with 0; the kind of its last error tells that case apart.
  */
-const POWERSHELL_EXIT = '\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }';
+const POWERSHELL_EXIT = '\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; '
+	+ 'if ($LASTEXITCODE -eq 0 -and $Error.Count -and "$($Error[0].FullyQualifiedErrorId)" -like "NativeCommandError*") { exit 0 }; exit 1 }';
 
 /**
  * The exact program and arguments for a command that must not go through Node's own `shell`

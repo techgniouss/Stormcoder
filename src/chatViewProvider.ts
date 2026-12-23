@@ -16,7 +16,7 @@ import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TO
 import { contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
 import { contextWindowFor, requestBudgets } from './agent/contextWindow';
 import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, RunOrigin } from './agent/guardrails';
-import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, renameCommandOwner, stopBackgroundCommands } from './agent/tools';
+import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, renameCommandOwner, stopBackgroundCommands, stopOwnerCommands } from './agent/tools';
 import { AutoOrchestrator, describePinnedModelError, fallbackNote, isModelError, nextCandidate, reviewSystem } from './auto/orchestrator';
 import { EngineHost, buildTranscriptSeed, parseTarget, readEngineSetting } from './engine/engineHost';
 import type { EngineCallbacks } from './engine/claudeEngine';
@@ -1822,15 +1822,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 					break;
 				}
 				const result = this.sessionStore.closeSession(message.sessionId);
-				if (release === 'remove' && closing?.worktree) {
-					this.removeSessionWorktree(closing.worktree.path);
-				}
+				// Not only `abortSessionId`: a run still assembling its prompt is not `streaming` yet,
+				// but its request is already registered and would otherwise outlive the closed tab.
+				// The run and its commands go first: a server still going in a worktree would keep its folder locked.
+				this.activeRequests.get(message.sessionId)?.abort();
+				void stopOwnerCommands(message.sessionId).then(() => {
+					if (release === 'remove' && closing?.worktree) {
+						this.removeSessionWorktree(closing.worktree.path);
+					}
+				});
 				this.checkpoints.delete(message.sessionId);
 				this.queueDrains.sessionClosed(message.sessionId);
 				this.forgetEngineNotes(message.sessionId);
-				// Not only `abortSessionId`: a run still assembling its prompt is not `streaming` yet,
-				// but its request is already registered and would otherwise outlive the closed tab.
-				this.activeRequests.get(message.sessionId)?.abort();
 				this.persistSessionState();
 				void this.persistAndPostHistory();
 				this.postSessions();
