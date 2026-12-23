@@ -17,18 +17,31 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: node scripts/build-tests.mjs && node scripts/run-tests.mjs
+      # Each of these runs even when an earlier one failed: a single red step used to hide all the others.
       - run: node bench/validate.mjs && node bench/run.mjs --provider oracle --tasks 01 10 12
+        if: ${{ !cancelled() }}
       - run: node test/e2e.mjs
+        if: ${{ !cancelled() }}
       - run: node test/multi-account-e2e.mjs
+        if: ${{ !cancelled() }}
       - run: node test/update-e2e.mjs
+        if: ${{ !cancelled() }}
       - run: node test/custom-e2e.mjs
+        if: ${{ !cancelled() }}
       - run: node test/memory-e2e.mjs
+        if: ${{ !cancelled() }}
       - run: node test/remote-e2e.mjs
+        if: ${{ !cancelled() }}
       - run: node test/commands-e2e.mjs
+        if: ${{ !cancelled() }}
       - run: node test/android-shell.mjs
+        if: ${{ !cancelled() }}
       - run: xvfb-run -a node test/electron-smoke.mjs
+        if: ${{ !cancelled() }}
       - run: xvfb-run -a node test/bench-appkeys.mjs
+        if: ${{ !cancelled() }}
       - name: Relay worker tests
+        if: ${{ !cancelled() }}
         run: cd openvs-relay && npm ci && node scripts/run-tests.mjs
   # The rest of the browser tests `npm test` runs, side by side with the job above.
   browser:

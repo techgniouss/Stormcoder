@@ -53,6 +53,8 @@ try {
 		await card.locator('.account-dot').first().waitFor();
 	};
 	const claude = settings.locator('.provider-card').filter({ has: settings.locator('.sign-in-code') });
+	// A provider with nothing set up sits in the collapsed "Not configured" group.
+	await settings.locator('.provider-unconfigured > summary').click();
 	await claude.getByRole('button', { name: 'Use authorization code', exact: true }).waitFor();
 	assert.match(await claude.locator('.sign-in').innerText(), /browser/);
 	await page.click('[data-view=chat]');
