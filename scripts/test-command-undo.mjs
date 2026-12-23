@@ -1,0 +1,187 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Stormcoder contributors. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+// Undo for what a shell command changed: src/agent/workspaceSnapshot.ts against real git and
+// real folders, then RunCheckpoint putting the files back byte for byte.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import Module from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+
+const vscodeStub = { workspace: {}, Uri: {} };
+const load = Module._load;
+Module._load = function (request, ...rest) {
+	return request === 'vscode' ? vscodeStub : load.apply(this, [request, ...rest]);
+};
+const { CommandTracker } = await import('../out/agent/workspaceSnapshot.js');
+const { RunCheckpoint } = await import('../out/agent/checkpoint.js');
+
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'stormcoder-undo-')));
+const store = path.join(tmp, 'store');
+const trash = [];
+const uri = p => ({ fsPath: p, toString: () => `file://${p}` });
+const diskFs = {
+	readFile: async u => new Uint8Array(fs.readFileSync(u.fsPath)),
+	writeFile: async (u, c) => { fs.mkdirSync(path.dirname(u.fsPath), { recursive: true }); fs.writeFileSync(u.fsPath, c); },
+	delete: async (u, o) => { assert.ok(o?.useTrash, 'nothing is deleted for good'); trash.push([path.basename(u.fsPath), fs.readFileSync(u.fsPath)]); fs.rmSync(u.fsPath); },
+};
+const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const put = (root, rel, body) => { fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true }); fs.writeFileSync(path.join(root, rel), body); };
+const read = (root, rel) => fs.readFileSync(path.join(root, rel));
+/** Every file under .git with its bytes, to prove the project's own repository is never written. */
+const repoState = root => {
+	const out = {};
+	(function walk(dir) {
+		for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+			const p = path.join(dir, e.name);
+			if (e.isDirectory()) { walk(p); } else { out[path.relative(root, p)] = fs.readFileSync(p).toString('base64'); }
+		}
+	}(path.join(root, '.git')));
+	return out;
+};
+const isSecret = rel => /(^|\/)\.env$/.test(rel);
+const tracker = new CommandTracker(store, isSecret);
+/** Runs `change` as if it were a command and returns what the tracker saw, by path. */
+const around = async (root, change, owner = 'chat-1') => {
+	const watch = await tracker.start(root, owner);
+	assert.ok(watch, 'the folder can be tracked');
+	await change();
+	const found = await tracker.finish(watch);
+	return { ...found, byPath: Object.fromEntries(found.changes.map(c => [c.path, c])) };
+};
+const undo = async (root, ...results) => {
+	const cp = new RunCheckpoint();
+	for (const r of results) {
+		for (const c of r.changes) { cp.recordCommand({ uri: uri(path.join(root, c.path)), path: c.path, before: c.before, after: c.after }); }
+	}
+	return { report: await cp.restore(diskFs), cp };
+};
+
+// 1. A repository set up the way Git for Windows sets one up: line endings are converted on the
+//    way in. What comes back must still be the bytes that were on disk.
+{
+	const root = path.join(tmp, 'repo');
+	fs.mkdirSync(root);
+	git(root, 'init', '-q');
+	git(root, 'config', 'core.autocrlf', 'true');
+	put(root, '.gitattributes', '*.sh text eol=lf\n*.txt text eol=crlf\n*.up filter=upper\n');
+	git(root, 'config', 'filter.upper.clean', 'tr a-z A-Z');
+	put(root, '.gitignore', 'dist/\n');
+	put(root, 'src/crlf.ts', 'one\r\ntwo\r\n');
+	put(root, 'src/mixed.txt', 'a\r\nb\nc\r\n');
+	put(root, 'src/logo.bin', Buffer.from([0, 255, 13, 10, 10, 0, 128]));
+	put(root, 'src/[id] page é.tsx', 'x\n');
+	put(root, 'src/gone.ts', 'delete me\r\n');
+	put(root, 'src/keep.up', 'lower case\n');
+	put(root, 'dist/out.js', 'old build');
+	put(root, '.env', 'KEY=1');
+	git(root, 'add', '-A');
+	git(root, 'commit', '-qm', 'first');
+	put(root, 'src/crlf.ts', 'one\r\ntwo\r\nuncommitted\r\n');
+	const before = Object.fromEntries(['src/crlf.ts', 'src/mixed.txt', 'src/logo.bin', 'src/[id] page é.tsx', 'src/gone.ts', 'src/keep.up'].map(p => [p, read(root, p)]));
+	await tracker.start(root, 'warm').then(w => tracker.finish(w));
+	const repoBefore = repoState(root);
+
+	const res = await around(root, () => {
+		put(root, 'src/crlf.ts', 'one\ntwo\n');
+		put(root, 'src/mixed.txt', 'a\nb\nc\n');
+		put(root, 'src/logo.bin', Buffer.from([1, 2, 3]));
+		put(root, 'src/[id] page é.tsx', 'y\n');
+		put(root, 'src/keep.up', 'changed\n');
+		put(root, 'src/new/file.ts', 'made\n');
+		put(root, 'dist/out.js', 'new build');
+		put(root, '.env', 'KEY=2');
+		fs.rmSync(path.join(root, 'src/gone.ts'));
+		const later = new Date(Date.now() + 5_000);
+		fs.utimesSync(path.join(root, '.gitignore'), later, later);
+	});
+	assert.deepStrictEqual(Object.keys(res.byPath).sort(), ['src/[id] page é.tsx', 'src/crlf.ts', 'src/gone.ts', 'src/keep.up', 'src/logo.bin', 'src/mixed.txt', 'src/new/file.ts'].sort(),
+		'changed, new and deleted files; not ignored ones, not secrets, not a file that was only touched');
+	assert.strictEqual(res.byPath['src/new/file.ts'].before, undefined);
+	assert.strictEqual(res.byPath['src/gone.ts'].after, undefined);
+	assert.deepStrictEqual(repoState(root), repoBefore, 'the project\'s own repository is not written');
+
+	trash.length = 0;
+	const { report, cp } = await undo(root, res);
+	assert.deepStrictEqual(cp.describe().filter(d => /\)$/.test(d)).sort(), ['src/gone.ts (deleted)', 'src/new/file.ts (new)']);
+	assert.deepStrictEqual({ skipped: report.skipped, failed: report.failed, removed: report.removed }, { skipped: [], failed: [], removed: ['src/new/file.ts'] });
+	for (const [p, bytes] of Object.entries(before)) {
+		assert.ok(read(root, p).equals(bytes), `${p} came back byte for byte`);
+	}
+	assert.ok(!fs.existsSync(path.join(root, 'src/new/file.ts')));
+	assert.ok(trash.some(([name, bytes]) => name === 'crlf.ts' && bytes.toString() === 'one\ntwo\n'), 'the replaced version is in the trash, in case it held an edit of the user\'s');
+
+	// 2. Changed again after the command: left alone.
+	const second = await around(root, () => put(root, 'src/crlf.ts', 'formatted\n'));
+	put(root, 'src/crlf.ts', 'the user typed this');
+	const again = await undo(root, second);
+	assert.deepStrictEqual(again.report.skipped, ['src/crlf.ts']);
+	assert.strictEqual(read(root, 'src/crlf.ts').toString(), 'the user typed this');
+
+	// 3. A file tool, then a formatter on the same file: one undo goes all the way back.
+	put(root, 'src/crlf.ts', 'start\r\n');
+	const cp3 = new RunCheckpoint();
+	put(root, 'src/crlf.ts', 'edited\r\n');
+	cp3.record({ uri: uri(path.join(root, 'src/crlf.ts')), path: 'src/crlf.ts', before: 'start\r\n', after: 'edited\r\n' });
+	const fmt = await around(root, () => put(root, 'src/crlf.ts', 'edited;\n'));
+	fmt.changes.forEach(c => cp3.recordCommand({ uri: uri(path.join(root, c.path)), path: c.path, before: c.before, after: c.after }));
+	assert.deepStrictEqual((await cp3.restore(diskFs)).restored, ['src/crlf.ts']);
+	assert.strictEqual(read(root, 'src/crlf.ts').toString(), 'start\r\n');
+
+	// 4. A command that moves the repository to another commit is git's to undo.
+	const commit = await around(root, () => { put(root, 'src/keep.up', 'v2\n'); git(root, 'add', '-A'); git(root, 'commit', '-qm', 'second'); });
+	assert.deepStrictEqual(commit.changes, []);
+	assert.match(commit.note, /another commit/);
+
+	// 5. Two chats running commands at once: neither can be blamed, so neither is undone.
+	const a = await tracker.start(root, 'chat-a');
+	const b = await tracker.start(root, 'chat-b');
+	put(root, 'src/mixed.txt', 'whose?');
+	assert.deepStrictEqual((await tracker.finish(a)).changes, []);
+	put(root, 'src/mixed.txt', 'whose now?');
+	const fb = await tracker.finish(b);
+	assert.deepStrictEqual(fb.changes, []);
+	assert.match(fb.note, /another chat/);
+}
+
+// 6. A folder that is not a repository, with files too large to keep.
+{
+	const root = path.join(tmp, 'plain');
+	put(root, 'a.txt', 'A');
+	put(root, 'node_modules/x/index.js', 'dep');
+	put(root, 'big.dat', Buffer.alloc(3 * 1_048_576, 1));
+	const quiet = await around(root, () => { });
+	assert.deepStrictEqual([quiet.changes, quiet.untracked, quiet.note], [[], 0, undefined], 'a large file that did not change is not mentioned');
+	const res = await around(root, () => { put(root, 'a.txt', 'B'); put(root, 'node_modules/x/index.js', 'dep2'); put(root, 'big.dat', Buffer.alloc(3 * 1_048_576 + 1, 2)); });
+	assert.deepStrictEqual(Object.keys(res.byPath), ['a.txt']);
+	assert.strictEqual(res.untracked, 1);
+	await undo(root, res);
+	assert.strictEqual(read(root, 'a.txt').toString(), 'A');
+	assert.ok(!fs.existsSync(path.join(root, '.git')), 'no repository is created in the folder');
+
+	// Hundreds of files at once is an install or a branch switch, not something to put back.
+	const many = await around(root, () => { for (let i = 0; i < 450; i++) { put(root, `gen/${i}.txt`, String(i)); } });
+	assert.deepStrictEqual(many.changes, []);
+	assert.match(many.note, /450 files/);
+}
+
+// 7. A folder is only watched where git exists, and the store goes when the app does.
+{
+	const saved = process.env.PATH;
+	process.env.PATH = path.join(tmp, 'nowhere');
+	const none = new CommandTracker(path.join(tmp, 'store2'));
+	assert.strictEqual(await none.start(path.join(tmp, 'plain'), 'x'), undefined);
+	process.env.PATH = saved;
+	fs.mkdirSync(path.join(store, '999999999'), { recursive: true });
+	const next = new CommandTracker(store);
+	await next.finish(await next.start(path.join(tmp, 'plain'), 'x'));
+	assert.ok(!fs.existsSync(path.join(store, '999999999')), 'what a crashed process left is removed');
+	next.dispose();
+	assert.deepStrictEqual(fs.readdirSync(store), [], 'nothing is left behind');
+}
+
+fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+console.log('test-command-undo: all assertions passed');

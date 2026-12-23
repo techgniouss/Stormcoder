@@ -117,5 +117,101 @@ assert.strictEqual(approvals, 0);
 	);
 }
 
-fs.rmSync(workspace, { recursive: true, force: true });
+// --- Within an agent run (an owner, and somewhere to keep output) ---
+const { OutputStore } = await import('../out/agent/outputStore.js');
+const { SeenFiles, stopBackgroundCommands, stopCommands, takeFinishedCommands } = await import('../out/agent/tools.js');
+const limits = { owner: 'chat-1', outputs: new OutputStore() };
+const inRun = (name, args, l = limits, a = approver, signal) => executeTool({ id: '1', name, args }, a, undefined, l, signal);
+
+// What was left out of a long result can be read, by page or by search, without running it again.
+{
+	fs.writeFileSync(path.join(workspace, 'log.js'), "for (let i = 1; i <= 4000; i++) { console.log(i === 2000 ? 'ERROR in middle.ts' : 'line ' + i); }");
+	const res = await inRun('run_command', { command: 'node log.js' });
+	const id = /read_output \{id:"(out\d+)"\}/.exec(res.result)?.[1];
+	assert.ok(id, res.result.slice(3_900, 4_300));
+	assert.strictEqual(res.outputId, id);
+	assert.doesNotMatch(res.result, /ERROR in middle/);
+	const found = await inRun('read_output', { id, query: 'error' });
+	assert.match(found.result, /1 matching line/);
+	assert.match(found.result, /1998: line 1998\n1999: line 1999\n2000: ERROR in middle\.ts\n2001: line 2001/);
+	const page = await inRun('read_output', { id, offset: 1_000, limit: 3 });
+	assert.match(page.result, /lines 1000-1002 of \d+\. Continue with offset 1003/);
+	assert.strictEqual((await inRun('read_output', { id: 'out99' })).isError, true);
+	assert.match((await inRun('read_output', { id, query: 'nowhere' })).result, /no line contains/);
+}
+
+// A command that reads its input ends instead of waiting for someone to type.
+if (process.platform !== 'win32') {
+	const started = Date.now();
+	const res = await inRun('run_command', { command: 'cat; echo done' });
+	assert.strictEqual(res.result.trim(), 'done');
+	assert.ok(Date.now() - started < 5_000);
+}
+
+// A server left running with "&" does not hold the call until the timeout, and the exit code is real.
+if (process.platform !== 'win32') {
+	const started = Date.now();
+	const res = await inRun('run_command', { command: 'sleep 47 & echo started' });
+	assert.ok(Date.now() - started < 10_000, `${Date.now() - started}ms`);
+	assert.strictEqual(res.isError, false);
+	assert.match(res.result, /^started/);
+	assert.match(res.result, /background:true/);
+	const bad = await inRun('run_command', { command: 'sleep 47 & exit 4' });
+	assert.match(bad.result, /exit code 4/);
+}
+
+// A command that outlives the timeout carries on in the background; the run is told when it ends.
+{
+	fs.writeFileSync(path.join(workspace, 'build.js'), "console.log('compiling'); setTimeout(() => { console.log('BUILD OK'); }, 3000);");
+	settings['agent.commandTimeoutMs'] = 1_000;
+	const res = await inRun('run_command', { command: 'node build.js' });
+	assert.strictEqual(res.isError, false);
+	assert.match(res.result, /still running after 1s/);
+	assert.match(res.result, /do not treat it as passed/);
+	assert.match(res.result, /compiling/);
+	const id = res.backgroundId;
+	assert.deepStrictEqual(takeFinishedCommands('chat-1'), [], 'nothing to say yet');
+	assert.strictEqual((await inRun('command_output', { id }, { owner: 'chat-2' })).isError, true, 'another chat cannot see or stop it');
+	await new Promise(r => setTimeout(r, 3_000));
+	const [notice, ...rest] = takeFinishedCommands('chat-1');
+	assert.deepStrictEqual(rest, []);
+	assert.match(notice.text, /not a message from the user/);
+	assert.match(notice.text, /exited with code 0/);
+	assert.match(notice.text, /BUILD OK/);
+	assert.deepStrictEqual(notice.finished, { id, command: 'node build.js', ok: true });
+	assert.deepStrictEqual(takeFinishedCommands('chat-1'), [], 'said once');
+
+	// Waiting for a moved command waits for its end, not for its next line; reading its end is the notice.
+	const again = await inRun('run_command', { command: 'node build.js' });
+	const waited = await inRun('command_output', { id: again.backgroundId, waitMs: 20_000 });
+	assert.match(waited.result, /exited with code 0/);
+	assert.strictEqual(waited.finished.ok, true);
+	assert.deepStrictEqual(takeFinishedCommands('chat-1'), []);
+
+	// Stop ends the wait at once, and what is left over is killed with the run.
+	const third = await inRun('run_command', { command: 'node build.js' });
+	const controller = new AbortController();
+	setTimeout(() => controller.abort(), 100);
+	await assert.rejects(inRun('command_output', { id: third.backgroundId, waitMs: 20_000 }, limits, approver, controller.signal), err => err?.name === 'AbortError');
+	stopCommands([third.backgroundId]);
+	await new Promise(r => setTimeout(r, 500));
+	assert.match((await inRun('command_output', { id: third.backgroundId })).result, /killed by|exited with code 1/);
+	settings['agent.commandTimeoutMs'] = 60_000;
+}
+
+// The host is asked to watch the folder around commands that may change files, and only those.
+{
+	const log = [];
+	const watching = { ...approver, watchCommand: async root => { log.push(`start ${root.fsPath === workspace}`); return async () => { log.push('end'); return '[files this command changed: a.txt]'; }; } };
+	const res = await inRun('run_command', { command: 'node --version' }, limits, watching);
+	assert.match(res.result, /\[files this command changed: a\.txt\]$/);
+	await inRun('run_command', { command: 'ls' }, limits, watching);
+	assert.deepStrictEqual(log, ['start true', 'end']);
+	const broken = { ...approver, watchCommand: async () => { throw new Error('no git'); } };
+	assert.strictEqual((await inRun('run_command', { command: 'node --version' }, limits, broken)).isError, false, 'a command never fails over it');
+}
+stopBackgroundCommands();
+assert.ok(SeenFiles);
+
+fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 console.log('test-run-command: all assertions passed');

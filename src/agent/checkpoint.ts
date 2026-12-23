@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as vscode from 'vscode';
+import { fingerprint } from './workspaceSnapshot';
 
 /** One successful `write_file`/`edit_file`: the file, and its text either side of the write. */
 export interface FileWrite {
@@ -14,6 +15,16 @@ export interface FileWrite {
 	readonly before: string | undefined;
 	/** Text the write left behind. */
 	readonly after: string;
+}
+
+/** One file a shell command changed: what it held before, and a fingerprint of what the command left. */
+export interface CommandWrite {
+	readonly uri: vscode.Uri;
+	readonly path: string;
+	/** Bytes before the command; undefined when the command created the file. */
+	readonly before: Uint8Array | undefined;
+	/** Fingerprint of the bytes the command left; undefined when it deleted the file. */
+	readonly after: string | undefined;
 }
 
 /** What {@link RunCheckpoint.restore} did, per file. */
@@ -43,11 +54,20 @@ export interface CheckpointFs {
  * stack, and under the default `yolo` approval policy nothing asks first. Without this, git was
  * the only way back from a run that went wrong.
  *
- * Only the file tools are tracked. What a `run_command` changed (a formatter, a code generator,
- * `git checkout`) is outside what can be captured honestly, and the notice says so.
+ * Files a `run_command` changed (a formatter, a code generator, `rm`) are recorded too, when the
+ * folder could be watched around it (see `CommandTracker`). They are known less surely: whatever
+ * changed while the command ran is put down to it, an edit the user made meanwhile included. So
+ * restoring one moves the version it replaces to the trash instead of overwriting it.
  */
 export class RunCheckpoint {
-	private readonly files = new Map<string, { uri: vscode.Uri; path: string; before: string | undefined; after: string }>();
+	private readonly files = new Map<string, {
+		uri: vscode.Uri;
+		path: string;
+		before: Uint8Array | undefined;
+		after: string | undefined;
+		/** A command changed it, so the version being replaced is kept in the trash. */
+		byCommand: boolean;
+	}>();
 
 	/** Records a write. The first write to a file fixes its "before"; every later one moves its "after". */
 	record(write: FileWrite): void {
@@ -56,9 +76,23 @@ export class RunCheckpoint {
 		this.files.set(key, {
 			uri: write.uri,
 			path: write.path,
-			before: earlier ? earlier.before : write.before,
-			after: write.after,
+			before: earlier ? earlier.before : write.before === undefined ? undefined : new TextEncoder().encode(write.before),
+			after: fingerprint(new TextEncoder().encode(write.after)),
+			byCommand: earlier?.byCommand ?? false,
 		});
+	}
+
+	/** Records what a command did to a file. As with {@link record}, the first "before" is the one kept. */
+	recordCommand(write: CommandWrite): void {
+		const key = write.uri.toString();
+		const earlier = this.files.get(key);
+		const before = earlier ? earlier.before : write.before;
+		if (before === undefined && write.after === undefined) {
+			// Created by this run and deleted by it again: nothing is left to undo.
+			this.files.delete(key);
+			return;
+		}
+		this.files.set(key, { uri: write.uri, path: write.path, before, after: write.after, byCommand: true });
 	}
 
 	/** Whether the run changed any file through its file tools. */
@@ -68,7 +102,7 @@ export class RunCheckpoint {
 
 	/** Every changed file's path, with "(new)" on the ones the run created. */
 	describe(): string[] {
-		return [...this.files.values()].map(f => f.before === undefined ? `${f.path} (new)` : f.path);
+		return [...this.files.values()].map(f => f.before === undefined ? `${f.path} (new)` : f.after === undefined ? `${f.path} (deleted)` : f.path);
 	}
 
 	/**
@@ -84,8 +118,7 @@ export class RunCheckpoint {
 		for (const file of this.files.values()) {
 			let current: string | undefined;
 			try {
-				// `ignoreBOM` keeps a leading U+FEFF, matching the text the file tools recorded.
-				current = new TextDecoder('utf-8', { ignoreBOM: true }).decode(await fs.readFile(file.uri));
+				current = fingerprint(await fs.readFile(file.uri));
 			} catch {
 				current = undefined;
 			}
@@ -98,7 +131,10 @@ export class RunCheckpoint {
 					await fs.delete(file.uri, { useTrash: true });
 					report.removed.push(file.path);
 				} else {
-					await fs.writeFile(file.uri, new TextEncoder().encode(file.before));
+					if (file.byCommand && file.after !== undefined) {
+						await fs.delete(file.uri, { useTrash: true });
+					}
+					await fs.writeFile(file.uri, file.before);
 					report.restored.push(file.path);
 				}
 			} catch (err) {

@@ -403,4 +403,59 @@ assert.strictEqual(m.parseTokenLimit('Rate limit reached, retry limit 3 exceeded
 	assert.ok(m.isContextLengthError('prompt tokens exceed the limit of the model'));
 }
 
+// Trimming never removes the step the model has not answered yet: its results are shortened instead.
+{
+	const calls = Array.from({ length: 8 }, (_, i) => ({ id: `r${i}`, name: 'read_file', args: { path: `f${i}` } }));
+	const msgs = [
+		{ role: 'system', content: 'S' }, { role: 'user', content: 'REQ' },
+		{ role: 'assistant', content: 'old '.repeat(500) },
+		{ role: 'assistant', content: '', toolCalls: calls },
+		...calls.map(c => ({ role: 'tool', content: `${c.id} ${big(4_000)}`, toolCallId: c.id })),
+	];
+	const out = m.trimMessages(msgs, 1_500);
+	assert.strictEqual(out.filter(x => x.role === 'tool').length, 8);
+	assert.ok(out.some(x => x.toolCalls?.length === 8));
+}
+
+// The compaction summary and the request in hand outlive every other old turn.
+{
+	const request = { role: 'user', content: 'the current request' };
+	const msgs = [
+		{ role: 'system', content: 'S' }, { role: 'user', content: 'first' },
+		{ role: 'user', content: `${m.COMPACT_MARKER}\n\nwhat happened before` },
+		{ role: 'assistant', content: `old ${big(3_000)}` },
+		request,
+		...Array.from({ length: 12 }, (_, i) => ({ role: i % 2 ? 'user' : 'assistant', content: `${i} ${big(1_000)}` })),
+	];
+	const out = m.trimMessages(msgs, 2_200, request);
+	assert.ok(out.length < msgs.length, 'something was dropped');
+	assert.ok(out.some(x => x.content.includes('what happened before')));
+	assert.ok(out.some(x => x.content.endsWith('the current request')));
+	assert.ok(!out.some(x => x.content.startsWith('old ')));
+	assert.strictEqual(out.filter(x => x.content.includes('[earlier messages removed')).length, 1, 'one note, wherever the gaps are');
+}
+
+// Old output that is not a read keeps its end and names where the rest is; the model's own
+// checklist and the user's answers never fade.
+{
+	const step = (id, name, content) => [{ role: 'assistant', content: '', toolCalls: [{ id, name, args: { n: id } }] }, { role: 'tool', content, toolCallId: id }];
+	const msgs = [
+		{ role: 'user', content: 'go' },
+		...step('cmd', 'run_command', `npm test ${big(3_000)} 3 failing: login.spec.ts`),
+		...step('todo', 'update_todos', `Checklist ${big(1_000)} last item`),
+		...step('read', 'read_file', `file ${big(3_000)}`),
+		...Array.from({ length: 7 }, (_, i) => ({ role: 'assistant', content: `later ${i}` })),
+	];
+	const kept = [];
+	const out = m.pruneToolOutput(msgs, { readTools: ['read_file'], wholeFileWriteTool: 'write_file', keepTools: ['update_todos'], keepOutput: (id, text) => { kept.push([id, text.length]); return 'out7'; } });
+	const of = id => out.find(x => x.toolCallId === id).content;
+	assert.match(of('cmd'), /^npm test/);
+	assert.match(of('cmd'), /read_output \{id:"out7"\}/);
+	assert.ok(of('cmd').endsWith('3 failing: login.spec.ts'), 'the end is where a failing run says why');
+	assert.ok(of('cmd').length < 1_200);
+	assert.deepStrictEqual(kept.map(k => k[0]), ['cmd']);
+	assert.ok(of('todo').endsWith('last item'));
+	assert.ok(of('read').endsWith(m.DECAY_MARKER), 'a read is still simply made again');
+}
+
 console.log('test-context: all assertions passed');

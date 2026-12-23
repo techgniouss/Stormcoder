@@ -4,7 +4,9 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { ChatMessage } from '../providers/types';
-import { dropOrphanToolResults, estimateMessagesTokens, trimMessages } from './context';
+import { COMPACT_MARKER, dropOrphanToolResults, estimateMessagesTokens, stepStart, trimMessages } from './context';
+
+export { COMPACT_MARKER };
 
 /**
  * Conversation auto-compaction. Trimming (context.ts) is a lossy emergency valve —
@@ -61,15 +63,23 @@ const MIN_COMPACTABLE = 4;
  */
 export const SUMMARY_MAX_TOKENS = 1_500;
 
-/** Prefix of the synthetic turn that replaces compacted history. */
-export const COMPACT_MARKER = '[Conversation summary — earlier turns were compacted]';
+/** Appended to a summary the reply limit cut off, so its missing end is not read as "nothing else". */
+const CUT_SUMMARY_NOTE = '[this summary was cut off by the output limit; check the files for anything it does not mention]';
 
 const SUMMARY_PROMPT =
 	'Summarize the conversation above for your own future reference; older turns will be ' +
 	'replaced by this summary. Structure it as:\n' +
 	'## Goal\n## Decisions & findings\n## Files read or changed (exact paths)\n' +
 	'## Verification state (commands run, results)\n## Pending work\n' +
+	'If the conversation begins with an earlier summary, carry over everything in it that still ' +
+	'matters: it is the only record of those turns. ' +
 	'Be specific, keep exact paths and identifiers, stay under 400 words. Output only the summary.';
+
+/** What a summarizer call returned: its text, and whether the reply limit cut it off. */
+export interface SummaryReply {
+	readonly text: string;
+	readonly truncated: boolean;
+}
 
 /**
  * The estimated-token count at which compaction should run.
@@ -112,7 +122,16 @@ export function shouldCompact(
  */
 export function canCompact(messages: ChatMessage[], keepHead?: number): boolean {
 	const start = keepHead === undefined ? firstTurnEnd(messages) : Math.min(Math.max(keepHead, 0), messages.length);
-	return start >= 0 && (messages.length - KEEP_RECENT_TURNS) - start >= MIN_COMPACTABLE;
+	return start >= 0 && compactableEnd(messages) - start >= MIN_COMPACTABLE;
+}
+
+/**
+ * Index just past the last turn that may be summarized. Never inside a step: with a flat count, a
+ * step that read eight files left its last six results on the "recent" side and the call that
+ * asked for them on the other, so all eight were lost and the model read them again.
+ */
+function compactableEnd(messages: ChatMessage[]): number {
+	return stepStart(messages, messages.length - KEEP_RECENT_TURNS);
 }
 
 /**
@@ -178,18 +197,25 @@ function firstTurnEnd(messages: ChatMessage[]): number {
  * off for the rest of the run — on exactly the providers whose cost it exists to control.
  * Trimming happens *before* the tool turns are flattened, so the pass can still recognize
  * bulky tool output and blank it, keeping the narration a summary is actually made of.
+ *
+ * `pin` is the request the run is working on. In a chat with earlier turns it is not in the
+ * head, so it is kept verbatim after the summary instead of being summarized away.
+ *
+ * A summary cut off by the reply limit is asked for once more with twice the room, since what
+ * goes missing is its end: the verification state and the pending work.
  */
 export async function compactMessages(
 	messages: ChatMessage[],
-	summarize: (messages: ChatMessage[], maxTokens: number) => Promise<string>,
+	summarize: (messages: ChatMessage[], maxTokens: number) => Promise<string | SummaryReply>,
 	keepHead?: number,
 	maxInputTokens?: number,
+	pin?: ChatMessage,
 ): Promise<{ messages: ChatMessage[]; before: number; after: number; replaced: number } | undefined> {
 	const start = keepHead === undefined ? firstTurnEnd(messages) : Math.min(Math.max(keepHead, 0), messages.length);
 	if (start < 0) {
 		return undefined;
 	}
-	const end = messages.length - KEEP_RECENT_TURNS;
+	const end = compactableEnd(messages);
 	if (end - start < MIN_COMPACTABLE) {
 		return undefined;
 	}
@@ -206,9 +232,19 @@ export async function compactMessages(
 		...flattenToolTurns(bounded ? trimMessages(slice, maxInputTokens) : slice),
 		{ role: 'user' as const, content: SUMMARY_PROMPT },
 	];
+	const ask = async (reply: number): Promise<SummaryReply> => {
+		const room = bounded ? Math.max(1, maxInputTokens - (reply - SUMMARY_MAX_TOKENS)) : 0;
+		const out = await summarize(bounded ? trimMessages(payload, room) : payload, reply);
+		return typeof out === 'string' ? { text: out.trim(), truncated: false } : { text: out.text.trim(), truncated: out.truncated };
+	};
 	let summary: string;
 	try {
-		summary = (await summarize(bounded ? trimMessages(payload, maxInputTokens) : payload, SUMMARY_MAX_TOKENS)).trim();
+		let got = await ask(SUMMARY_MAX_TOKENS);
+		if (got.truncated) {
+			const again = await ask(SUMMARY_MAX_TOKENS * 2).catch(() => undefined);
+			got = again?.text ? again : got;
+		}
+		summary = got.text && got.truncated ? `${got.text}\n\n${CUT_SUMMARY_NOTE}` : got.text;
 	} catch {
 		return undefined;
 	}
@@ -218,12 +254,20 @@ export async function compactMessages(
 	const compacted = dropOrphanToolResults([
 		...messages.slice(0, start),
 		{ role: 'user', content: `${COMPACT_MARKER}\n\n${summary}` },
+		...(pin && messages.slice(start, end).includes(pin) ? [pin] : []),
 		...messages.slice(end),
 	]);
+	const before = estimateMessagesTokens(messages);
+	const after = estimateMessagesTokens(compacted);
+	// A summary larger than what it replaces is a model that ignored the instruction; keeping the
+	// real turns is both cheaper and more accurate.
+	if (after >= before) {
+		return undefined;
+	}
 	return {
 		messages: compacted,
-		before: estimateMessagesTokens(messages),
-		after: estimateMessagesTokens(compacted),
+		before,
+		after,
 		replaced: end - start,
 	};
 }

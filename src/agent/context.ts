@@ -23,6 +23,32 @@ export const TRIM_MARKER = '[earlier tool output trimmed to fit the context wind
  */
 const REMOVED_NOTE = '[earlier messages removed to fit the context window — ask again if you need details from them]';
 
+/** Leads the synthetic turn that replaces compacted history (see `compaction.ts`). */
+export const COMPACT_MARKER = '[Conversation summary — earlier turns were compacted]';
+
+/**
+ * Whether `m` is a compaction summary, including one that already had the "removed" note merged
+ * into it. It stands for everything that happened before it, so it is the last thing to drop:
+ * trimming used to take it first, being the oldest turn, and the run forgot all its history.
+ */
+function isSummaryTurn(m: ChatMessage): boolean {
+	return m.role === 'user' && (m.content.startsWith(COMPACT_MARKER) || m.content.startsWith(`${REMOVED_NOTE}\n\n${COMPACT_MARKER}`));
+}
+
+/**
+ * `index` moved back to the start of the step it falls in: an assistant turn and the results of
+ * the calls it made are one unit, since a result without its call is rejected by providers and
+ * had to be dropped. Cutting inside a step therefore threw away results the model had asked for
+ * and not yet read.
+ */
+export function stepStart(messages: readonly ChatMessage[], index: number): number {
+	let at = Math.min(index, messages.length);
+	while (at > 0 && at < messages.length && messages[at].role === 'tool') {
+		at--;
+	}
+	return at;
+}
+
 /**
  * Shortens one old tool result to its head plus {@link TRIM_MARKER}. Idempotent: a result that
  * already carries the marker is returned as is, never trimmed again with a second marker.
@@ -221,15 +247,19 @@ export function unfittableRequest(req: RequestFloor): string | undefined {
  * model's whole budget, so trimming cut it to 200 characters before the model saw it, and the
  * model ran it again. The head carries what was asked for first; the tail carries a command's
  * exit status and final errors.
+ *
+ * `outputId` keeps the whole text and names it, so the middle can be read instead of asked for again.
  */
-export function capToolOutput(text: string, maxChars: number): string {
+export function capToolOutput(text: string, maxChars: number, outputId?: () => string | undefined): string {
 	if (maxChars <= 0 || text.length <= maxChars) {
 		return text;
 	}
 	const head = Math.floor(maxChars * 2 / 3);
 	const tail = maxChars - head;
 	const omitted = text.length - head - tail;
-	return `${text.slice(0, head)}\n\n[… ${omitted} characters omitted to fit this model's request budget — narrow the call (a glob, a path, a smaller range) to see them …]\n\n${text.slice(text.length - tail)}`;
+	const id = outputId?.();
+	const how = id ? `read them with read_output {id:"${id}"}, or search them with its "query"` : 'narrow the call (a glob, a path, a smaller range) to see them';
+	return `${text.slice(0, head)}\n\n[… ${omitted} characters omitted to fit this model's request budget — ${how} …]\n\n${text.slice(text.length - tail)}`;
 }
 
 /** Estimated token cost of a whole conversation, including per-message overhead. */
@@ -250,9 +280,12 @@ export function estimateMessagesTokens(messages: ChatMessage[]): number {
  * essentially all the weight is. Assistant/user prose is never rewritten, so the model's
  * own reasoning trail stays intact.
  *
+ * `pin` is a turn that is never dropped: the request the run is working on, which in a chat
+ * with earlier turns is not the first user turn this function protects by itself.
+ *
  * Returns the original array unchanged when it already fits, so the common case is free.
  */
-export function trimMessages(messages: ChatMessage[], budget: number): ChatMessage[] {
+export function trimMessages(messages: ChatMessage[], budget: number, pin?: ChatMessage): ChatMessage[] {
 	if (budget <= 0 || estimateMessagesTokens(messages) <= budget) {
 		return messages;
 	}
@@ -292,29 +325,48 @@ export function trimMessages(messages: ChatMessage[], budget: number): ChatMessa
 
 	// Pass 2: still too big, so drop whole middle turns oldest-first, leaving one note
 	// behind so the model can tell that history was removed rather than never happened.
+	// Whole steps only, and never the summary of what came before or the request being worked on.
 	if (total > budget) {
-		const floor = Math.max(start, trimmed.length - KEEP_RECENT_TURNS);
-		let cut = 0;
-		// `dropped` mirrors the slice the loop condition used to rebuild and re-measure.
+		const floor = Math.max(start, stepStart(trimmed, trimmed.length - KEEP_RECENT_TURNS));
+		const cut = new Set<number>();
 		let dropped = 0;
-		while (start + cut < floor && total - dropped > budget) {
-			dropped += estimateMessageTokens(trimmed[start + cut]);
-			cut++;
-		}
-		// Extend the cut past any tool results left at the boundary: keeping a `tool`
-		// message whose assistant tool_call was just dropped is an orphan the API rejects.
-		while (start + cut < trimmed.length && trimmed[start + cut].role === 'tool') {
-			cut++;
-		}
-		if (cut > 0) {
-			const next = trimmed[start + cut];
-			// The note is a user-role turn, and two user turns in a row are rejected or silently
-			// merged by some backends, so it joins its neighbour instead of standing beside it.
-			if (next?.role === 'user') {
-				trimmed.splice(start, cut + 1, { ...next, content: next.content.startsWith(REMOVED_NOTE) ? next.content : `${REMOVED_NOTE}\n\n${next.content}` });
-			} else {
-				trimmed.splice(start, cut, { role: 'user', content: REMOVED_NOTE });
+		for (let i = start; i < floor && total - dropped > budget;) {
+			// A step: the turn and any tool results that answer it.
+			let end = i + 1;
+			while (end < floor && trimmed[end].role === 'tool') {
+				end++;
 			}
+			if (!isSummaryTurn(trimmed[i]) && trimmed[i] !== pin) {
+				for (let j = i; j < end; j++) {
+					dropped += estimateMessageTokens(trimmed[j]);
+					cut.add(j);
+				}
+			}
+			i = end;
+		}
+		if (cut.size > 0) {
+			const kept: ChatMessage[] = [];
+			let noted = false;
+			for (let i = 0; i < trimmed.length; i++) {
+				if (!cut.has(i)) {
+					kept.push(trimmed[i]);
+					continue;
+				}
+				if (noted || cut.has(i + 1)) {
+					continue;
+				}
+				noted = true;
+				const next = trimmed[i + 1];
+				// The note is a user-role turn, and two user turns in a row are rejected or silently
+				// merged by some backends, so it joins its neighbour instead of standing beside it.
+				if (next?.role === 'user') {
+					kept.push({ ...next, content: next.content.startsWith(REMOVED_NOTE) ? next.content : `${REMOVED_NOTE}\n\n${next.content}` });
+					i++;
+				} else {
+					kept.push({ role: 'user', content: REMOVED_NOTE });
+				}
+			}
+			trimmed.splice(0, trimmed.length, ...kept);
 			// Re-measured: the merge changed more than the dropped turns' own weight.
 			total = estimateMessagesTokens(trimmed);
 		}
@@ -370,6 +422,13 @@ export const SUPERSEDED_MARKER = '[superseded by later output in this conversati
 /** Left where an old tool result was elided to keep each step's prompt small. */
 export const DECAY_MARKER = '[older tool output elided to keep each step small — read it again if you need it]';
 
+/** The same for the output of a call that should not simply be made again. */
+function agedMarker(outputId: string | undefined): string {
+	return outputId
+		? `[… middle of this older output left out to keep each step small — read_output {id:"${outputId}"} has all of it …]`
+		: '[… middle of this older output left out to keep each step small …]';
+}
+
 /** Options for {@link pruneToolOutput}, so this module stays free of the tool layer. */
 export interface PruneOptions {
 	/** Names of the tools that only read; their results are what may be elided. */
@@ -380,7 +439,15 @@ export interface PruneOptions {
 	keepRecentTurns?: number;
 	/** Results shorter than this cost more in markers than they save. */
 	minChars?: number;
+	/** Tools whose results are the model's own record (its checklist, the user's answers) and never fade. */
+	keepTools?: readonly string[];
+	/** Keeps an old result's full text and returns the id `read_output` takes. */
+	keepOutput?: (callId: string, text: string) => string;
 }
+
+/** How much of an old command or report stays: enough start to know it, more end, where errors are. */
+const DECAY_HEAD_CHARS = 200;
+const DECAY_TAIL_CHARS = 600;
 
 /**
  * Elides tool output that the model no longer needs sent, *regardless of budget*.
@@ -401,7 +468,9 @@ export interface PruneOptions {
  *    count: a targeted replacement leaves the old dump mostly accurate, and eliding it
  *    would force a re-read that costs more than the elision saved.
  * 3. Anything older than `keepRecentTurns` assistant turns, which is the working-set
- *    boundary the trimming pass already uses.
+ *    boundary the trimming pass already uses. Only a read is worth repeating, so anything else
+ *    (a command, a sub-agent's report) keeps its end as well as its start, and names where the
+ *    rest can be read: told to "read it again", a model ran the command again.
  *
  * Callers **must** feed the result through {@link elidedToolCallIds} and forget the
  * corresponding reads — see `AgentRunner.forgetElidedReads`. A read whose content no longer
@@ -449,12 +518,20 @@ export function pruneToolOutput(messages: ChatMessage[], options: PruneOptions):
 	let changed = false;
 	const out = messages.map((m, i) => {
 		const call = toolCallFor(m, callOf);
-		if (!call || m.content.length < minChars) {
+		if (!call || m.content.length < minChars || options.keepTools?.includes(call.name)) {
 			return m;
 		}
 		const marker = elisionReason(call, i, { reads, lastRead, lastWrite, ageBoundary });
 		if (!marker) {
 			return m;
+		}
+		if (marker === DECAY_MARKER && !reads.has(call.name)) {
+			if (m.content.length <= DECAY_HEAD_CHARS + DECAY_TAIL_CHARS + 200) {
+				return m;
+			}
+			changed = true;
+			const id = options.keepOutput?.(call.id, m.content);
+			return { ...m, content: `${m.content.slice(0, DECAY_HEAD_CHARS)}\n\n${agedMarker(id)}\n\n${m.content.slice(-DECAY_TAIL_CHARS)}` };
 		}
 		changed = true;
 		// The head is kept for the same reason trimming keeps it: the first line of a file
