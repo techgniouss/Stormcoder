@@ -160,7 +160,8 @@
 		};
 		const sync = () => {
 			const opt = sel.options[sel.selectedIndex];
-			text.textContent = opt ? split(opt.textContent).label : '';
+			// "Auto" alone would not say what is automatic. "High" beside the model does, and is shorter.
+			text.textContent = opt ? (sel.dataset.prefix && opt.value === 'auto' ? sel.dataset.prefix + ': ' : '') + split(opt.textContent).label : '';
 			btn.disabled = sel.disabled;
 			btn.classList.toggle('hidden', sel.classList.contains('hidden'));
 			const title = sel.getAttribute('title') || sel.dataset.tip;
@@ -170,16 +171,26 @@
 		};
 		/** One-line explanations for options whose label alone does not say what they do. */
 		const DETAILS = {
-			always: 'Asks before every file write and command',
-			'auto-edits': 'Edits files freely, asks before running commands',
-			yolo: 'Never asks. Hard guardrails still apply',
-		};
+			approvalSelect: {
+				always: 'Asks before every file write and command',
+				'auto-edits': 'Edits files freely, asks before running commands',
+				yolo: 'Never asks. Hard guardrails still apply',
+			},
+			effortSelect: {
+				auto: 'The model\'s own default',
+				low: 'Quick answers and small, clear tasks',
+				medium: 'Balances speed and depth',
+				high: 'Harder work with several steps',
+				xhigh: 'Long, difficult tasks. Slower, uses more tokens',
+				max: 'As much thinking as the model allows. Slowest',
+			},
+		}[sel.id] || {};
 		const items = () => {
 			/** @type {any[]} */
 			const out = [];
 			const addOption = o => {
 				const parts = split(o.textContent);
-				out.push({ label: parts.label, badges: parts.badges, detail: sel.id === 'approvalSelect' ? DETAILS[o.value] : undefined, checked: o.selected, disabled: o.disabled, onSelect: () => {
+				out.push({ label: parts.label, badges: parts.badges, detail: DETAILS[o.value], checked: o.selected, disabled: o.disabled, onSelect: () => {
 					sel.value = o.value;
 					sel.dispatchEvent(new Event('change', { bubbles: true }));
 					sync();
@@ -210,7 +221,7 @@
 		sel.addEventListener('change', sync);
 		sync();
 	}
-	for (const id of settingsWindow ? ['notificationsSelect', 'toolCallsSelect', 'voiceProviderSelect', 'voiceModelSelect', 'engineFastSelect'] : ['providerSelect', 'modelSelect', 'approvalSelect']) {
+	for (const id of settingsWindow ? ['notificationsSelect', 'toolCallsSelect', 'voiceProviderSelect', 'voiceModelSelect', 'engineFastSelect'] : ['providerSelect', 'modelSelect', 'effortSelect', 'approvalSelect']) {
 		const el = /** @type {HTMLSelectElement | null} */ (document.getElementById(id));
 		if (el) { buildPicker(el); }
 	}

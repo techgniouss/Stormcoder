@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { isEffort } from '../providers/effort';
 import { ChatMode, HistoryEntry, SessionDeps, SessionMemento, SessionState, SessionWorktree, TranscriptEntry, Thenable } from './types';
 
 /** Workspace-state key this store's persisted payload is saved under. */
@@ -76,6 +77,7 @@ export interface PersistedSession {
 	readonly mode: ChatMode;
 	readonly provider?: string;
 	readonly model?: string;
+	readonly effort?: string;
 	readonly worktree?: SessionWorktree;
 }
 
@@ -122,6 +124,7 @@ export function buildPersistedState(
 			mode: s.mode,
 			provider: s.provider,
 			model: s.model,
+			effort: s.effort,
 			worktree: s.worktree,
 		})),
 		activeSessionId,
@@ -155,6 +158,7 @@ export function restoredSessions(saved: PersistedState | undefined): SessionStat
 		mode: s.mode,
 		provider: s.provider,
 		model: s.model,
+		effort: isEffort(s.effort) ? s.effort : undefined,
 		// Saved state is read back as data: a damaged entry must not become a folder to work in.
 		worktree: s.worktree && typeof s.worktree.path === 'string' && typeof s.worktree.branch === 'string' && s.worktree.path && s.worktree.branch
 			? { path: s.worktree.path, branch: s.worktree.branch }

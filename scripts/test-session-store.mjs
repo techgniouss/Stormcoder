@@ -388,4 +388,23 @@ function fakeImage(bytes) {
 	assert.strictEqual(store.truncateForEdit(id, 3), 'not-a-prompt');
 }
 
+// The reasoning effort belongs to a chat: kept across a restart, carried to the next new chat like
+// the model is, and dropped when a stored value is not one the app knows.
+{
+	const store = new SessionStore(makeDeps());
+	const first = store.getActiveId() || store.createSession(true, 'agent').id;
+	assert.strictEqual(store.setEffort(first, 'high'), true);
+	assert.strictEqual(store.setEffort(first, 'high'), false, 'unchanged');
+	const second = store.createSession(true, 'agent').id;
+	assert.strictEqual(store.getSession(second).effort, 'high');
+	for (const id of [first, second]) { store.getSession(id).messages.push({ role: 'user', content: 'hi' }); }
+	store.setEffort(second, undefined);
+	assert.strictEqual(store.getSession(first).effort, 'high', 'per chat');
+	const state = JSON.parse(JSON.stringify(buildPersistedState(store.getSessions(), store.getActiveId(), store.getHistory())));
+	const restored = restoredSessions(state);
+	assert.deepStrictEqual([first, second].map(id => restored.find(s => s.id === id)?.effort), ['high', undefined]);
+	const odd = restoredSessions({ ...state, sessions: state.sessions.map(s => ({ ...s, effort: 'turbo' })) });
+	assert.ok(odd.every(s => s.effort === undefined));
+}
+
 console.log('test-session-store: all assertions passed');

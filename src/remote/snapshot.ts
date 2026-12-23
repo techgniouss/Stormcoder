@@ -41,6 +41,7 @@ function toSessionSummary(session: SessionState): SessionSummary {
 		mode: session.mode,
 		provider: session.provider,
 		model: session.model,
+		effort: session.effort,
 	};
 }
 

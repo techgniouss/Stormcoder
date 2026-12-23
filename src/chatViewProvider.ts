@@ -8,12 +8,11 @@ import * as vscode from 'vscode';
 import { AgentA2A, AgentMessageDelivery, AgentOptions, AgentRunner, AgentSessionInfo, RunResult } from './agent/agentRunner';
 import { MEMORY_TYPES, MemoryScope, MemoryStore, appendMemory, buildPromptBlock, buildProposalPrompt, configureMemory, goalOf, memoryEnabled, parseProposals, projectStore, searchTranscripts, userStore } from './memory/projectMemory';
 import { WorkLog } from './agent/workLog';
-import { thinkingStyle } from './providers/anthropic';
 import { streamBudgeted } from './agent/budgetedStream';
 import { describeRestore, FileWrite, RunCheckpoint } from './agent/checkpoint';
 import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, shouldCompact } from './agent/compaction';
 import { contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
-import { contextWindowFor, requestBudgets } from './agent/contextWindow';
+import { contextWindowFor, outputFloorFor, replyHeadroom, requestBudgets } from './agent/contextWindow';
 import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, RunOrigin } from './agent/guardrails';
 import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, stopBackgroundCommands } from './agent/tools';
 import { AutoOrchestrator, describePinnedModelError, fallbackNote, isModelError, nextCandidate, reviewSystem } from './auto/orchestrator';
@@ -38,8 +37,10 @@ import { GrokProvider } from './providers/grok';
 import { rateLimitStatus } from './providers/rateLimits';
 import { ProviderRegistry } from './providers/registry';
 import { withProviderResilience } from './providers/resilience';
+import { missingModel, replacementFor } from './providers/defaultModel';
+import { EFFORT_LABELS, isEffort, parseEffort } from './providers/effort';
 import { ModelCatalog } from './providers/modelCatalog';
-import { ChatImage, ChatMessage, ChatProvider, entrySupportsTools, isAbortError, modelSupportsVision, streamChatWithContinuation } from './providers/types';
+import { ChatImage, ChatMessage, ChatProvider, ModelEntry, ProviderError, ReasoningEffort, entrySupportsTools, entrySupportsVision, isAbortError, streamChatWithContinuation } from './providers/types';
 import { defaultChromeProfilePath } from './providers/webCookie/chromeCookies';
 import { AttachImageChunk, UploadAssembler, readPickedImages, sanitizeInlineImages } from './remote/attachments';
 import { buildMentionContext, isSensitive, mentionable, rankFiles } from './mentions';
@@ -289,6 +290,8 @@ interface WebviewToHost {
 	/** Attachments on a `send`'s new user turn — see `handleSend`'s append of it below. */
 	images?: ChatImage[];
 	approval?: string;
+	/** `setEffort` only: a level, or `auto` for the model's own default. */
+	effort?: string;
 	maxTokens?: number;
 	maxSteps?: number;
 	maxRunMinutes?: number;
@@ -692,6 +695,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		this.skills = new SkillRegistry(context.extensionUri);
 		this.sessionOutput = vscode.window.createOutputChannel('Stormcoder: Sessions');
 		context.subscriptions.push(this.sessionOutput);
+		registry.setCatalogSource(id => this.modelCache.get(id));
 		this.engineHost = new EngineHost({ context, registry, catalog: id => this.modelCache.get(id), log: line => this.sessionOutput.appendLine(line) });
 		this.engineSessions = loadEngineSessions(context.workspaceState.get<unknown>(ENGINE_SESSIONS_KEY));
 		this.sessionMemento = {
@@ -1130,6 +1134,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			mode: session.mode,
 			provider: session.provider,
 			model: session.model,
+			effort: session.effort,
 			worktree: session.worktree,
 		};
 	}
@@ -1820,6 +1825,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				this.postSessions();
 				break;
 			}
+			case 'setEffort':
+				if (message.sessionId && (message.effort === 'auto' || isEffort(message.effort))) {
+					this.setEffort(message.sessionId, message.effort === 'auto' ? undefined : message.effort);
+				}
+				break;
 			case 'setQueue':
 				if (message.sessionId && Array.isArray(message.queue)) {
 					let queue = message.queue.filter((entry): entry is string => typeof entry === 'string');
@@ -1898,7 +1908,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			case 'saveKey':
 				if (message.provider && typeof message.key === 'string') {
 					if (message.key.trim()) {
-						await this.registry.addApiKey(message.provider, message.key.trim());
+						try {
+							await this.registry.addApiKey(message.provider, message.key.trim());
+						} catch (err) {
+							vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+							break;
+						}
+						await this.useNewAccount(message.provider);
 					} else {
 						await this.clearKeyWithEnvNotice(message.provider);
 					}
@@ -1911,7 +1927,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				// and providers/resilience.ts. Empty strings/whitespace-only lines are dropped
 				// there, so a textarea with trailing blank lines round-trips cleanly.
 				if (message.provider && Array.isArray(message.keys)) {
-					await this.registry.setExtraApiKeys(message.provider, message.keys.filter((k): k is string => typeof k === 'string'));
+					try {
+						await this.registry.setExtraApiKeys(message.provider, message.keys.filter((k): k is string => typeof k === 'string'));
+					} catch (err) {
+						vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+						break;
+					}
 					await this.postConfig();
 				}
 				break;
@@ -2437,7 +2458,50 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		} finally {
 			this.signingIn.delete(providerId);
 		}
+		await this.useNewAccount(providerId);
 		await this.postConfig();
+	}
+
+	/**
+	 * After a credential was added: when the chat is still set to a provider that has none, and the
+	 * user never chose that one, moves it to the provider just connected. Otherwise the next
+	 * message failed with "No API key" for a provider the user has nothing to do with.
+	 */
+	private async useNewAccount(providerId: string): Promise<void> {
+		if (!await this.registry.adoptAsDefault(providerId)) {
+			return;
+		}
+		this.post({ type: 'selectProvider', provider: providerId });
+		vscode.window.showInformationMessage(`Chats now use ${this.registry.getProvider(providerId)?.info.label ?? providerId}. You can start chatting.`);
+	}
+
+	/** Records a chat's reasoning effort (undefined is the model's own default) and tells every client. */
+	private setEffort(sessionId: string, effort: ReasoningEffort | undefined): void {
+		if (this.sessionStore.setEffort(sessionId, effort)) {
+			this.persistSessionState();
+			this.postSessions();
+		}
+	}
+
+	/** `/effort`: shows the chat's level, or sets it when the current model takes that one. */
+	private effortCommand(sessionId: string, args: string): string {
+		const session = this.sessionStore.getSession(sessionId);
+		const providerId = session?.provider && session.provider !== AUTO_PROVIDER ? session.provider : this.registry.getDefaultProviderId();
+		const model = this.registry.getModel(providerId);
+		const levels = this.registry.effortLevels(providerId, model);
+		const names = ['Auto', ...levels.map(level => EFFORT_LABELS[level])].join(', ');
+		if (!levels.length) {
+			return `${model} has no reasoning effort setting; it always decides for itself.`;
+		}
+		if (!args) {
+			return `Reasoning effort in this chat: **${session?.effort ? EFFORT_LABELS[session.effort] : 'Auto (the model\'s default)'}**. ${model} takes: ${names}. Set it with \`/effort high\`.`;
+		}
+		const wanted = parseEffort(args);
+		if (!wanted || (wanted !== 'auto' && !levels.includes(wanted))) {
+			return `"${args.slice(0, 40)}" is not a level ${model} takes. Use one of: ${names}.`;
+		}
+		this.setEffort(sessionId, wanted === 'auto' ? undefined : wanted);
+		return `Reasoning effort for this chat: **${wanted === 'auto' ? 'Auto (the model\'s default)' : EFFORT_LABELS[wanted]}**.`;
 	}
 
 	/**
@@ -2523,11 +2587,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			return;
 		}
 		try {
-			const models = await this.modelCache.load(providerId, true);
+			// Asked in a way that cannot fall back to a built-in list, which would pass a dead login.
+			const models = await this.registry.testConnection(providerId, new AbortController().signal);
+			this.modelCache.set(providerId, models);
 			const message = `${provider.info.label}: connection OK — ${models.length} model${models.length === 1 ? '' : 's'} available.`;
 			this.bus.postTo(origin, { type: 'info', message });
 			this.bus.postTo(origin, { type: 'testKeyResult', provider: providerId, ok: true, message: `Connected — ${models.length} model${models.length === 1 ? '' : 's'} available.` });
-			this.post({ type: 'models', provider: providerId, models });
+			this.postModels(providerId, models);
 		} catch (err) {
 			const detail = err instanceof Error ? err.message : String(err);
 			this.bus.postTo(origin, { type: 'info', message: `${provider.info.label}: ${detail}` });
@@ -3042,9 +3108,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			return;
 		}
 
+		if (this.modelCache.isStale(providerId)) {
+			void this.publishModels(providerId, false);
+		}
 		let apiKey: string | undefined;
 		try {
-			apiKey = await this.registry.getApiKey(providerId);
+			apiKey = await this.registry.getApiKey(providerId, message.model?.trim() || this.registry.getModel(providerId));
 		} catch (err) {
 			// e.g. an expired web sign-in session that could not be refreshed.
 			fail(err instanceof Error ? err.message : String(err));
@@ -3076,7 +3145,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			return;
 		}
 
-		if (history.at(-1)?.images?.length && !modelSupportsVision(provider.info, model)) {
+		if (history.at(-1)?.images?.length && !entrySupportsVision(provider.info, this.modelCache.get(providerId), model)) {
 			fail(`The model "${model}" doesn't support image input. Remove the attached image(s) or pick a vision-capable model.`);
 			return;
 		}
@@ -3086,6 +3155,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			apiKey: apiKey ?? '',
 			baseUrl: this.registry.getBaseUrl(providerId),
 			maxTokens: this.effectiveMaxTokens(mode, !!message.inline, providerId, model),
+			effort: this.registry.effortFor(providerId, model, this.sessionStore.getSession(sessionId)?.effort),
 		};
 
 		// A re-send in the same tab supersedes that tab's previous request; other tabs run on.
@@ -3155,12 +3225,12 @@ ${context.content}` }
 			);
 
 			if (mode === 'agent') {
-				this.reportStop(post, await this.runAgent(provider, messages, { ...params, signal: controller.signal }, post, sessionId, runId, keepHead, prompts.compact, guardrails));
+				this.reportStop(post, await this.runAgent(provider, messages, { ...params, signal: controller.signal }, post, sessionId, runId, keepHead, prompts.compact, guardrails), providerId, model);
 			} else if (readTools) {
 				// Ask/Plan get the read-only tool loop when the model can call tools: the
 				// model reads/lists/searches whatever files it needs to answer or plan,
 				// but has no write or command tools, so it cannot change anything.
-				this.reportStop(post, await this.runReadOnlyAgent(provider, messages, { ...params, signal: controller.signal }, post, sessionId, runId, keepHead, prompts.compact, guardrails));
+				this.reportStop(post, await this.runReadOnlyAgent(provider, messages, { ...params, signal: controller.signal }, post, sessionId, runId, keepHead, prompts.compact, guardrails), providerId, model);
 			} else {
 				await this.runStreaming(provider, messages, { ...params, signal: controller.signal }, mode, post, sessionId, prompts.compact, editTarget);
 			}
@@ -3168,7 +3238,7 @@ ${context.content}` }
 			// Only a genuine abort is silent. Previously any error was dropped whenever the
 			// controller happened to be aborted, which hid real provider failures.
 			if (!isAbortError(err)) {
-				post({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+				post({ type: 'error', message: err instanceof Error ? err.message : String(err), ...this.offerReplacement(err, providerId, model) });
 			}
 		} finally {
 			// Both cleanups are gated on still owning the session: a superseded run's
@@ -3454,7 +3524,7 @@ ${context.content}` }
 			fail('There is nothing to send.');
 			return undefined;
 		}
-		if (last.images?.length && !modelSupportsVision(provider.info, model)) {
+		if (last.images?.length && !entrySupportsVision(provider.info, this.modelCache.get(providerId), model)) {
 			fail(`The model "${model}" doesn't support image input. Remove the attached image(s) or pick a vision-capable model.`);
 			return undefined;
 		}
@@ -4090,16 +4160,30 @@ ${context.content}` }
 	}
 
 	/**
+	 * What to attach to an error when the provider no longer serves the model: the one to switch
+	 * to, for a one-click button. The catalog is fetched again meanwhile, so the picker shows it too.
+	 */
+	private offerReplacement(err: unknown, providerId: string, model: string): { switchModel?: { provider: string; model: string } } {
+		const provider = this.registry.getProvider(providerId);
+		if (!provider || !(err instanceof ProviderError) || err.kind !== 'model-missing') {
+			return {};
+		}
+		void this.publishModels(providerId, true);
+		const replacement = replacementFor(provider.info, this.modelCache.get(providerId), model);
+		return replacement ? { switchModel: { provider: providerId, model: replacement } } : {};
+	}
+
+	/**
 	 * Turns a run's {@link RunResult} into the one status message the user sees. A run
 	 * that ends for any reason other than "finished" must say so — silence reads as the
 	 * chat having crashed mid-task.
 	 */
-	private reportStop(post: SessionPost, result: RunResult): void {
+	private reportStop(post: SessionPost, result: RunResult, providerId = '', model = ''): void {
 		if (result.reason === 'done' || !result.detail) {
 			return;
 		}
 		if (result.reason === 'filtered' || result.reason === 'refused' || result.reason === 'stalled' || result.reason === 'error') {
-			post({ type: 'error', message: result.detail });
+			post({ type: 'error', message: result.detail, ...this.offerReplacement(result.failure, providerId, model) });
 			return;
 		}
 		post({ type: 'info', message: result.detail });
@@ -4280,6 +4364,7 @@ ${context.content}` }
 			compact: () => { void this.compactSession(sessionId, origin); },
 			compare: prompt => { void this.compareModels(sessionId, prompt, origin); },
 			memory: args => { void this.handleMemorySlash(args, text => this.bus.postTo(origin, { type: 'info', sessionId, message: text }), sessionId); },
+			effort: args => { this.bus.postTo(origin, { type: 'info', sessionId, message: this.effortCommand(sessionId, args) }); },
 			undoRun: () => { void this.undoLastRun(sessionId, origin); },
 			listSkills: () => skillsSnapshot,
 		};
@@ -4706,10 +4791,10 @@ ${context.content}` }
 	private keyResilienceOptions(provider: ChatProvider, model: string, post: SessionPost): Pick<AgentOptions, 'onKeyFailure' | 'onStepSuccess'> {
 		const providerId = provider.info.id;
 		return {
-			onKeyFailure: async (message, failedKey) => {
-				this.registry.cooldowns.markCooldown(providerId, model, message);
-				const rotated = await this.registry.rotateApiKey(providerId, failedKey, message);
-				return rotated ? (await this.registry.getApiKey(providerId)) ?? '' : undefined;
+			onKeyFailure: async (message, failedKey, error) => {
+				this.registry.cooldowns.markCooldown(providerId, model, error ?? message);
+				const rotated = await this.registry.rotateApiKey(providerId, failedKey, error ?? message, model);
+				return rotated ? (await this.registry.getApiKey(providerId, model)) ?? '' : undefined;
 			},
 			onStepSuccess: () => {
 				this.registry.noteApiKeySuccess(providerId);
@@ -4989,6 +5074,7 @@ ${context.content}` }
 		return requestBudgets({
 			model,
 			maxOutputTokens,
+			headroom: replyHeadroom(maxOutputTokens, outputFloorFor(providerId, model, providerId ? this.modelCache.get(providerId) : undefined)),
 			override: typeof configured === 'number' ? configured : 0,
 			entries: providerId ? this.modelCache.get(providerId) : undefined,
 			stated: providerId ? this.registry.getProvider(providerId)?.rateLimit?.(model)?.requestCeiling : undefined,
@@ -5000,7 +5086,7 @@ ${context.content}` }
 	 * and other gateways report it) over the name-pattern guess.
 	 */
 	private windowFor(providerId: string, model: string): number {
-		return contextWindowFor(model, this.modelCache.get(providerId));
+		return contextWindowFor(model, this.modelCache.get(providerId), vscode.workspace.getConfiguration('stormcoder').get<number>('agent.maxContextTokens'));
 	}
 
 	/** History arrives from the webview with rendered thinking blocks still in past assistant turns; never re-send those. */
@@ -5227,12 +5313,9 @@ ${context.content}` }
 	 */
 	private effectiveMaxTokens(mode: ChatMode, inline: boolean, providerId?: string, model?: string): number {
 		const configured = this.registry.getMaxTokens();
-		// Current Claude models take far more output than the 8192 default, and thinking tokens are
-		// charged to the same allowance: at 8192 a mid-sized file write is cut off and has to be
-		// redone in pieces. Raised only for them, and only from the default — other providers cap
-		// output lower and reject a larger request outright.
-		const claudeFloor = providerId === 'anthropic' && model && thinkingStyle(model) !== 'none' && configured <= 8192 ? 16_384 : 0;
-		const wanted = Math.max(claudeFloor, mode === 'edit' && !inline ? Math.max(configured, 8192) : configured);
+		// Raised only from the default, and only for the models that need it.
+		const floor = model && configured <= 8192 ? outputFloorFor(providerId, model, providerId ? this.modelCache.get(providerId) : undefined) : 0;
+		const wanted = Math.max(floor, mode === 'edit' && !inline ? Math.max(configured, 8192) : configured);
 		// A backend that states a per-request token allowance charges the *reservation*
 		// against it, not just the prompt: on Groq's 8k free tier the default 8192 exceeds
 		// the whole allowance before a single character of conversation is added, so no
@@ -5477,18 +5560,31 @@ ${context.content}` }
 		const generation = this.modelCache.generation(providerId);
 		const current = () => this.modelCache.generation(providerId) === generation;
 		try {
+			const before = this.registry.getModel(providerId);
 			const models = await this.modelCache.load(providerId, refresh);
 			if (current()) {
-				this.post({ type: 'models', provider: providerId, models });
+				this.postModels(providerId, models);
+				// A default follows the catalog, so loading one can change which model is selected.
+				if (this.registry.getModel(providerId) !== before) {
+					await this.postConfig();
+				}
 			}
 		} catch (err) {
 			if (current() && !isAbortError(err)) {
-				this.post({
-					type: 'models', provider: providerId, models: this.modelCache.get(providerId) ?? [],
-					error: err instanceof Error ? err.message : String(err),
-				});
+				this.postModels(providerId, this.modelCache.get(providerId) ?? [], err instanceof Error ? err.message : String(err));
 			}
 		}
+	}
+
+	/** Sends a provider's models to every client, with the efforts each takes and whether the chosen one is gone. */
+	private postModels(providerId: string, models: ModelEntry[], error?: string): void {
+		const info = this.registry.getProvider(providerId)?.info;
+		this.post({
+			type: 'models', provider: providerId,
+			models: models.map(m => ({ ...m, effort: this.registry.effortLevels(providerId, m.id) })),
+			missing: info ? missingModel(info, models, this.registry.getModel(providerId)) : undefined,
+			...(error ? { error } : {}),
+		});
 	}
 
 	private invalidateModelCache(providerId: string): void {

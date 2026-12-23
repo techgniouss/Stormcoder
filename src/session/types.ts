@@ -3,6 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import type { ReasoningEffort } from '../providers/types';
+
 /**
  * Shared types for the host-side session store (`src/session/`).
  *
@@ -145,6 +147,8 @@ export interface SessionState {
 	mode: ChatMode;
 	provider?: string;
 	model?: string;
+	/** How hard this chat's model is asked to think; absent is the model's own default. */
+	effort?: ReasoningEffort;
 	/**
 	 * This chat's own git worktree, when it was started in one: the agent's tools are confined
 	 * to `path` instead of the project folder for every run of this chat. Absent for an
