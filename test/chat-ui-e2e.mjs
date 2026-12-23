@@ -97,6 +97,10 @@ try {
 	assert.equal(await chat.locator('.prompt-open').count(), 1, 'typing did not answer the card');
 	assert.match(await chat.locator('.working-now').innerText(), /Waiting for your answer/);
 	assert.ok(await chat.locator('.chat-tab.waiting').count(), 'the tab says it needs the user');
+	assert.equal(await page.locator('#chatBadge').innerText(), '1', 'and so does the rail');
+	assert.equal(await page.locator('.rail-btn[data-view=chat]').getAttribute('aria-label'), 'Chat, 1 waiting for your answer');
+	assert.equal(await chat.locator('.working-word').isVisible(), false, 'nothing else asks for attention beside the card');
+	assert.equal(await chat.locator('#messages > .tool.running .tool-result').evaluate(el => getComputedStyle(el).visibility), 'hidden', 'a call that waits for a yes is not called running');
 	assert.match(await allow.evaluate(el => getComputedStyle(el).fontFamily), /Public Sans/, 'buttons use the app font');
 
 	// 2. A long draft never covers the card's buttons.
@@ -118,6 +122,7 @@ try {
 
 	// 3. The finished run: one line for the work, the failure in view, the answer, the files.
 	await idle();
+	assert.equal(await page.locator('#chatBadge').isVisible(), false, 'answered: the rail is quiet again');
 	const fold = chat.locator('.work-fold');
 	await fold.waitFor();
 	assert.match(await fold.locator('.work-summary').innerText(), /^Worked.*4 steps, 1 failed$/);
@@ -314,6 +319,20 @@ try {
 	hold = false;
 	await deliver({ type: 'agentStepEnd', content: '' });
 	await idle();
+
+	// The menu above the message box is as wide as the box and just above it.
+	await input.fill('/');
+	await chat.locator('#slashMenu:not(.hidden)').waitFor();
+	const [menu, own] = [await chat.locator('#slashMenu').boundingBox(), await chat.locator('.composer-box').boundingBox()];
+	assert.ok(menu && own && Math.abs(menu.x - own.x) <= 1 && Math.abs(menu.width - own.width) <= 1 && own.y - (menu.y + menu.height) >= 0 && own.y - (menu.y + menu.height) <= 14, JSON.stringify([menu, own]));
+	await input.fill('');
+	// The column does not move sideways when a scrollbar appears: the short chat and the long one line up.
+	const column = () => chat.locator('#messages').evaluate(el => { const s = getComputedStyle(el); return Math.round(el.getBoundingClientRect().left + el.clientLeft + parseFloat(s.paddingLeft)); });
+	const long = await column();
+	await chat.locator('.chat-tab').nth(1).click();
+	await chat.getByText('Second try worked.').waitFor();
+	assert.equal(await column(), long);
+	await chat.locator('.chat-tab').last().click();
 
 	// 14. In a narrow window every picker can still be read.
 	await page.setViewportSize({ width: 640, height: 700 });

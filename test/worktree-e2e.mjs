@@ -30,6 +30,14 @@ fs.writeFileSync(path.join(project, '.gitignore'), '.stormcoder/\n');
 git(project, 'add', '-A');
 git(project, 'commit', '-q', '-m', 'first');
 
+// A repository whose project is a subfolder, for the last part.
+const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-sub-'));
+fs.mkdirSync(path.join(repo, 'app'));
+fs.writeFileSync(path.join(repo, 'app', 'main.txt'), 'main\n');
+git(repo, 'init', '-q', '-b', 'main');
+git(repo, 'add', '-A');
+git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'first');
+
 /** Every worktree folder the app has created for this project. */
 function worktreeDirs() {
 	const root = path.join(host.data, 'worktrees');
@@ -238,6 +246,58 @@ try {
 	assert.ok(models.includes('mock-model') && models.includes('glm-4.6'), 'each chat asked its own model');
 	// The asking chat itself ran nothing.
 	await chat.getByText('each in its own worktree chat').waitFor();
+
+	// 9. A project opened as a subfolder of its repository. A worktree chat closed with work in it and
+	// reopened from History goes on in the same subfolder of its worktree, also when git took the
+	// empty subfolder away; when the whole folder is gone it says so on opening and on sending.
+	const app = path.join(repo, 'app');
+	const sub = await startHost({ mockPort: mock.port, env: { MJ_FOLDER: app } });
+	try {
+		const p2 = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+		await p2.goto(sub.url);
+		const c2 = p2.frameLocator('#view-chat');
+		await c2.locator('.chat-tab').first().waitFor();
+		const run2 = async goal => {
+			await c2.locator('.seg-btn[data-value=agent]').click();
+			await c2.locator('#input').fill(goal);
+			await c2.locator('#input').press('Enter');
+		};
+		const file = name => path.join(checkout, 'app', name);
+		const appears = async name => { for (let i = 0; i < 150 && !fs.existsSync(file(name)); i++) { await new Promise(r => setTimeout(r, 100)); } assert.ok(fs.existsSync(file(name)), name + ' is in the worktree\'s subfolder'); await c2.locator('#sendButton:not(.hidden)').waitFor({ timeout: 15000 }); };
+		const reopen = async () => {
+			await c2.locator('.chat-tab:has(.tab-wt) .tab-close').click();
+			const keep = p2.getByRole('button', { name: 'Close and Keep the Folder' });
+			if (fs.existsSync(checkout)) { await keep.click({ timeout: 10000 }); }
+			await c2.locator('.chat-tab:has(.tab-wt)').waitFor({ state: 'detached', timeout: 10000 });
+			await p2.click('.rail-btn[data-view=history]');
+			await c2.locator('#historyPanel .history-info').first().click();
+			await c2.locator('.chat-tab.active .tab-wt').waitFor({ timeout: 10000 });
+		};
+		await c2.locator('body').evaluate(() => { window.dispatchEvent(new CustomEvent('stormcoder-new-worktree-chat')); });
+		await c2.locator('.chat-tab.active .tab-wt').waitFor({ timeout: 15000 });
+		const home = path.join(sub.data, 'worktrees');
+		const key = fs.readdirSync(home)[0];
+		const checkout = path.join(home, key, fs.readdirSync(path.join(home, key))[0]);
+		await run2('create one.txt');
+		await appears('one.txt');
+		await reopen();
+		await run2('create two.txt');
+		await appears('two.txt');
+		fs.rmSync(path.join(checkout, 'app'), { recursive: true, force: true });
+		await run2('create three.txt');
+		await appears('three.txt');
+		assert.deepEqual(fs.readdirSync(app).filter(n => n.endsWith('.txt')), ['main.txt'], 'nothing was written in the project');
+		fs.rmSync(checkout, { recursive: true, force: true });
+		await reopen();
+		await c2.getByText(/worktree folder is gone\. What was committed there is on branch stormcoder\//).first().waitFor({ timeout: 10000 });
+		await run2('create four.txt');
+		await c2.locator('.message.error', { hasText: 'worktree folder is gone' }).waitFor({ timeout: 10000 });
+		assert.equal(await c2.locator('#input').inputValue(), 'create four.txt', 'what was typed is given back');
+		assert.equal(fs.existsSync(path.join(app, 'four.txt')), false);
+	} finally {
+		sub.stop();
+		fs.rmSync(repo, { recursive: true, force: true });
+	}
 
 	assert.deepEqual(errors, [], 'no uncaught page errors');
 	console.log('worktree-e2e: ok');

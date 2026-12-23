@@ -333,6 +333,16 @@ try {
 		assert.ok(wide <= 1, `${id} fits a narrow window (${wide}px over)`);
 	}
 
+	// Nothing reaches below the window, and a frame has no tooltip of its own floating over the title bar.
+	await page.setViewportSize({ width: 1280, height: 800 });
+	assert.deepEqual(await page.evaluate(() => [document.body.scrollHeight - innerHeight, document.querySelectorAll('iframe[title], iframe[data-tip]').length]), [0, 0]);
+	await page.click('[data-view=chat]');
+	await page.locator('#viewTitle').click();
+	await page.keyboard.press('?');
+	const sheet = await page.locator('#keysBody').innerText();
+	assert.match(sheet, /Stop, or deny a question\s*Esc[\s\S]*Allow a question\s*(Ctrl|Cmd)\s*Enter[\s\S]*Earlier prompts\s*↑\s*↓/);
+	await page.keyboard.press('Escape');
+
 	assert.deepEqual(errors, [], 'no uncaught page errors');
 	console.log('shell-e2e: ok');
 } catch (err) {

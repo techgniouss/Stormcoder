@@ -106,14 +106,15 @@ button, input, select, textarea { font-family: inherit; }
 .chat-tab .tab-title { font-weight: 500; font-size: var(--fs-small); }
 /* 16px glyph box with a 24px hit area (inset pseudo-element): the target is easy to hit without widening the tab. */
 /* Over the end of the title on hover, so a tab nobody points at spends its width on its name and none changes size. */
-.chat-tab .tab-close { position: absolute; right: 7px; opacity: 0; pointer-events: none; border-radius: 6px; transition: opacity var(--t-hover) ease, background-color var(--t-hover) ease; }
+.chat-tab .tab-close { position: absolute; z-index: 1; right: 7px; opacity: 0; border-radius: 6px; transition: opacity var(--t-hover) ease, background-color var(--t-hover) ease; }
 .chat-tab .tab-close::before { content: ""; position: absolute; inset: -4px; }
 .chat-tab:not(.active) { padding-right: 12px; }
+.chat-tab:has(.tab-wt) { min-width: 156px; }
 .chat-tab.active { padding-right: 30px; }
 .chat-tab:not(.active):hover .tab-close, .chat-tab:not(.active) .tab-close:focus-visible { background: var(--raised); box-shadow: 0 0 0 4px var(--raised); }
-.chat-tab:hover .tab-close, .chat-tab.active .tab-close, .chat-tab .tab-close:focus-visible { opacity: 1; pointer-events: auto; color: var(--muted); }
+.chat-tab:hover .tab-close, .chat-tab.active .tab-close, .chat-tab .tab-close:focus-visible { opacity: 1; color: var(--muted); }
 .chat-tab .tab-close:hover, .chat-tab.active .tab-close:hover { color: var(--text); background: var(--active-bg); }
-@media (hover: none) { .chat-tab .tab-close { opacity: 1; pointer-events: auto; color: var(--muted); } .chat-tab:not(.active) { padding-right: 30px; } }
+@media (hover: none) { .chat-tab .tab-close { opacity: 1; color: var(--muted); } .chat-tab:not(.active) { padding-right: 30px; } }
 .tab-add { width: 30px; height: 30px; border-radius: 50%; color: var(--muted); border: 1px solid var(--border); background: var(--surface); }
 .tab-add:hover { color: var(--text); background: var(--raised); border-color: var(--border-strong); transform: rotate(90deg); }
 @keyframes pulse { 0% { box-shadow: 0 0 0 0 var(--accent-line); } 70%, 100% { box-shadow: 0 0 0 7px transparent; } }

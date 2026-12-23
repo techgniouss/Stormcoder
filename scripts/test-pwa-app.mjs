@@ -218,6 +218,16 @@ const tests = {
 		assert.equal(p.cards('tool-running').length, 0);
 		assert.match(p.messages(), /12 passing/);
 	},
+	async 'an answer that failed and is made again is there once'() {
+		const p = await idlePhone();
+		await p.host({ type: 'runStart', sessionId: 's1', runId: 'r1', mode: 'agent' });
+		await p.host({ type: 'token', sessionId: 's1', runId: 'r1', delta: 'The parser reads.' });
+		await p.host({ type: 'agentStepEnd', sessionId: 's1', runId: 'r1', content: '' });
+		await p.host({ type: 'agentStepStart', sessionId: 's1', runId: 'r1' });
+		await p.host({ type: 'token', sessionId: 's1', runId: 'r1', delta: 'The parser reads each token.' });
+		await p.host({ type: 'agentStepEnd', sessionId: 's1', runId: 'r1', content: 'The parser reads each token.' });
+		assert.equal(p.messages().split('The parser reads').length - 1, 1, p.messages());
+	},
 	async 'a page of older messages never replaces the newest ones'() {
 		const p = await idlePhone();
 		const page = (from, words, total) => ({ type: 'transcript', sessionId: 's1', from, total, messages: words.map(content => ({ role: 'user', content })) });
