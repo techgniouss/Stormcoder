@@ -143,7 +143,6 @@ button, input, select, textarea { font-family: inherit; }
 .empty-chip .chip-hint { color: var(--muted); font-size: var(--fs-small); font-weight: 400; }
 /* Short windows: drop the sub line, shrink the cards to one line, then the extras, so the starters stay above the composer. */
 @media (max-height: 700px) { .empty-sub { display: none; } .empty-chip { padding: 10px 14px; } .empty-chip .chip-hint { display: none; } .empty-chips { gap: 8px; } }
-@media (max-height: 700px) { .first-run li { min-height: 40px; padding: 4px 14px; } .first-text > span { display: none; } }
 @media (max-height: 640px) { .empty-keys, .empty-recent, .empty.starting .empty-hero { display: none; } }
 .empty-keys { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 18px; margin-top: 10px; color: var(--muted); font-size: 12px; }
 .empty-keys kbd { margin-right: 2px; }
@@ -165,6 +164,7 @@ button, input, select, textarea { font-family: inherit; }
 .first-run .done strong { color: var(--muted); font-weight: 500; }
 .first-run .mini-button { flex: none; height: 30px; padding: 0 14px; }
 .first-run .mini-button.first-go, .first-run .mini-button.first-go:hover { background: var(--accent-fill); color: var(--accent-ink); border-color: transparent; } /* taste-skill-ignore: the one primary action */
+@media (max-height: 700px) { .first-run li { min-height: 40px; padding: 4px 14px; } .first-text > span { display: none; } }
 .empty.starting .empty-hero { width: 44px; height: 44px; padding: 8px; border-radius: 13px; }
 .empty.starting .empty-title { font-size: 26px; margin-top: 2px; }
 .empty.starting .empty-sub, .empty.starting .empty-keys { display: none; }
