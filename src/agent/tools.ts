@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { SpawnOptions, execFile, spawn, spawnSync } from 'child_process';
+import { SpawnOptions, execFile, spawn } from 'child_process';
 import { promises as fsp } from 'fs';
 import * as nodePath from 'path';
 import * as vscode from 'vscode';
@@ -13,6 +13,7 @@ import { FileWrite } from './checkpoint';
 import { MAX_KEPT_OUTPUT, OutputStore } from './outputStore';
 import { Guardrails, WorkspacePath, autoApproves, autoApprovesWrites, checkCommand, checkPath, describeWorkspaceUri, loadGuardrails, normalizeWorkspacePath, resolveWorkspacePath } from './guardrails';
 import { MAX_ENTRY_CHARS, MEMORY_TYPES, memoryEnabled, projectStore, recallAll, userStore } from '../memory/projectMemory';
+import { killTree, killTreeNow, startMarked } from './killTree';
 import { resolveAgentShell, shellLaunch } from './shell';
 import { fingerprint } from './workspaceSnapshot';
 import { sandboxedSpawn } from './sandbox';
@@ -2549,27 +2550,6 @@ const STOP_GRACE_MS = 3_000;
 /** Redirect hops `fetch_url` follows before giving up. */
 const MAX_FETCH_REDIRECTS = 5;
 
-/**
- * Ends a command and every process it started. `child.kill()` ends only the shell the command
- * runs in: its children (npm, then node, then the test runner) survive it, and on Windows
- * nothing reaps them. `taskkill /T` takes the tree there; elsewhere the command runs as the
- * leader of its own process group, which a negative pid signals as a whole.
- */
-function killTree(child: ReturnType<typeof spawn>, signal: NodeJS.Signals = 'SIGTERM'): void {
-	if (child.pid === undefined) {
-		return;
-	}
-	try {
-		if (process.platform === 'win32') {
-			spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill());
-		} else {
-			process.kill(-child.pid, signal);
-		}
-	} catch {
-		child.kill(signal);
-	}
-}
-
 async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, approver: ToolApprover, g: Guardrails, signal?: AbortSignal, background = false, limits?: ToolLimits): Promise<ToolResult> {
 	if (!command.trim()) {
 		return { result: 'Empty command.', isError: true };
@@ -2811,15 +2791,6 @@ export function stopBackgroundCommands(): void {
 		}
 	}
 	BACKGROUND_COMMANDS.clear();
-}
-
-/** {@link killTree} for a process that is about to exit itself and cannot wait for `taskkill` to start. */
-function killTreeNow(child: ReturnType<typeof spawn>): void {
-	if (process.platform === 'win32' && child.pid !== undefined) {
-		spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5_000 });
-	} else {
-		killTree(child, 'SIGKILL');
-	}
 }
 
 /** `/clear` gives a chat a new id; the commands it started stay with it. */
@@ -3196,7 +3167,7 @@ function launchCommand(command: string, cwd: string, shell: string | boolean, g:
 		if (direct) {
 			return spawn(direct.file, direct.args, options);
 		}
-		return spawn(command, { ...options, shell });
+		return startMarked(typeof shell === 'string' ? shell : undefined, env => spawn(command, { ...options, shell, ...(env ? { env } : {}) }));
 	}
 	const launch = sandboxedSpawn({
 		mode: g.sandbox,

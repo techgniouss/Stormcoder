@@ -366,7 +366,6 @@ if (fs.existsSync('/usr/bin/bwrap') && process.platform === 'linux') {
 	assert.match(closed.result, /bubblewrap/);
 	assert.doesNotMatch(closed.result, /should-not-run$/);
 	await cfg.update('agent.sandbox', 'off');
-	await cfg.update('guardrails.deniedCommands', undefined);
 	fs.rmSync(path.join(ws, 'inside.txt'), { force: true });
 }
 
