@@ -22,8 +22,9 @@ export function privateToRead(protectedPaths: readonly string[]): (rel: string) 
  */
 export async function privateRead(root: string, rel: string, protectedPaths: readonly string[]): Promise<string | undefined> {
 	const isPrivate = privateToRead(protectedPaths);
-	if (isPrivate(rel)) {
-		return rel;
+	const plain = path.posix.normalize(rel.replace(/\\/g, '/')); // one file, one question, however it is spelled
+	if (isPrivate(plain)) {
+		return plain;
 	}
 	try {
 		const real = path.relative(await fsp.realpath(root), await fsp.realpath(path.join(root, rel)));

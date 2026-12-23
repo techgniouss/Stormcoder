@@ -102,6 +102,11 @@ const { LiveApproval, APPROVAL_POLICIES, applyApprovalFloor } = await import(new
 		'guardrailsForRun must actually apply the floor (LiveApproval calls applyApprovalFloor) — otherwise both send paths ' +
 		'above route through a method that resolves the floor in name only');
 
+	// What makes a desktop run ask less never reaches a run from a phone, nor an answer given on one.
+	assert.ok(/runOrigin === 'remote' \? \{ protectedRegex: [^}]*\} : \{ readOnlyCommands: true \}/.test(guardrailsForRun), 'only a desktop run may skip the card of a command that only looks');
+	assert.ok(/if \(origin !== WEBVIEW_SINK_ID[^}]*delete message\.response\.project;/.test(host), 'only the desktop may allow a command for good');
+	assert.ok(/mayUseSavedCommands[^]{0,300}origin\.local && [^\n]*=== 'auto-edits'/.test(host), 'saved commands count only for desktop runs under Default');
+
 	// Both call sites must pass the Guardrails they resolved into the runner they construct,
 	// not merely compute it and drop it — a regression that would silently make this whole
 	// feature a no-op while every static pin above still passes. `runAgent`/`runReadOnlyAgent`

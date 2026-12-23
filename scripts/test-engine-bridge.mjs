@@ -502,5 +502,30 @@ await test('Glob and Grep are judged by their patterns too, not only their path'
 	assert.equal((await decideToolUse('Grep', { pattern: '../..', path: 'src' }, ctx())).behavior, 'allow', 'a regex is not a path');
 });
 
+await test('private files, commands that only look, and cautions follow the built-in loop', async () => {
+	fs.writeFileSync(path.join(root, '.env'), 'TOKEN=1\n');
+	const asks = async (tool, input, more = {}) => {
+		const a = approver();
+		assert.equal((await decideToolUse(tool, input, ctx({ approver: a, ...more }))).behavior, 'allow');
+		return a.asked;
+	};
+	const [card] = await asks('Read', { file_path: path.join(root, '.env') });
+	assert.deepEqual([card.kind, card.once, card.signature], ['read', true, 'read_private:.env']);
+	assert.equal((await decideToolUse('Read', { file_path: '.env' }, ctx({ approver: approver({ approved: false }), readOnly: true }))).behavior, 'deny', 'in Ask and Plan too');
+	assert.equal((await asks('Read', { file_path: '.env' }, { guardrails: policy('yolo') })).length, 0);
+	assert.equal((await asks('Grep', { pattern: 'x', output_mode: 'content' })).length, 1, 'a search that would show its lines');
+	assert.equal((await asks('Grep', { pattern: 'x' })).length, 0, 'one that only names files');
+	assert.equal((await asks('Grep', { pattern: 'x', output_mode: 'content', path: 'a.ts' })).length, 0);
+	const desktop = { guardrails: { ...policy('auto-edits'), readOnlyCommands: true } };
+	assert.equal((await asks('Bash', { command: 'git --version' }, desktop)).length, 0);
+	assert.equal((await asks('Bash', { command: 'git --version' })).length, 1, 'a phone\'s run asks');
+	assert.equal((await asks('Bash', { command: 'cat .env' }, desktop)).length, 1);
+	const [removes] = await asks('Bash', { command: 'rm a.ts' }, desktop);
+	assert.match(removes.detail, /^Take care: It deletes files/);
+	assert.equal(removes.saveable, undefined);
+	assert.deepEqual((await asks('Bash', { command: 'npm test' }, desktop))[0].saveable, { command: 'npm test', dir: '' });
+	assert.equal((await asks('Bash', { command: 'git checkout -- src' }, { guardrails: policy('yolo') })).length, 1, 'even in Full Auto');
+});
+
 fs.rmSync(root, { recursive: true, force: true });
 console.log(`engine bridge: ${passed} tests, all assertions passed`);
