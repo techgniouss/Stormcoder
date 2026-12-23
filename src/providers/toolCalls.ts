@@ -566,7 +566,7 @@ export function extractTextToolCalls(content: string, known: ReadonlySet<string>
 	FENCED_CALL.lastIndex = 0;
 	for (let m = FENCED_CALL.exec(content); m; m = FENCED_CALL.exec(content)) {
 		const call = toCall(m[1]);
-		if (call && known.has(call.name)) {
+		if (call && meansCall(call, m[1], known)) {
 			found.push({ call, start: m.index, end: m.index + m[0].length });
 		}
 	}
@@ -577,7 +577,7 @@ export function extractTextToolCalls(content: string, known: ReadonlySet<string>
 			continue;
 		}
 		const call = toCall(content.slice(m.index, end));
-		if (call && known.has(call.name)) {
+		if (call && meansCall(call, content.slice(m.index, end), known)) {
 			found.push({ call, start: m.index, end });
 		}
 	}
@@ -611,6 +611,14 @@ export function extractTextToolCalls(content: string, known: ReadonlySet<string>
 		calls: kept.map((entry, i) => ({ ...entry.call, id: entry.call.id || `text_call_${i}` })),
 		text: (marked ? text.replace(CONTAINER_TAGS, '') : text).trim(),
 	};
+}
+
+/**
+ * Whether a JSON object in an answer is a tool call: it names a tool of this run, and when that name
+ * is an everyday word (`find`, `glob`, which are also packages) it carries arguments too.
+ */
+function meansCall(call: ToolCall, json: string, known: ReadonlySet<string>): boolean {
+	return known.has(call.name) && (call.name.includes('_') || /"(?:arguments|parameters|args|input)"\s*:/.test(json));
 }
 
 /** Whether a wrapper's body holds one of the {@link NAMED_WRAPPERS} forms. */
