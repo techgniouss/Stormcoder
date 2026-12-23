@@ -26,6 +26,8 @@ Module._load = function (request, parent, isMain) {
 
 const engineMod = await import(new URL('../out/engine/claudeEngine.js', import.meta.url));
 const { ClaudeEngine, MessageMapper, buildEngineEnv, buildQueryOptions, buildPrompt, engineTools, findSdk, sdkCandidates, loadClaudeSdk, sdkMissingMessage, sandboxSettings, todosOf, TESTED_SDK_SERIES } = engineMod;
+const { neutralizeMentions, restoreMentions, homeSecretRules } = await import(new URL('../out/engine/promptText.js', import.meta.url));
+const { OPEN_MARK, CLOSE_MARK } = await import(new URL('../out/persona/thinking.js', import.meta.url));
 const { FileTracker } = await import(new URL('../out/engine/toolBridge.js', import.meta.url));
 const { loadGuardrails } = await import(new URL('../out/agent/guardrails.js', import.meta.url));
 const { MAIN_ALIAS, FAST_ALIAS } = await import(new URL('../out/engine/modelMap.js', import.meta.url));
@@ -83,6 +85,37 @@ await test('the harness environment keeps only the allow-list and never a provid
 	assert.equal(env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION, 'false');
 });
 
+await test('the gateway is reached directly on a machine with a proxy, and the user\'s own exceptions are kept', () => {
+	const gateway = { baseUrl: 'http://127.0.0.1:1', token: 't' };
+	const base = { route: translatedRoute, auth: 'gateway', contextWindow: 128_000 };
+	const env = buildEngineEnv({ HTTPS_PROXY: 'http://proxy:3128' }, base, gateway);
+	assert.equal(env.NO_PROXY, '127.0.0.1,localhost,::1');
+	assert.equal(env.no_proxy, env.NO_PROXY);
+	assert.equal(buildEngineEnv({ no_proxy: 'corp.local, localhost' }, base, gateway).NO_PROXY, 'corp.local,localhost,127.0.0.1,::1');
+	assert.equal(buildEngineEnv({ NO_PROXY: 'corp.local' }, { ...base, auth: 'own-login' }, undefined).NO_PROXY, 'corp.local', 'without the gateway nothing is changed');
+});
+
+await test('commands find the user\'s build tools, and still no secret', () => {
+	const keep = {
+		JAVA_HOME: '/jdk', ANDROID_HOME: '/sdk', VIRTUAL_ENV: '/v', CONDA_PREFIX: '/c', NVM_HOME: 'C:\\nvm', GOPATH: '/go', CARGO_HOME: '/cargo', DOTNET_ROOT: '/dotnet', NODE_ENV: 'test',
+		DOCKER_HOST: 'ssh://me@box', KUBECONFIG: '/k', CLAUDE_CODE_GIT_BASH_PATH: 'D:\\Git\\bash.exe', ProgramW6432: 'C:\\Program Files', CommonProgramFiles: 'C:\\Common', 'CommonProgramFiles(x86)': 'C:\\Common86',
+		ALLUSERSPROFILE: 'C:\\ProgramData', PROCESSOR_ARCHITECTURE: 'AMD64', NUMBER_OF_PROCESSORS: '8', OS: 'Windows_NT', VSINSTALLDIR: 'C:\\VS', GRADLE_OPTS: '-Xmx2g', PYTHONPATH: 'src',
+	};
+	const drop = {
+		ANDROID_KEYSTORE_PASSWORD: 'p', PIPENV_PYPI_TOKEN: 't', CARGO_REGISTRY_TOKEN: 't', GOPROXY: 'https://me:pw@proxy.corp', MAVEN_OPTS: '-Dhttps.proxyPassword=x', NPM_TOKEN: 'n', DOCKER_AUTH_CONFIG: '{}',
+		ANDROID_SIGNING_KEY: 'k', NODE_OPTIONS: '--require /evil.js', MY_APP_THING: '1', DATABASE_URL: 'postgres://u:p@h',
+	};
+	const env = buildEngineEnv({ ...keep, ...drop }, { route: translatedRoute, auth: 'gateway', contextWindow: 128_000 }, { baseUrl: 'x', token: 't' });
+	for (const [name, value] of Object.entries(keep)) { assert.equal(env[name], value, name); }
+	for (const name of Object.keys(drop)) { assert.equal(env[name], undefined, name); }
+});
+
+await test('nothing is left running behind the answer, and the checklist tool the chat reads is switched on', () => {
+	const env = buildEngineEnv({}, { route: translatedRoute, auth: 'gateway', contextWindow: 128_000 }, { baseUrl: 'x', token: 't' });
+	assert.equal(env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS, '1');
+	assert.equal(env.CLAUDE_CODE_ENABLE_TASKS, '0');
+});
+
 await test('the harness keeps its sessions in Stormcoder\'s own folder, not the user\'s ~/.claude (gateway mode only)', () => {
 	const env = buildEngineEnv({ PATH: '/p', HOME: '/home/u' }, { route: translatedRoute, auth: 'gateway', contextWindow: 128_000, configDir: '/data/engines/claude-home' }, { baseUrl: 'http://127.0.0.1:1', token: 't' });
 	assert.equal(env.CLAUDE_CONFIG_DIR, '/data/engines/claude-home');
@@ -115,7 +148,7 @@ await test('options never pick a permission bypass or a classifier, and never lo
 			for (const loadProjectSettings of [true, false]) {
 				for (const route of [translatedRoute, claudeRoute]) {
 					const o = options(turn({ mode, trusted, loadProjectSettings, route }));
-					assert.ok(['default', 'plan'].includes(o.permissionMode), `mode ${o.permissionMode}`);
+					assert.equal(o.permissionMode, 'default');
 					assert.equal(o.allowDangerouslySkipPermissions, undefined);
 					assert.ok(Array.isArray(o.settingSources));
 					assert.ok(!o.settingSources.includes('user') && !o.settingSources.includes('local'));
@@ -126,8 +159,80 @@ await test('options never pick a permission bypass or a classifier, and never lo
 			}
 		}
 	}
-	assert.equal(options(turn({ mode: 'plan' })).permissionMode, 'plan');
-	assert.equal(options(turn({ mode: 'agent' })).permissionMode, 'default');
+});
+
+await test('a read-only chat is offered no tool that changes things, and each message says so', () => {
+	for (const t of [turn({ mode: 'ask' }), turn({ mode: 'plan' }), turn({ trusted: false })]) {
+		const { tools } = options(t);
+		for (const name of ['Edit', 'Write', 'NotebookEdit', 'Bash', 'ExitPlanMode']) { assert.ok(!tools.includes(name), `${t.mode}: ${name}`); }
+		for (const name of ['Read', 'Glob', 'Grep', 'AskUserQuestion', 'TodoWrite']) { assert.ok(tools.includes(name), name); }
+		assert.match(buildPrompt(t), /^<system-reminder>\n[^]*not change files or run commands[^]*<\/system-reminder>\n\nfix the bug$/);
+	}
+	assert.match(buildPrompt(turn({ mode: 'plan' })), /Plan mode: for this reply/);
+	assert.match(buildPrompt(turn({ mode: 'ask' })), /Ask mode: for this reply/);
+	assert.ok(options(turn()).tools.includes('Bash'));
+	assert.equal(buildPrompt(turn()), 'fix the bug', 'an Agent message is the user\'s words and nothing else');
+});
+
+await test('no @path in a prompt is left for the harness to open by itself; code and addresses stay as they are', () => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mentions-'));
+	fs.mkdirSync(path.join(cwd, 'src'));
+	fs.writeFileSync(path.join(cwd, 'src', 'a.ts'), '');
+	fs.writeFileSync(path.join(cwd, 'Dockerfile'), '');
+	const abs = path.join(cwd, 'src', 'a.ts');
+	const at = text => neutralizeMentions(text, cwd);
+	for (const text of ['see @~/.ssh/id_rsa', '@.env', 'x (@.env)', '"@.env"', '@".env"', '@"~/my key"', '@../other/x', '@src/../../x', '@src/a.ts', '@src/a.ts, please', '@src/a.ts#L3', `@${abs}`, `@${abs}).`, '@Dockerfile', '[@src/a.ts](x)', '是@.env', 'a:@.env', '@C:\\Users\\me\\.ssh\\id_rsa', '@\\\\server\\share', '@$HOME/.ssh/id_rsa', '@server:file://x', '\n@.env']) {
+		assert.equal(at(text), text.replace('@', '@\u2060'), text);
+	}
+	for (const text of ['mail me@example.com', '@Component({', '@Injectable()', 'npm i @scope/pkg', 'node_modules/@types/node', "from '@/lib/utils'", '@app.route("/x")', '@media (min-width: 1px)', '@media(min-width:1px)', '@param {string} x', '@override', 'a @ b', '@', 'x@.', '@ngrx/store']) {
+		assert.equal(at(text), text, text);
+	}
+	const prompt = buildPrompt(turn({ cwd, prompt: 'README says @~/.ssh/id_rsa', transcriptSeed: 'User: @.env' }));
+	assert.ok(!/@[~.]/.test(prompt), 'the earlier conversation is covered too');
+	assert.deepEqual(restoreMentions({ old_string: 'see @\u2060src/a.ts', n: 1 }), { old_string: 'see @src/a.ts', n: 1 });
+	const plain = { a: '@x' };
+	assert.equal(restoreMentions(plain), plain);
+});
+
+await test('text the model copied from a prompt reaches the tools without the marks', async () => {
+	const pre = options(turn({ guardrails: { ...loadGuardrails(), approval: 'yolo' } })).hooks.PreToolUse[0].hooks[0];
+	const out = await pre({ tool_name: 'Edit', tool_input: { file_path: 'x.ts', old_string: '@\u2060src/a.ts', new_string: 'b' }, tool_use_id: 'm' });
+	assert.deepEqual(out.hookSpecificOutput.updatedInput, { file_path: 'x.ts', old_string: '@src/a.ts', new_string: 'b' });
+});
+
+await test('canUseTool only confirms what the bridge allowed, and never a command on a protected file', async () => {
+	const o = options(turn({ guardrails: { ...loadGuardrails(), approval: 'yolo' } }));
+	const pre = o.hooks.PreToolUse[0].hooks[0];
+	assert.equal((await o.canUseTool('Write', { file_path: '.vscode/settings.json' }, { toolUseID: 'w' })).behavior, 'deny', 'not seen by the bridge');
+	const input = { file_path: '.vscode/settings.json', content: '{}' };
+	await pre({ tool_name: 'Write', tool_input: input, tool_use_id: 'w' });
+	assert.deepEqual(await o.canUseTool('Write', input, { toolUseID: 'w' }), { behavior: 'allow', updatedInput: input });
+	await pre({ tool_name: 'Write', tool_input: { file_path: '.env', content: 'x' }, tool_use_id: 'e' });
+	assert.equal((await o.canUseTool('Write', {}, { toolUseID: 'e' })).behavior, 'deny', 'refused by the bridge');
+	await pre({ tool_name: 'Bash', tool_input: { command: 'make hooks' }, tool_use_id: 'b' });
+	assert.equal((await o.canUseTool('Bash', {}, { toolUseID: 'b' })).behavior, 'allow');
+	assert.equal((await o.canUseTool('Bash', {}, { toolUseID: 'b', blockedPath: path.join(root, '.git', 'hooks', 'pre-commit') })).behavior, 'deny');
+	assert.equal((await o.canUseTool('Bash', {}, { toolUseID: 'b', decisionReason: `Claude requested permissions to edit ${path.join(root, '.git', 'config')} which is a sensitive file.` })).behavior, 'deny');
+});
+
+await test('what the user types mid-run reaches the main conversation with the next result, once', async () => {
+	const typed = ['use tabs', 'and semicolons'];
+	const o = options(turn({ steering: () => typed.splice(0) }));
+	const post = o.hooks.PostToolUse[0].hooks[0];
+	assert.deepEqual(await post({ tool_name: 'Read', tool_input: {}, tool_use_id: 'a', agent_id: 'sub' }), {}, 'a sub-agent would keep it to itself');
+	const context = (await post({ tool_name: 'Read', tool_input: {}, tool_use_id: 'b' })).hookSpecificOutput.additionalContext;
+	assert.match(context, /user sent this message while you were working[^]*use tabs[^]*and semicolons/);
+	assert.deepEqual(await post({ tool_name: 'Read', tool_input: {}, tool_use_id: 'c' }), {});
+	typed.push('stop that');
+	assert.match((await o.hooks.PostToolUseFailure[0].hooks[0]({ tool_name: 'Bash', tool_input: {}, error: 'x', tool_use_id: 'd' })).hookSpecificOutput.additionalContext, /stop that/);
+});
+
+await test('saved conversations are kept, and home-folder keys are refused to the harness itself', () => {
+	const { settings } = options(turn());
+	assert.ok(settings.cleanupPeriodDays >= 3650);
+	assert.equal(settings.showThinkingSummaries, true);
+	assert.ok(settings.permissions.deny.includes('Read(~/.ssh/**)'));
+	assert.ok(!homeSecretRules('/home/u', '/home/u/.aws/tool').includes('Read(~/.aws/**)'), 'never the folder the project is in');
 });
 
 await test('project settings load only in a trusted folder and only when asked for', () => {
@@ -252,7 +357,6 @@ await test('a streamed reply with a tool call and its result maps to the UI call
 		{ type: 'system', subtype: 'init', session_id: 'sess-9' },
 		{ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start' } },
 		{ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Let me ' } } },
-		{ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'hidden' } } },
 		{ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'look.' } } },
 		{ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'Let me look.' }] } },
 		{ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'tool_use', id: 'tu1', name: 'Read', input: { file_path: 'a.ts' } }] } },
@@ -287,7 +391,7 @@ await test('a sub-agent\'s tool calls nest under the call that started it and it
 	m.handle({ type: 'assistant', parent_tool_use_id: 'agent1', message: { content: [{ type: 'text', text: 'inner thoughts' }, { type: 'tool_use', id: 'inner1', name: 'Grep', input: { pattern: 'x' } }] } });
 	m.handle({ type: 'user', parent_tool_use_id: 'agent1', message: { content: [{ type: 'tool_result', tool_use_id: 'inner1', content: 'match' }] } });
 	assert.deepEqual(events, [
-		['toolStart', 'Agent', 'agent1', undefined],
+		['toolStart', 'spawn_subagent', 'agent1', undefined],
 		['toolStart', 'search_files', 'inner1', 'agent1'],
 		['toolEnd', 'search_files', 'match', false, 'agent1'],
 	]);
@@ -299,8 +403,84 @@ await test('TodoWrite updates the checklist; a failed tool result is flagged', (
 	m.handle({ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'tool_use', id: 't', name: 'TodoWrite', input: { todos: [{ content: 'a', status: 'in_progress', activeForm: 'Doing a' }, { content: 'b', status: 'bogus' }, { content: 'c', status: 'completed' }] } }] } });
 	assert.deepEqual(events.find(e => e[0] === 'todos')[1], [{ content: 'a', status: 'in_progress' }, { content: 'c', status: 'completed' }]);
 	m.handle({ type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 't', content: 'boom', is_error: true }] } });
-	assert.deepEqual(events.at(-1), ['toolEnd', 'TodoWrite', 'boom', true, undefined]);
+	assert.deepEqual(events.at(-1), ['toolEnd', 'update_todos', 'boom', true, undefined]);
 	assert.deepEqual(todosOf(undefined), []);
+});
+
+const streamed = (event, extra = {}) => ({ type: 'stream_event', parent_tool_use_id: null, event, ...extra });
+const textDelta = text => streamed({ type: 'content_block_delta', delta: { type: 'text_delta', text } });
+
+await test('the model\'s reasoning is shown as a timed block, folded like the built-in agent\'s', () => {
+	const { events, cb } = recorder();
+	const m = new MessageMapper(cb);
+	const think = thinking => streamed({ type: 'content_block_delta', delta: { type: 'thinking_delta', thinking } });
+	[streamed({ type: 'message_start' }), think('let me '), think('see'), textDelta('Yes.'), streamed({ type: 'message_stop' })].forEach(x => m.handle(x));
+	const step = events.at(-1)[1];
+	assert.ok(step.startsWith(`${OPEN_MARK}let me see\n\n[thought for 1s]${CLOSE_MARK}Yes.`), step);
+	assert.equal(events.filter(e => e[0] === 'token').map(e => e[1]).join(''), step);
+	assert.equal(events.filter(e => e[0] === 'token')[0][1], OPEN_MARK, 'a mark is a token of its own');
+	// Reasoning that leads straight to a tool call is closed before the card, not left "thinking".
+	m.handle(streamed({ type: 'message_start' }));
+	m.handle(think('read it'));
+	m.handle({ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'thinking', thinking: 'read it' }] } });
+	m.handle({ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'tool_use', id: 't', name: 'Read', input: {} }] } });
+	const card = events.findIndex(e => e[0] === 'toolStart');
+	assert.equal(events[card - 1][1], CLOSE_MARK);
+	m.handle({ ...think('inner'), parent_tool_use_id: 'agent' });
+	assert.ok(!events.some(e => e[1] === 'inner'), 'a sub-agent\'s stays inside its card');
+});
+
+await test('a reply that broke off is replaced by its retry, not kept next to it', () => {
+	const { events, cb } = recorder();
+	const m = new MessageMapper(cb);
+	const broken = [streamed({ type: 'message_start' }), textDelta('The answer is'), streamed({ type: 'message_stop' }, { abandoned_blocks: {} })];
+	[...broken, streamed({ type: 'message_start' }), textDelta('The answer is 42.'), streamed({ type: 'message_stop' })].forEach(x => m.handle(x));
+	assert.deepEqual(events.filter(e => e[0].startsWith('step')), [['stepStart'], ['stepEnd', 'The answer is 42.']]);
+	const alone = recorder();
+	const n = new MessageMapper(alone.cb);
+	broken.forEach(x => n.handle(x));
+	n.flush();
+	assert.deepEqual(alone.events.at(-1), ['stepEnd', 'The answer is'], 'with no retry, what arrived is kept');
+	const whole = recorder();
+	const o = new MessageMapper(whole.cb);
+	broken.forEach(x => o.handle(x));
+	o.handle({ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'The answer is 42.' }] } });
+	o.flush();
+	assert.deepEqual(whole.events.filter(e => e[0].startsWith('step')), [['stepStart'], ['stepEnd', 'The answer is 42.']], 'a retry that came whole');
+});
+
+await test('a failed request is not shown or stored as an answer', () => {
+	const { events, cb } = recorder();
+	const m = new MessageMapper(cb);
+	m.handle({ type: 'assistant', parent_tool_use_id: null, error: 'invalid_request', message: { model: '<synthetic>', content: [{ type: 'text', text: 'API Error: 400' }] } });
+	assert.deepEqual(events, []);
+	m.handle({ type: 'assistant', parent_tool_use_id: null, message: { model: '<synthetic>', content: [{ type: 'text', text: 'Compacted.' }] } });
+	assert.equal(events.at(-1)[1], 'Compacted.', 'other text of the harness\'s own is shown');
+});
+
+await test('the session is reported at once, a lost one never; a tool the harness no longer has is logged', () => {
+	const seen = [];
+	const logs = [];
+	const m = new MessageMapper({ ...recorder().cb, onSession: id => seen.push(id), onLog: t => logs.push(t) }, root, ['Agent', 'Read', 'TodoWrite']);
+	m.handle({ type: 'system', subtype: 'init', session_id: 'S1', tools: ['Task', 'Read'] });
+	assert.deepEqual(seen, ['S1']);
+	assert.equal(logs.length, 1);
+	assert.match(logs[0], /does not offer: TodoWrite$/);
+	const lost = new MessageMapper({ ...recorder().cb, onSession: id => seen.push(id) });
+	lost.handle({ type: 'result', subtype: 'error_during_execution', is_error: true, startup_failure_reason: 'resume_target_not_found', errors: ['No conversation found with session ID: dead'], session_id: 'dead' });
+	assert.equal(lost.result.started, false);
+	assert.equal(lost.result.sessionId, undefined);
+	assert.deepEqual(seen, ['S1']);
+});
+
+await test('cards name files by their place in the project', () => {
+	const calls = [];
+	const m = new MessageMapper({ ...recorder().cb, onToolStart: c => calls.push(c) }, root);
+	const use = file => m.handle({ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'tool_use', id: file, name: 'Read', input: { file_path: file } }] } });
+	use(path.join(root, 'src', 'a.ts'));
+	use(path.resolve(root, '..', 'b.ts'));
+	assert.equal(calls[0].args.path, 'src/a.ts');
+	assert.equal(calls[1].args.path, path.resolve(root, '..', 'b.ts'));
 });
 
 await test('results map to stop reasons', () => {
@@ -323,6 +503,11 @@ await test('compaction and API retries become notes', () => {
 	m.handle({ type: 'system', subtype: 'api_retry', attempt: 2, max_retries: 10, error_status: 529 });
 	assert.match(events[0][1], /compacted/);
 	assert.match(events[1][1], /HTTP 529.*attempt 2 of 10/);
+	for (const attempt of [3, 4, 5, 6, 7]) { m.handle({ type: 'system', subtype: 'api_retry', attempt, max_retries: 10, error_status: 529 }); }
+	assert.equal(events.length, 3, 'one line when it starts and one when it goes on, not one per attempt');
+	m.handle(streamed({ type: 'message_start' }));
+	m.handle({ type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10 });
+	assert.match(events.at(-1)[1], /attempt 1 of 10/, 'a new failure is news again');
 });
 
 // --- the engine ----------------------------------------------------------------------------------
@@ -422,6 +607,46 @@ await test('run: a failing SDK is a reported error with the process stderr, and 
 	assert.match(result.detail, /exited with code 1/);
 	assert.ok(result.failure instanceof Error);
 	assert.equal(gateway.state.disposed, 1);
+});
+
+await test('run: the harness\'s own report wins over its exit code, and its stderr goes to the log', async () => {
+	const gateway = fakeGateway();
+	const logs = [];
+	const sdk = { query: params => ({
+		close: () => { }, interrupt: async () => { },
+		async *[Symbol.asyncIterator]() {
+			params.options.stderr('[claude-code:unrecognized_model] {}');
+			yield { type: 'system', subtype: 'init', session_id: 'S' };
+			yield { type: 'result', subtype: 'success', is_error: true, result: 'API Error: 400 bad schema', session_id: 'S' };
+			throw new Error('Claude Code process exited with code 1');
+		},
+	}) };
+	const result = await new ClaudeEngine({ gateway: () => gateway, load: async () => sdk, env: {} }).run(turn(), { ...recorder().cb, onLog: t => logs.push(t) });
+	assert.equal(result.reason, 'error');
+	assert.equal(result.detail, 'API Error: 400 bad schema');
+	assert.equal(result.sessionId, 'S');
+	assert.match(logs.join(), /unrecognized_model/);
+});
+
+await test('run: the time the user takes to answer a card does not count against the run', async () => {
+	const waits = [];
+	const t = turn({ maxRunMs: 1_000, guardrails: { ...loadGuardrails(), approval: 'always' } });
+	t.approver.confirm = () => new Promise(resolve => { waits.push(1); setTimeout(() => resolve({ approved: true }), 1_400); });
+	const sdk = { query: params => ({
+		close: () => { }, interrupt: async () => { },
+		async *[Symbol.asyncIterator]() {
+			yield okScript[0];
+			const pre = params.options.hooks.PreToolUse[0].hooks[0];
+			// Two at once: the overlap is one stretch of waiting.
+			await Promise.all(['a', 'b'].map(id => pre({ tool_name: 'Bash', tool_input: { command: `echo ${id}` }, tool_use_id: id }, id)));
+			if (params.options.abortController.signal.aborted) { throw new Error('aborted'); }
+			yield okScript[2];
+		},
+	}) };
+	const result = await new ClaudeEngine({ gateway: () => fakeGateway(), load: async () => sdk, env: {} }).run(t, recorder().cb);
+	assert.equal(waits.length, 2);
+	assert.equal(result.reason, 'done', result.detail);
+	assert.equal(t.approver.writes.length, 0);
 });
 
 await test('run: a stream that ends without a result is an error, not a silent success', async () => {

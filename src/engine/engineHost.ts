@@ -13,8 +13,9 @@ import { compareVersionsDesc, costTier } from '../providers/modelCost';
 import { checkTarget } from './capabilities';
 import { ClaudeEngine, EngineCallbacks, EngineResult, EngineTurn, SdkLocation, TESTED_SDK_SERIES, findSdk, loadClaudeSdk } from './claudeEngine';
 import { AnthropicGateway } from './gateway';
-import { installClaudeSdk } from './installer';
+import { installClaudeSdk, recoverInstall } from './installer';
 import { EngineTarget, SessionRoute } from './modelMap';
+import { TESTED_SDK_VERSION } from './sdkVersion';
 
 /** Who runs the agent loop. */
 export type EngineId = 'builtin' | 'claude-code';
@@ -95,6 +96,15 @@ export function buildTranscriptSeed(history: readonly ChatMessage[], maxChars = 
 	return lines.join('\n');
 }
 
+/**
+ * How much earlier conversation a model with this window is given by {@link buildTranscriptSeed}: about a
+ * twentieth of it, so a chat that changes engine keeps more than its last few sentences.
+ */
+export function seedBudget(contextWindow: number): [maxChars: number, perMessage: number] {
+	const maxChars = Math.min(40_000, Math.max(4_000, Math.floor(contextWindow * 0.05 * 4)));
+	return [maxChars, Math.max(600, Math.floor(maxChars / 8))];
+}
+
 /** Everything the host needs to know about the app around it. */
 export interface EngineHostOptions {
 	/** Replaces the real engine (tests). */
@@ -123,16 +133,19 @@ export class EngineHost {
 	private lastStartFailure = '';
 	/** The SDK version this process has loaded. A module is cached for the life of the process, so a newer one needs a restart. */
 	private loadedVersion: string | undefined;
+	/** Engine turns running now. Their process holds the installed files, which Windows will not let anyone replace. */
+	private turns = 0;
 
 	constructor(private readonly options: EngineHostOptions) {
 		this.id = engineSelectedAtStart();
+		recoverInstall(this.installDir());
 		this.engine = options.engine ?? new ClaudeEngine({
 			gateway: () => this.gateway,
 			load: async () => {
 				const { sdk, found } = await loadClaudeSdk(this.sdkLocation());
 				this.loadedVersion = found.version;
 				if (found.compat === 'untested') {
-					this.options.log(`Claude Agent SDK ${found.version} is outside the tested ${TESTED_SDK_SERIES}.x series; it may still work.`);
+					this.options.log(`Claude Agent SDK ${found.version} is not a release this Stormcoder was checked with (${TESTED_SDK_SERIES}.x up to ${TESTED_SDK_VERSION}); it may still work.`);
 				}
 				return sdk;
 			},
@@ -154,6 +167,9 @@ export class EngineHost {
 	 * loaded a different version, which it keeps until it restarts.
 	 */
 	async installSdk(onProgress: (message: string) => void, signal: AbortSignal): Promise<{ version: string; restartNeeded: boolean }> {
+		if (this.turns > 0 && findSdk(this.sdkLocation())) {
+			throw new Error('A chat is running on the engine. Wait for it to finish or stop it, then update.');
+		}
 		const configured = vscode.workspace.getConfiguration('stormcoder').get<unknown>('engine.registry');
 		const registry = typeof configured === 'string' && configured.trim() ? configured.trim() : undefined;
 		const result = await installClaudeSdk({ dir: this.installDir(), registry, onProgress, signal });
@@ -220,6 +236,10 @@ export class EngineHost {
 			const gateway = new AnthropicGateway({
 				registry: this.options.registry,
 				catalog: this.options.catalog,
+				replyLimit: () => {
+					const own = vscode.workspace.getConfiguration('stormcoder').inspect<number>('maxTokens')?.globalValue;
+					return typeof own === 'number' && own > 0 ? own : undefined;
+				},
 				log: line => this.options.log(`[gateway] ${line}`),
 			});
 			await gateway.start();
@@ -285,13 +305,14 @@ export class EngineHost {
 		if (configDir) {
 			await fs.promises.mkdir(configDir, { recursive: true }).catch(() => undefined);
 		}
+		this.turns++;
 		const result = await this.engine.run({
 			...turn,
 			auth,
 			configDir,
 			cliPath: (() => { const raw = cfg.get<unknown>('engine.claudeCode.cliPath'); return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined; })(),
 			loadProjectSettings: cfg.get<boolean>('engine.claudeCode.loadProjectSettings') !== false,
-		}, callbacks);
+		}, callbacks).finally(() => { this.turns--; });
 		// A harness that cannot start costs a process launch each time; after repeated failures it is left alone for a while.
 		if (!result.started && (result.reason === 'error' || result.reason === 'limit')) {
 			this.lastStartFailure = (result.detail ?? 'unknown error').split('\n')[0].slice(0, 160);

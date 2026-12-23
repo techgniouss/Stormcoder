@@ -23,7 +23,7 @@ export const CLOSE_MARK = '\n\n---\n\n';
  * after any timer is gone. {@link stripThinking} drops it with the rest of the block, so
  * the model never sees it.
  */
-function durationNote(ms: number): string {
+export function durationNote(ms: number): string {
 	return `\n\n[thought for ${Math.max(1, Math.round(ms / 1000))}s]`;
 }
 
