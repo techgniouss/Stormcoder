@@ -79,13 +79,19 @@ export function killTree(child: ChildProcess, signal: NodeJS.Signals = 'SIGTERM'
 	}
 	const { bash, mark } = known ?? {};
 	const scan = (round: number): void => {
-		if (!bash || !mark || round >= MAX_SCANS) {
+		if (!bash || !mark) {
+			return;
+		}
+		if (round >= MAX_SCANS) {
+			endHelpers(bash, known!.startedAt);
 			return;
 		}
 		execFile(bash, scanArgs([mark]), { windowsHide: true, timeout: SCAN_TIMEOUT_MS }, (_err, stdout) => {
 			const pids = pidsIn(String(stdout));
 			if (pids.length) {
 				execFile('taskkill', killArgs(pids), { windowsHide: true }, () => scan(round + 1));
+			} else {
+				endHelpers(bash, known!.startedAt);
 			}
 		});
 	};
@@ -128,6 +134,26 @@ function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
 	} catch {
 		child.kill(signal);
 	}
+}
+
+/**
+ * Git Bash makes each program's hidden console with a small helper that waits for that program. One
+ * whose program was stopped in that very moment waits for ever, and keeps the project folder in use.
+ * Only helpers of this Git, made since the command started, whose program is gone.
+ */
+function endHelpers(bash: string, since: number): void {
+	execFile(powerShell(), helperArgs(bash, since), { windowsHide: true, timeout: SCAN_TIMEOUT_MS }, (_err, stdout) => {
+		const pids = pidsIn(String(stdout));
+		if (pids.length) {
+			execFile('taskkill', killArgs(pids), { windowsHide: true }, () => undefined);
+		}
+	});
+}
+
+function helperArgs(bash: string, since: number): string[] {
+	const git = bash.replace(/\//g, '\\').replace(/(\\usr)?\\bin\\[^\\]+$/i, '\\').replace(/'/g, "''");
+	return ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+		`Get-CimInstance Win32_Process -Filter "Name='cygwin-console-helper.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${git}', 'OrdinalIgnoreCase') -and ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() -ge ${since - 5} -and -not (Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue) } | ForEach-Object { $_.ProcessId }`];
 }
 
 /** Once a process has ended its id can belong to a stranger, so it must not be killed by it. */
