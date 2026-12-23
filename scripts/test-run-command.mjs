@@ -199,6 +199,26 @@ if (process.platform !== 'win32') {
 	settings['agent.commandTimeoutMs'] = 60_000;
 }
 
+// Stopping a command ends everything it started, however early: a package script is a shell in a
+// shell in a shell, and one still being started when Stop came used to be missed on Windows.
+{
+	fs.writeFileSync(path.join(workspace, 'package.json'), JSON.stringify({ scripts: { beat: 'node beat.js' } }));
+	fs.writeFileSync(path.join(workspace, 'beat.js'), "const fs = require('fs'); const end = Date.now() + 30000; setInterval(() => { fs.appendFileSync(process.argv[2], '.'); if (Date.now() > end) { process.exit(); } }, 100);");
+	const size = file => fs.existsSync(file) ? fs.statSync(file).size : 0;
+	const survivors = [];
+	await Promise.all([0, 60, 150, 300, 500, 900, 2_500].map(async after => {
+		const file = path.join(workspace, `beat-${after}`);
+		const { backgroundId: id } = await inRun('run_command', { command: `npm run beat -- beat-${after}`, background: true });
+		await new Promise(r => setTimeout(r, after));
+		await inRun('command_output', { id, stop: true });
+		await new Promise(r => setTimeout(r, 3_000));
+		const then = size(file);
+		await new Promise(r => setTimeout(r, 1_000));
+		if (size(file) !== then) { survivors.push(after); }
+	}));
+	assert.deepStrictEqual(survivors, [], 'still running after being stopped this many ms in');
+}
+
 // The host is asked to watch the folder around commands that may change files, and only those.
 {
 	const log = [];
