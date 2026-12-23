@@ -13,10 +13,13 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 
 const { McpHttpClient } = await import(new URL('../out/mcp/httpClient.js', import.meta.url));
-const { flattenContent } = await import(new URL('../out/mcp/client.js', import.meta.url));
+const { flattenContent, readToolResult } = await import(new URL('../out/mcp/client.js', import.meta.url));
 
 /** The tool list and call result both servers below answer with. */
 const TOOLS = [{ name: 'search', description: 'Search the web', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } }];
+
+/** The start of a real 1x1 PNG, padded: what counts is the signature and the size it declares. */
+const PNG = Buffer.concat([Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex'), Buffer.alloc(2976)]).toString('base64');
 
 /** Builds a JSON-RPC reply for one request, shared by both transports. */
 function reply(request, sessionSeen) {
@@ -34,7 +37,7 @@ function reply(request, sessionSeen) {
 			jsonrpc: '2.0', id: request.id, result: {
 				content: [
 					{ type: 'text', text: `q=${request.params?.arguments?.q} session=${sessionSeen ?? 'none'}` },
-					{ type: 'image', mimeType: 'image/png', data: 'A'.repeat(4000) },
+					{ type: 'image', mimeType: 'image/png', data: PNG },
 				],
 			},
 		};
@@ -90,8 +93,9 @@ async function listen(handler) {
 	assert.deepStrictEqual(await client.listTools(), TOOLS);
 	const called = await client.callTool('search', { q: 'mcp' });
 	assert.deepStrictEqual(called, {
-		text: 'q=mcp session=sess-1\n(image returned as image/png, ~3KB — not shown; this conversation carries text only)',
+		text: 'q=mcp session=sess-1\n(image returned as image/png, ~3KB)',
 		isError: false,
+		images: [{ mimeType: 'image/png', data: PNG, estimatedTokens: 1600 }],
 	});
 	// A JSON-RPC error is an error, not a result the model should read as an answer.
 	await assert.rejects(client.callTool('boom', {}), /tool exploded/);
@@ -319,5 +323,95 @@ assert.equal(flattenContent([{ type: 'resource', resource: { uri: 'file:///x', m
 assert.equal(flattenContent([{ type: 'resource', resource: { uri: 'file:///x', text: 'inline text' } }]), 'inline text');
 assert.equal(flattenContent([]), '(no output)');
 assert.equal(flattenContent(undefined), '(no output)');
+
+// 4b. Pictures reach the model as pictures; one a provider would refuse is described instead,
+// because it would fail that request and every later one.
+{
+	const png = (w, h) => { const b = Buffer.from(PNG, 'base64'); b.writeUInt32BE(w, 16); b.writeUInt32BE(h, 20); return b.toString('base64'); };
+	const image = (data, mimeType = 'image/png') => readToolResult({ content: [{ type: 'image', mimeType, data }] });
+	assert.equal(image(PNG, 'image/jpeg').images[0].mimeType, 'image/png', 'the type is read from the bytes');
+	for (const [bad, why] of [[png(1280, 12000), /1280x12000 pixels/], ['A'.repeat(4000), /not a PNG/], ['', /no readable picture/], ['not base64!', /no readable picture/], [Buffer.concat([Buffer.from(PNG, 'base64'), Buffer.alloc(5 * 1048576)]).toString('base64'), /larger than 4 MB/]]) {
+		const r = image(bad);
+		assert.equal(r.images, undefined);
+		assert.match(r.text, why);
+		assert.ok(r.text.length < 300, 'and its data is never put into the text');
+	}
+	assert.equal(readToolResult({ content: [], structuredContent: { rows: 3 } }).text, '{"rows":3}', 'an answer in structured form alone is not "no output"');
+}
+
+// 9. What the server asks or says during a call: ping is answered, progress keeps a long call
+// alive, and Stop and the time limit both tell it to stop working.
+{
+	const posts = [];
+	let calls = 0;
+	const site = await listen(async (req, res) => {
+		const message = JSON.parse(await body(req));
+		posts.push(message);
+		if (message.method === undefined || message.method.startsWith('notifications/')) {
+			res.writeHead(202).end();
+			return;
+		}
+		if (message.method !== 'tools/call') {
+			res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply(message)));
+			return;
+		}
+		res.writeHead(200, { 'content-type': 'text/event-stream' });
+		const send = m => res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', ...m })}\n\n`);
+		if (++calls === 1) {
+			send({ id: 'srv-1', method: 'ping' });
+			send({ id: 'srv-2', method: 'elicitation/create' });
+			for (let i = 1; i <= 4; i++) {
+				await new Promise(r => setTimeout(r, 200));
+				send({ method: 'notifications/progress', params: { progressToken: message.params._meta.progressToken, progress: i } });
+			}
+			send(reply(message));
+			res.end();
+		}
+	});
+	const client = new McpHttpClient({ url: site.url, requestTimeoutMs: 400 });
+	await client.start();
+	assert.match((await client.callTool('search', { q: 'slow' })).text, /q=slow/, '800 ms of work with a 400 ms limit, kept alive by progress');
+	assert.deepEqual(posts.find(p => p.id === 'srv-1')?.result, {}, 'ping is answered');
+	assert.equal(posts.find(p => p.id === 'srv-2')?.error?.code, -32601, 'what this client cannot do is declined');
+	const stop = new AbortController();
+	const stopped = client.callTool('search', { q: 'x' }, { signal: stop.signal });
+	setTimeout(() => stop.abort(), 100);
+	await assert.rejects(stopped, e => e.name === 'AbortError');
+	await assert.rejects(client.callTool('search', { q: 'y' }), /timed out/);
+	await new Promise(r => setTimeout(r, 100));
+	const ids = posts.filter(p => p.method === 'tools/call').map(p => p.id);
+	assert.deepEqual(posts.filter(p => p.method === 'notifications/cancelled').map(p => p.params.requestId), ids.slice(1), 'the stopped call and the one out of time');
+	client.dispose();
+	await site.stop();
+}
+
+// 10. A server that says its tools change is listened to.
+{
+	let events;
+	const site = await listen(async (req, res) => {
+		if (req.method === 'GET') {
+			events = res;
+			res.writeHead(200, { 'content-type': 'text/event-stream' });
+			res.flushHeaders();
+			return;
+		}
+		if (req.method === 'DELETE') { res.writeHead(200).end(); return; }
+		const message = JSON.parse(await body(req));
+		if (message.id === undefined) { res.writeHead(202).end(); return; }
+		const answer = reply(message);
+		if (message.method === 'initialize') { answer.result.capabilities = { tools: { listChanged: true } }; }
+		res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer));
+	});
+	let changed = 0;
+	const client = new McpHttpClient({ url: site.url }, { onToolsChanged: () => { changed++; } });
+	await client.start();
+	for (let i = 0; i < 50 && !events; i++) { await new Promise(r => setTimeout(r, 20)); }
+	events.write('data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n');
+	for (let i = 0; i < 50 && !changed; i++) { await new Promise(r => setTimeout(r, 20)); }
+	assert.equal(changed, 1);
+	client.dispose();
+	events.end();
+	await site.stop();
+}
 
 console.log('PASS test-mcp-http.mjs');

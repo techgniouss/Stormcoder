@@ -1758,29 +1758,40 @@ async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', c
 }
 
 // 36. MCP tool schemas ride on every request and are unbounded. On a backend with a small
-// per-request allowance they can exceed the whole budget by themselves — at which point
-// every request is refused, the ceiling logic shrinks a conversation that was never the
-// problem, and nothing names the cause. They are dropped, once, with an explanation.
+// per-request allowance they can exceed the whole budget by themselves. They are held back, never
+// lost: the model gets the names and `find_tools`, and what it finds is sent after everything else.
 {
 	const fatTool = i => ({
-		name: `mcp_tool_${i}`,
-		description: 'A verbose MCP tool description. '.repeat(40),
+		name: `mcp__srv__tool_${i}`,
+		description: `[MCP:srv] ${i === 7 ? 'Creates a ticket.' : 'Does something else.'} ${'A verbose MCP tool description. '.repeat(40)}`,
 		parameters: { type: 'object', properties: { q: { type: 'string', description: 'x'.repeat(500) } } },
 	});
-	const mcp = { tools: () => Array.from({ length: 12 }, (_, i) => fatTool(i)), call: async () => ({ content: '', isError: false }) };
+	const calls = [];
+	const mcp = { tools: () => Array.from({ length: 12 }, (_, i) => fatTool(i)), call: async (name, args) => { calls.push([name, args]); return { result: 'made', isError: false }; } };
 	const seen = [];
+	const script = [
+		{ content: '', toolCalls: [{ id: 'g', name: 'mcp__srv__tool_3', args: { q: 'guess' } }] },
+		{ content: '', toolCalls: [{ id: 'f', name: 'find_tools', args: { query: 'create ticket', max: 1 } }] },
+		{ content: '', toolCalls: [{ id: 'c', name: 'mcp__srv__tool_7', args: { q: 'x' } }] },
+		{ content: 'done', toolCalls: [] },
+	];
 	const provider = {
 		info: { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatterns: [], visionModelPatterns: [] },
 		async listModels() { return []; },
 		rateLimit: () => ({ limitTokens: 8_000, requestCeiling: 8_000, at: 0 }),
-		async runAgentStep(request) { seen.push(request.tools.map(t => t.name)); return { content: 'done', toolCalls: [] }; },
+		async runAgentStep(request) { seen.push({ tools: request.tools.map(t => t.name), system: request.messages[0].content, last: request.messages.at(-1).content }); return script[seen.length - 1]; },
 	};
 	const cb = noopCallbacks();
-	await new AgentRunner(provider, approver, 3, { mcp, maxContextTokens: 120_000 })
-		.run([{ role: 'user', content: 'go' }], { ...params, maxTokens: 8192 }, cb);
-	assert.ok(!seen[0].some(n => n.startsWith('mcp_tool_')), 'the oversized MCP schemas never reach the wire');
-	assert.ok(seen[0].includes('read_file'), 'the built-in tools are kept, so the run can still work');
-	assert.ok(cb.notes.some(n => /MCP servers' tool definitions/.test(n)), 'and the user is told what was dropped and why');
+	await new AgentRunner(provider, approver, 10, { mcp, maxContextTokens: 120_000 })
+		.run([{ role: 'system', content: 'SYS' }, { role: 'user', content: 'go' }], { ...params, maxTokens: 8192 }, cb);
+	assert.ok(!seen[0].tools.some(n => n.startsWith('mcp__')), 'the oversized MCP schemas never reach the wire');
+	assert.ok(seen[0].tools.includes('read_file') && seen[0].tools.at(-1) === 'find_tools', 'the built-in tools are kept, and the search tool comes last');
+	assert.match(seen[0].system, /srv/, 'the server is named');
+	assert.match(seen[1].last, /was not loaded, so it did not run[^]*"q"/, 'a tool called by name alone is loaded, not run on guessed arguments');
+	assert.deepEqual(seen[1].tools, [...seen[0].tools, 'mcp__srv__tool_3'], 'what was sent before is unchanged; the loaded tool follows it');
+	assert.equal(seen[2].tools.at(-1), 'mcp__srv__tool_7', 'the best match for the keywords was loaded');
+	assert.match(seen[2].last, /Loaded 1 tool/);
+	assert.deepEqual(calls, [['mcp__srv__tool_7', { q: 'x' }]]);
 }
 
 // 36b. On a model that can afford them, the same MCP tools are left alone — this guard
@@ -2235,9 +2246,8 @@ async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', c
 	assert.ok(sent[1] <= 5_400, `and stays inside the budget it was given, not the 8k floor: ${sent}`);
 }
 
-// 49. The MCP hint rides on each request only while the MCP schemas are actually offered:
-// once they are dropped for budget, telling the model to prefer them made it call tools that
-// were no longer there.
+// 49. What the system prompt says about MCP tools always matches what is offered: their names
+// while their schemas are sent, how to load them once those are held back.
 {
 	const mcpTool = { name: 'mcp__big__query', description: 'd'.repeat(20_000), parameters: { type: 'object', properties: {} } };
 	const mcp = { tools: () => [mcpTool], async call() { return { result: 'ok', isError: false }; } };
@@ -2258,8 +2268,36 @@ async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', c
 	const roomy = await record(120_000);
 	assert.ok(roomy.names.includes('mcp__big__query') && /mcp__big__query/.test(roomy.system), 'offered and named');
 	const tight = await record(8_000);
-	assert.ok(!tight.names.includes('mcp__big__query'), 'schemas dropped on a budget they would swamp');
-	assert.ok(!/MCP tools/.test(tight.system), 'and the hint goes with them');
+	assert.ok(!tight.names.includes('mcp__big__query'), 'schemas held back on a budget they would swamp');
+	assert.ok(tight.names.includes('find_tools') && /find_tools first/.test(tight.system), 'and the text says how to load them');
+}
+
+// 49b. A picture an MCP tool returned reaches a model that can see it, with the tool's own text
+// kept; one that cannot is told so. Stop is passed on to the server.
+{
+	const picture = { mimeType: 'image/png', data: 'AAAA', estimatedTokens: 1600 };
+	let signal;
+	const mcp = {
+		tools: () => [{ name: 'mcp__b__shot', description: 's', parameters: { type: 'object', properties: {} } }],
+		async call(_n, _a, options) { signal = options.signal; return { result: 'Page: Home\n(image returned as image/png, ~3KB)', isError: false, images: [picture] }; },
+	};
+	const look = async visionModelPatterns => {
+		const seen = [];
+		const provider = {
+			info: { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatterns: [], visionModelPatterns },
+			async listModels() { return []; },
+			async runAgentStep(request) { seen.push([...request.messages]); return seen.length === 1 ? { content: '', toolCalls: [{ id: 's1', name: 'mcp__b__shot', args: {} }] } : { content: 'done', toolCalls: [] }; },
+		};
+		await new AgentRunner(provider, approver, 3, { mcp }).run([{ role: 'user', content: 'go' }], params, noopCallbacks());
+		return seen[1];
+	};
+	const sighted = await look(['.*']);
+	assert.deepEqual(sighted.at(-1).images, [picture]);
+	assert.match(sighted.at(-2).content, /Page: Home[^]*Attached in the next message/);
+	assert.equal(signal, params.signal, 'the run\'s own signal goes to the server');
+	const blind = await look(['^never$']);
+	assert.ok(!blind.some(m => m.images?.length));
+	assert.match(blind.at(-1).content, /Page: Home[^]*cannot view images/, 'the text of the result is kept');
 }
 
 // 50. `persona.compactPrompt: always` starts on the compact prompt and condensed schemas,

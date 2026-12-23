@@ -999,6 +999,11 @@
                 },
                 "markdownDescription": "Extra request headers for a remote server, e.g. `{\"Authorization\": \"Bearer ${env:MY_TOKEN}\"}`. `${env:NAME}` is replaced with that environment variable, so a token need not be written into settings."
               },
+              "timeout": {
+                "type": "number",
+                "minimum": 1000,
+                "description": "How long one tool call may take without reporting progress, in milliseconds (default 120000). A server that is slow to start gets this long, too."
+              },
               "disabled": {
                 "type": "boolean"
               }
