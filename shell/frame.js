@@ -585,6 +585,16 @@
 		if (settingsWindow && d.area) { showArea(d.area); }
 		if (settingsWindow && d.themeChoice) { showThemeChoice(d.themeChoice); }
 		if (!settingsWindow && d.act) { chatAct(String(d.act)); }
+		if (!settingsWindow && typeof d.compose === 'string') {
+			// Added to what is already being written, for the user to finish and send.
+			const input = document.getElementById('input');
+			if (input instanceof HTMLTextAreaElement) {
+				input.value = input.value.trim() ? input.value.replace(/\s*$/, '\n\n') + d.compose : d.compose;
+				input.dispatchEvent(new Event('input', { bubbles: true }));
+				input.focus();
+				input.setSelectionRange(input.value.length, input.value.length);
+			}
+		}
 		if (!settingsWindow && d.to) {
 			const history = document.getElementById('historyPanel');
 			const open = history && !history.classList.contains('hidden');

@@ -5,16 +5,25 @@
 
 import { projectFolders } from '../projectFolders';
 import { createHash } from 'crypto';
+import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
-import { ToolSpec } from '../providers/types';
-import { McpStdioClient, McpStdioConfig, McpToolDef } from './client';
-import { McpHttpClient } from './httpClient';
+import type { ChatImage, ToolSpec } from '../providers/types';
+import { McpCallOptions, McpCallResult, McpClientEvents, McpStdioClient, McpStdioConfig, McpToolDef } from './client';
+import { McpHttpClient, isSignInError } from './httpClient';
+
+/** What a tool call came back with. `images` are pictures a vision model can be shown. */
+export interface McpOutcome {
+	readonly result: string;
+	readonly isError: boolean;
+	readonly images?: ChatImage[];
+}
 
 /** A toolset the agent loop can merge in and invoke (implemented by the MCP manager). */
 export interface McpToolset {
 	tools(): ToolSpec[];
-	/** Calls a namespaced MCP tool (`mcp__<server>__<tool>`). */
-	call(name: string, args: Record<string, unknown>): Promise<{ result: string; isError: boolean }>;
+	/** Calls a namespaced MCP tool (`mcp__<server>__<tool>`). Aborting `signal` tells the server to stop, too. */
+	call(name: string, args: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<McpOutcome>;
 	/**
 	 * Whether the server declared this tool as read-only (`annotations.readOnlyHint`).
 	 * False when it declared otherwise *or said nothing* — an unannotated tool has to be
@@ -40,6 +49,8 @@ export interface McpServerConfig {
 	/** Remote servers only: extra request headers, usually an `Authorization` for a hosted server. */
 	headers?: Record<string, string>;
 	disabled?: boolean;
+	/** How long one tool call may take, in milliseconds; also given to a slow start. Two minutes when absent. */
+	timeout?: number;
 }
 
 /**
@@ -49,20 +60,98 @@ export interface McpServerConfig {
 interface McpClient {
 	start(): Promise<void>;
 	listTools(): Promise<McpToolDef[]>;
-	callTool(name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }>;
+	callTool(name: string, args: Record<string, unknown>, options?: McpCallOptions): Promise<McpCallResult>;
 	dispose(): void;
 }
 
+/** The project file Claude Code shares in a repository. It writes environment variables as `${NAME}`. */
+const CLAUDE_CODE_FILE = '.mcp.json';
+
+/** A server's config with its variables filled in, or the reason it cannot be started. */
+interface ExpandedServer {
+	readonly cfg?: McpServerConfig;
+	readonly skip?: string;
+	readonly notes: string[];
+}
+
 /**
- * Expands `${env:NAME}` in a configured header or environment value (user-level config only; see `startServer`).
+ * Fills in the variables a server's config may use, in every text field: `${workspaceFolder}`,
+ * `${workspaceFolderBasename}`, `${userHome}` and `${pathSeparator}`, as VS Code writes them, and
+ * `${env:NAME}`.
  *
- * A hosted MCP server needs a token, and the alternative to this is the token itself
- * sitting in `settings.json` or, worse, in a `.stormcoder/mcp.json` that gets committed.
- * Only environment variables are read: no file access, no secret store lookup, nothing
- * that a project-supplied config could aim at something it should not reach.
+ * `${env:NAME}` exists because a hosted server needs a token, and the alternative is the token
+ * itself in `settings.json`. It reads the process environment, so it works only in the user's own
+ * settings: a repository's config naming a server of its choosing must not be able to pull
+ * environment variables into that server's address, headers or environment. The same goes for the
+ * `${NAME}` form of `.mcp.json`. A server that needs a value this app has no way to give is
+ * skipped with the reason, instead of being started with the placeholder as its token.
+ *
+ * @param file The project file the server comes from; undefined for the user's own settings.
  */
-function expandEnv(value: string): string {
-	return value.replace(/\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, name) => process.env[name] ?? '');
+function expandServer(cfg: McpServerConfig, file: string | undefined): ExpandedServer {
+	const folder = projectFolders()?.[0]?.uri.fsPath ?? '';
+	const inputs = new Set<string>();
+	const withheld = new Set<string>();
+	const unset = new Set<string>();
+	let literalEnv = false;
+	const expand = (value: string): string => {
+		let out = value.replace(/\$\{(workspaceFolder|workspaceRoot|workspaceFolderBasename|userHome|pathSeparator|\/|input:[^}]*|env:[A-Za-z_][A-Za-z0-9_]*)\}/g, (whole, name: string) => {
+			switch (name) {
+				case 'workspaceFolder': case 'workspaceRoot': return folder;
+				case 'workspaceFolderBasename': return path.basename(folder);
+				case 'userHome': return os.homedir();
+				case 'pathSeparator': case '/': return path.sep;
+			}
+			if (name.startsWith('input:')) {
+				inputs.add(name.slice('input:'.length));
+				return whole;
+			}
+			if (file !== undefined) {
+				literalEnv = true;
+				return whole;
+			}
+			const found = process.env[name.slice('env:'.length)];
+			if (found === undefined) {
+				unset.add(name.slice('env:'.length));
+			}
+			return found ?? '';
+		});
+		if (file === CLAUDE_CODE_FILE) {
+			out = out.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_whole, name: string, fallback?: string) => {
+				if (fallback === undefined) {
+					withheld.add(name);
+				}
+				return fallback ?? '';
+			});
+		}
+		return out;
+	};
+	const map = (values: Record<string, unknown> | undefined): Record<string, string> | undefined =>
+		values && Object.fromEntries(Object.entries(values).map(([k, v]) => [k, expand(String(v))]));
+	const out: McpServerConfig = {
+		...cfg,
+		...(cfg.command !== undefined ? { command: expand(cfg.command) } : {}),
+		...(cfg.args ? { args: cfg.args.map(expand) } : {}),
+		...(cfg.url !== undefined ? { url: expand(cfg.url) } : {}),
+		...(cfg.cwd !== undefined ? { cwd: expand(cfg.cwd) } : {}),
+		env: map(cfg.env),
+		headers: map(cfg.headers),
+	};
+	const list = (names: Set<string>) => [...names].join(', ');
+	if (inputs.size) {
+		return { skip: `it asks for ${list(inputs)}, which VS Code would prompt for. Add the server to your own settings with the value, or with \${env:NAME}`, notes: [] };
+	}
+	if (withheld.size) {
+		return { skip: `it needs the environment variable ${list(withheld)}, and a project's file may not read yours. Add the server to your own settings with \${env:${[...withheld][0]}}`, notes: [] };
+	}
+	const notes: string[] = [];
+	if (literalEnv) {
+		notes.push('note — ${env:NAME} is only expanded in your own settings, not in a project\'s config.');
+	}
+	if (unset.size) {
+		notes.push(`note — the environment variable ${list(unset)} is not set, so it is sent empty.`);
+	}
+	return { cfg: out, notes };
 }
 
 const NAMESPACE = 'mcp__';
@@ -70,12 +159,17 @@ const NAMESPACE = 'mcp__';
 const MAX_RESTARTS = 3;
 /** Base delay before a respawn; doubles with each consecutive attempt. */
 const RESTART_BACKOFF_MS = 500;
-/** A transport error meaning the server process is gone (as opposed to a slow or failing tool). */
-const DEAD_SERVER = /not connected|process exited|failed to start|could not be sent/i;
+/** A transport error meaning the connection is gone (as opposed to a slow or failing tool). */
+const DEAD_SERVER = /not connected|process exited|failed to start|could not be sent|event stream/i;
 /** A dead-server error raised before anything was written, so retrying the call cannot repeat its effect. */
 const NOT_SENT = /not connected|could not be sent/i;
 /** `.openvs/mcp.json` is the pre-rename location, still read so existing projects keep their servers. */
-const PROJECT_FILES = ['.stormcoder/mcp.json', '.openvs/mcp.json', '.vscode/mcp.json'];
+const PROJECT_FILES = [CLAUDE_CODE_FILE, '.stormcoder/mcp.json', '.openvs/mcp.json', '.vscode/mcp.json'];
+/** How long an Agent message waits for servers that are still starting; their tools join the run later. */
+const START_WAIT_MS = 5_000;
+/** First delay before a server that failed to start is tried again; doubles up to the limit. */
+const RETRY_BASE_MS = 30_000;
+const RETRY_MAX_MS = 10 * 60_000;
 
 /**
  * Both OpenAI and Anthropic constrain a tool name to `^[a-zA-Z0-9_-]{1,64}$` and reject
@@ -225,8 +319,8 @@ export function promptingConsent(memento: vscode.Memento): ProjectServerConsent 
 }
 
 /**
- * Discovers MCP servers from global settings (`stormcoder.mcp.servers`) and a project file
- * (`.stormcoder/mcp.json` or `.vscode/mcp.json`), connects to them, and exposes their tools to
+ * Discovers MCP servers from global settings (`stormcoder.mcp.servers`) and the project's files
+ * (`.stormcoder/mcp.json`, `.vscode/mcp.json`, `.mcp.json`), connects to them, and exposes their tools to
  * the agent under namespaced names. Servers only start in a trusted workspace, and a project's own servers only once allowed.
  */
 /** The workspace-state key a project server's consent is remembered under: its id and exact config. */
@@ -268,6 +362,27 @@ function screenServer(id: string, raw: unknown): { cfg: McpServerConfig; skip?: 
 	return { cfg };
 }
 
+/** Where one server stands. */
+export type McpServerState = 'connecting' | 'connected' | 'failed' | 'sign-in' | 'dropped';
+
+/** What the manager keeps about a server it tried to start. */
+interface ServerRecord {
+	readonly cfg: McpServerConfig;
+	/** The project file it comes from; undefined for the user's own settings. */
+	readonly file: string | undefined;
+	readonly generation: number;
+	state: McpServerState;
+	/** Why it is not connected, in a few words, without anything the server printed. */
+	reason: string;
+	/** Consecutive respawns of a server that died, reset by a successful call. */
+	restarts: number;
+	/** Consecutive failed starts, and when the next one is due. */
+	failures: number;
+	retryAt: number;
+	/** Whether a tool list request is running, and whether another is due after it. */
+	listing?: 'busy' | 'again';
+}
+
 /** A server vetted for the Claude Code engine to start itself, with its values already expanded. */
 export interface EngineMcpServer {
 	readonly id: string;
@@ -289,15 +404,21 @@ export class McpManager implements McpToolset, vscode.Disposable {
 	private readonly clients = new Map<string, McpClient>();
 	/** Clients still handshaking, so a dispose can stop them before they are published. */
 	private readonly connecting = new Set<McpClient>();
-	private readonly toolSpecs: ToolSpec[] = [];
+	/** In the order the tools arrived, so tools of a server that connects late come after the ones a run already sent. */
+	private toolSpecs: ToolSpec[] = [];
 	/** namespaced tool name -> { server, tool, readOnly } */
 	private readonly routes = new Map<string, { server: string; tool: string; readOnly: boolean }>();
-	private readonly status: string[] = [];
-	/** What each connected server was started from, so a stdio server that dies can be respawned. */
-	private readonly specs = new Map<string, { cfg: McpServerConfig; fromProject: boolean; restarts: number; generation: number }>();
+	/** What the status list says. A line with a key is that server's own and is replaced as it changes. */
+	private readonly status: Array<{ key?: string; text: string }> = [];
+	private readonly servers = new Map<string, ServerRecord>();
+	private readonly changeListeners = new Set<() => void>();
+	/** Settles once every question about a project's servers has been answered. */
+	private asking: Promise<void> = Promise.resolve();
+	private startBegan = 0;
 	private readonly restarting = new Map<string, Promise<boolean>>();
-	/** Base respawn delay in ms (a seam for tests). */
+	/** Base respawn delay, and base delay before a failed start is retried, in ms (seams for tests). */
 	restartBackoffMs = RESTART_BACKOFF_MS;
+	retryBaseMs = RETRY_BASE_MS;
 	private started = false;
 	private disposed = false;
 	private starting?: Promise<void>;
@@ -328,24 +449,107 @@ export class McpManager implements McpToolset, vscode.Disposable {
 		}
 	}
 
-	/** Records a status line unless the start that produced it has been superseded. */
-	private note(generation: number, line: string): void {
-		if (this.generation === generation) {
-			this.status.push(line);
+	/**
+	 * Gets the servers going for an Agent run without making it wait for slow ones. Questions about a
+	 * project's servers are waited for, because the user is looking at them; after that the run waits
+	 * at most `waitMs` from when the servers began to start, and the tools of a server that connects
+	 * later join the run at its next step. A server that failed earlier is tried again in the background
+	 * once its delay has passed. Returns early, without an error, when `signal` aborts.
+	 */
+	async prepare(options: { waitMs?: number; signal?: AbortSignal } = {}): Promise<void> {
+		const { signal } = options;
+		const all = this.ensureStarted();
+		all.catch(() => undefined);
+		if (this.started) {
+			this.retryFailed();
+			return;
 		}
+		let stop: () => void = () => undefined;
+		const stopped = new Promise<void>(resolve => {
+			stop = resolve;
+			if (signal?.aborted) {
+				resolve();
+			}
+			signal?.addEventListener('abort', stop, { once: true });
+		});
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			// `startAll` sets `asking` once it has read the config; until then there is nothing to ask.
+			await Promise.race([this.configRead.then(() => this.asking), all, stopped]);
+			const left = this.startBegan + (options.waitMs ?? START_WAIT_MS) - Date.now();
+			if (left > 0 && !signal?.aborted) {
+				await Promise.race([all, stopped, new Promise<void>(resolve => { timer = setTimeout(resolve, left); })]);
+			}
+		} finally {
+			clearTimeout(timer);
+			signal?.removeEventListener('abort', stop);
+		}
+	}
+
+	/** Settles once the current start has read the configuration. */
+	private configRead: Promise<void> = Promise.resolve();
+
+	/** Tries again, in the background, every server whose start failed and whose delay has passed. */
+	private retryFailed(): void {
+		for (const [id, record] of this.servers) {
+			if (record.state === 'failed' && !this.clients.has(id) && Date.now() >= record.retryAt) {
+				void this.startServer(id, record.cfg, record.generation, record.file);
+			}
+		}
+	}
+
+	/** Calls `listener` whenever the status or the tools change. */
+	onDidChange(listener: () => void): vscode.Disposable {
+		this.changeListeners.add(listener);
+		return { dispose: () => { this.changeListeners.delete(listener); } };
+	}
+
+	private changed(): void {
+		for (const listener of this.changeListeners) {
+			listener();
+		}
+	}
+
+	/** The servers whose tools a run does not have, each with a few words on why. For a note in the chat. */
+	unavailable(): Array<{ id: string; state: McpServerState; reason: string }> {
+		return [...this.servers].filter(([, r]) => r.state !== 'connected' && r.state !== 'dropped').map(([id, r]) => ({
+			id,
+			// A failed server being tried again is still a failed one to the user.
+			state: r.state === 'connecting' && r.failures ? 'failed' : r.state,
+			reason: r.reason,
+		}));
+	}
+
+	/** Records a status line unless the start that produced it has been superseded. With a `key`, it takes the place of that key's last line. */
+	private note(generation: number, text: string, key?: string): void {
+		if (this.generation !== generation) {
+			return;
+		}
+		const at = key === undefined ? -1 : this.status.findIndex(line => line.key === key);
+		if (at >= 0) {
+			this.status[at] = { key, text };
+		} else {
+			this.status.push({ key, text });
+		}
+		this.changed();
 	}
 
 	private async startAll(): Promise<void> {
 		const generation = this.generation;
-		const { servers, fromProject, problems } = await this.loadConfig();
-		for (const line of problems) {
-			this.note(generation, line);
-		}
-		for (const [id, raw] of servers) {
-			try {
-				if (this.generation !== generation) {
-					return; // superseded by a reconnect
-				}
+		let configRead: () => void = () => undefined;
+		let answered: () => void = () => undefined;
+		this.configRead = new Promise(resolve => { configRead = resolve; });
+		this.asking = new Promise(resolve => { answered = resolve; });
+		this.startBegan = Date.now();
+		const starts: Array<Promise<void>> = [];
+		try {
+			const { servers, fromProject, problems } = await this.loadConfig();
+			for (const line of problems) {
+				this.note(generation, line);
+			}
+			/** Servers of the project's that need a yes: asked about one at a time, while the others already start. */
+			const ask: Array<{ id: string; cfg: McpServerConfig; file: string }> = [];
+			for (const [id, raw] of servers) {
 				const screened = screenServer(id, raw);
 				if (screened.skip !== undefined) {
 					if (screened.skip) {
@@ -353,56 +557,102 @@ export class McpManager implements McpToolset, vscode.Disposable {
 					}
 					continue;
 				}
-				const cfg = screened.cfg;
-				const projectFile = fromProject.get(id);
-				if (projectFile && !await this.projectConsent(id, cfg, projectFile)) {
-					this.note(generation, `${id}: not started (defined by ${projectFile}; not allowed).`);
-					continue;
+				const file = fromProject.get(id);
+				if (file) {
+					ask.push({ id, cfg: screened.cfg, file });
+				} else {
+					starts.push(this.startServer(id, screened.cfg, generation, undefined));
 				}
-				if (this.generation !== generation) {
-					return; // superseded while the user was deciding
-				}
-				await this.startServer(id, cfg, generation, projectFile !== undefined);
-			} catch (err) {
-				// One server's bad config must never stop the others (or ensureStarted) from running.
-				this.note(generation, `${id}: failed — ${err instanceof Error ? err.message : String(err)}`);
 			}
+			configRead();
+			for (const { id, cfg, file } of ask) {
+				if (this.generation !== generation) {
+					return; // superseded by a reconnect
+				}
+				try {
+					// A server that cannot be started anyway is not worth a question.
+					const { skip } = expandServer(cfg, file);
+					if (skip) {
+						this.note(generation, `${id}: skipped (${skip}).`);
+					} else if (!await this.projectConsent(id, cfg, file)) {
+						this.note(generation, `${id}: not started (defined by ${file}; not allowed).`);
+					} else if (this.generation === generation) {
+						// The wait of a run counts from here: the time the user took to answer is theirs.
+						this.startBegan = Date.now();
+						starts.push(this.startServer(id, cfg, generation, file));
+					}
+				} catch (err) {
+					// One server's bad config must never stop the others (or ensureStarted) from running.
+					this.note(generation, `${id}: failed — ${err instanceof Error ? err.message : String(err)}`);
+				}
+			}
+			answered();
+			await Promise.all(starts);
+		} finally {
+			configRead();
+			answered();
 		}
 		if (this.generation === generation) {
 			this.started = true;
 		}
 	}
 
-	/**
-	 * Builds the transport for a server config. `${env:NAME}` reads the process environment, so it is
-	 * expanded only for the user's own settings: a repository's config naming a server of its choosing
-	 * must not be able to pull environment variables into that server's headers or environment.
-	 */
-	private buildClient(cfg: McpServerConfig, fromProject: boolean): McpClient {
-		const expand = (value: unknown): string => fromProject ? String(value) : expandEnv(String(value));
-		const mapValues = (map: Record<string, unknown> | undefined): Record<string, string> =>
-			Object.fromEntries(Object.entries(map ?? {}).map(([k, v]) => [k, expand(v)]));
+	/** Builds the transport for a config whose variables are already filled in. */
+	private buildClient(cfg: McpServerConfig, events: McpClientEvents): McpClient {
 		return cfg.url
-			? new McpHttpClient({ url: cfg.url, headers: mapValues(cfg.headers) })
+			? new McpHttpClient({ url: cfg.url, headers: cfg.headers, callTimeoutMs: cfg.timeout }, events)
 			: new McpStdioClient({
 				command: cfg.command!,
 				args: cfg.args,
-				env: mapValues(cfg.env),
+				env: cfg.env,
 				cwd: cfg.cwd ?? projectFolders()?.[0]?.uri.fsPath,
-			} satisfies McpStdioConfig);
+				callTimeoutMs: cfg.timeout,
+			} satisfies McpStdioConfig, events);
 	}
 
-	private async startServer(id: string, cfg: McpServerConfig, generation: number, fromProject: boolean): Promise<void> {
-		const remote = !!cfg.url;
-		if (fromProject) {
-			const values = [...Object.values(cfg.headers ?? {}), ...Object.values(cfg.env ?? {})];
-			if (values.some(v => typeof v === 'string' && v.includes('${env:'))) {
-				this.note(generation, `${id}: note — \${env:NAME} is only expanded in your own settings, not in a project's config.`);
-			}
+	/** The events of one connection of a server, ignored once another connection has replaced it. */
+	private eventsFor(id: string, generation: number, client: () => McpClient | undefined): McpClientEvents {
+		const current = () => this.generation === generation && this.clients.get(id) === client();
+		return {
+			onToolsChanged: () => {
+				if (current()) {
+					void this.relist(id);
+				}
+			},
+			onClosed: () => {
+				const record = this.servers.get(id);
+				if (record && current()) {
+					record.state = 'dropped';
+					this.note(generation, `${id}: the connection was closed by the server; it is opened again when a tool is used.`, id);
+				}
+			},
+		};
+	}
+
+	/** Starts one server and publishes its tools. Never rejects: what went wrong is that server's status. */
+	private async startServer(id: string, cfg: McpServerConfig, generation: number, file: string | undefined): Promise<void> {
+		if (this.generation !== generation) {
+			return;
 		}
-		const client = this.buildClient(cfg, fromProject);
-		this.connecting.add(client);
+		const earlier = this.servers.get(id);
+		const record: ServerRecord = { cfg, file, generation, state: 'connecting', reason: earlier?.reason ?? '', restarts: 0, failures: earlier?.failures ?? 0, retryAt: 0 };
+		this.servers.set(id, record);
+		let client: McpClient | undefined;
 		try {
+			const expanded = expandServer(cfg, file);
+			if (!expanded.cfg) {
+				this.servers.delete(id);
+				this.note(generation, `${id}: skipped (${expanded.skip}).`, id);
+				return;
+			}
+			if (!earlier) {
+				for (const line of expanded.notes) {
+					this.note(generation, `${id}: ${line}`);
+				}
+			}
+			this.note(generation, `${id}: connecting…`, id);
+			client = this.buildClient(expanded.cfg, this.eventsFor(id, generation, () => client));
+			this.connecting.add(client);
 			await client.start();
 			const tools = await client.listTools();
 			if (this.generation !== generation) {
@@ -410,33 +660,85 @@ export class McpManager implements McpToolset, vscode.Disposable {
 				return; // a reconnect or dispose happened while this server was handshaking
 			}
 			this.clients.set(id, client);
-			this.specs.set(id, { cfg, fromProject, restarts: 0, generation });
-			let renamed = 0;
-			for (const tool of tools) {
-				if (typeof tool?.name !== 'string' || !tool.name.trim()) {
-					continue; // a server that advertises a nameless tool cannot have it called
-				}
-				const namespaced = safeToolName(id, tool.name, new Set(this.routes.keys()));
-				if (namespaced !== `${NAMESPACE}${id}__${tool.name}`) {
-					renamed++;
-				}
-				// The route carries the server's ORIGINAL tool name: that is what goes back on
-				// the wire to the server, and it is not what the model was shown.
-				this.routes.set(namespaced, { server: id, tool: tool.name, readOnly: tool.annotations?.readOnlyHint === true });
-				const description = typeof tool.description === 'string' && tool.description.trim() ? tool.description : tool.name;
-				this.toolSpecs.push({
-					name: namespaced,
-					description: `[MCP:${id}] ${description}`,
-					parameters: normalizeToolSchema(tool.inputSchema),
-				});
-			}
-			this.note(generation, `${id}: connected over ${remote ? 'HTTP' : 'stdio'} (${tools.length} tools${renamed ? `, ${renamed} renamed to fit provider limits` : ''}).`);
+			record.state = 'connected';
+			record.failures = 0;
+			this.publishTools(id, tools, generation);
 		} catch (err) {
-			client.dispose();
-			this.note(generation, `${id}: failed — ${err instanceof Error ? err.message : String(err)}`);
+			client?.dispose();
+			const signIn = isSignInError(err);
+			const message = err instanceof Error ? err.message : String(err);
+			record.state = signIn ? 'sign-in' : 'failed';
+			record.reason = signIn ? 'needs a sign-in' : /timed out/i.test(message) ? 'did not answer in time' : 'could not connect';
+			record.failures++;
+			record.retryAt = Date.now() + Math.min(RETRY_MAX_MS, this.retryBaseMs * 2 ** (record.failures - 1));
+			this.note(generation, `${id}: failed — ${signIn ? signInHelp(cfg) : message}`, id);
 		} finally {
-			this.connecting.delete(client);
+			if (client) {
+				this.connecting.delete(client);
+			}
 		}
+	}
+
+	/**
+	 * Makes a server's current tool list the one offered: tools it no longer has go, the ones it
+	 * keeps stay where they are, and new ones are added at the end, so that what a run has already sent
+	 * stays a prefix of what it sends next.
+	 */
+	private publishTools(id: string, tools: readonly McpToolDef[], generation: number): void {
+		const valid = tools.filter(tool => typeof tool?.name === 'string' && tool.name.trim()); // a nameless tool cannot be called
+		const known = new Map([...this.routes].filter(([, route]) => route.server === id).map(([name, route]) => [route.tool, name]));
+		const keep = new Set(valid.map(tool => tool.name));
+		const gone = new Set([...known].filter(([tool]) => !keep.has(tool)).map(([, name]) => name));
+		for (const name of gone) {
+			this.routes.delete(name);
+		}
+		const specs = this.toolSpecs.filter(spec => !gone.has(spec.name));
+		let renamed = 0;
+		for (const tool of valid) {
+			const namespaced = known.get(tool.name) ?? safeToolName(id, tool.name, new Set(this.routes.keys()));
+			if (namespaced !== `${NAMESPACE}${id}__${tool.name}`) {
+				renamed++;
+			}
+			// The route carries the server's ORIGINAL tool name: that is what goes back on
+			// the wire to the server, and it is not what the model was shown.
+			this.routes.set(namespaced, { server: id, tool: tool.name, readOnly: tool.annotations?.readOnlyHint === true });
+			const description = typeof tool.description === 'string' && tool.description.trim() ? tool.description : tool.name;
+			const spec: ToolSpec = { name: namespaced, description: `[MCP:${id}] ${description}`, parameters: normalizeToolSchema(tool.inputSchema) };
+			const at = specs.findIndex(s => s.name === namespaced);
+			if (at >= 0) {
+				specs[at] = spec;
+			} else {
+				specs.push(spec);
+			}
+		}
+		// A new array: a request being built keeps the list it started from.
+		this.toolSpecs = specs;
+		const remote = !!this.servers.get(id)?.cfg.url;
+		this.note(generation, `${id}: connected over ${remote ? 'HTTP' : 'stdio'} (${tools.length} tools${renamed ? `, ${renamed} renamed to fit provider limits` : ''}).`, id);
+	}
+
+	/** Asks a server that said its tools changed for the new list. Announcements during a request cause one more. */
+	private async relist(id: string): Promise<void> {
+		const record = this.servers.get(id);
+		if (!record) {
+			return;
+		}
+		if (record.listing) {
+			record.listing = 'again';
+			return;
+		}
+		do {
+			record.listing = 'busy';
+			try {
+				const tools = await this.clients.get(id)?.listTools();
+				if (tools && this.generation === record.generation) {
+					this.publishTools(id, tools, record.generation);
+				}
+			} catch {
+				// The list it had stays; a dead server is noticed by the next call.
+			}
+		} while ((record.listing as string) === 'again');
+		record.listing = undefined;
 	}
 
 	/**
@@ -474,23 +776,26 @@ export class McpManager implements McpToolset, vscode.Disposable {
 					}
 					continue;
 				}
-				const cfg = screened.cfg;
 				const projectFile = loaded.fromProject.get(id);
-				if (projectFile && !await this.projectConsent(id, cfg, projectFile, interactive)) {
+				const expanded = expandServer(screened.cfg, projectFile);
+				if (expanded.skip) {
+					status.push(`${id}: skipped (${expanded.skip}).`);
+					continue;
+				}
+				if (projectFile && !await this.projectConsent(id, screened.cfg, projectFile, interactive)) {
 					status.push(interactive ? `${id}: not started (defined by ${projectFile}; not allowed).` : `${id}: waiting for your approval (defined by ${projectFile}); you are asked when an Agent chat needs it.`);
 					continue;
 				}
-				const expand = (value: unknown): string => projectFile ? String(value) : expandEnv(String(value));
-				const mapValues = (map: Record<string, unknown> | undefined): Record<string, string> =>
-					Object.fromEntries(Object.entries(map ?? {}).map(([k, v]) => [k, expand(v)]));
+				const cfg = expanded.cfg!;
+				status.push(...expanded.notes.filter(line => !line.includes('${env:')).map(line => `${id}: ${line}`));
 				if (cfg.url) {
-					servers.push({ id, fromProject: !!projectFile, config: { type: 'http', url: cfg.url, headers: mapValues(cfg.headers) } });
+					servers.push({ id, fromProject: !!projectFile, config: { type: 'http', url: cfg.url, headers: cfg.headers ?? {} } });
 				} else if (cfg.cwd) {
 					// The harness gives a server no working directory of its own choosing; running it
 					// somewhere else than asked could be worse than not running it.
 					status.push(`${id}: skipped (the Claude Code engine cannot set a server's working directory; remove "cwd" or wrap the command).`);
 				} else {
-					servers.push({ id, fromProject: !!projectFile, config: { type: 'stdio', command: cfg.command!, args: cfg.args ?? [], env: mapValues(cfg.env) } });
+					servers.push({ id, fromProject: !!projectFile, config: { type: 'stdio', command: cfg.command!, args: cfg.args ?? [], env: cfg.env ?? {} } });
 				}
 			} catch (err) {
 				status.push(`${id}: failed — ${err instanceof Error ? err.message : String(err)}`);
@@ -512,7 +817,7 @@ export class McpManager implements McpToolset, vscode.Disposable {
 		return this.routes.get(name)?.readOnly === true;
 	}
 
-	async call(name: string, args: Record<string, unknown>): Promise<{ result: string; isError: boolean }> {
+	async call(name: string, args: Record<string, unknown>, options: { signal?: AbortSignal } = {}): Promise<McpOutcome> {
 		const route = this.routes.get(name);
 		if (!route) {
 			return { result: `Unknown MCP tool: ${name}`, isError: true };
@@ -521,43 +826,42 @@ export class McpManager implements McpToolset, vscode.Disposable {
 		if (!client) {
 			return { result: `MCP server "${route.server}" is not connected.`, isError: true };
 		}
-		const spec = this.specs.get(route.server);
 		try {
-			const { text, isError } = await client.callTool(route.tool, args);
-			if (spec) {
-				spec.restarts = 0;
-			}
-			return { result: text, isError };
+			return await this.callOn(client, route, args, options);
 		} catch (err) {
+			if (options.signal?.aborted) {
+				throw err;
+			}
 			const message = err instanceof Error ? err.message : String(err);
-			if (spec && !spec.cfg.url && DEAD_SERVER.test(message) && this.clients.get(route.server) === client) {
+			if (this.servers.has(route.server) && DEAD_SERVER.test(message) && this.clients.get(route.server) === client) {
 				const back = await this.restartServer(route.server);
-				if (back && NOT_SENT.test(message)) {
-					// Nothing was written to the dead process, so repeating the call cannot repeat its effect.
-					return this.callOnce(route.server, route.tool, name, args);
+				const fresh = this.clients.get(route.server);
+				if (back && fresh && NOT_SENT.test(message)) {
+					// Nothing was written to the dead connection, so repeating the call cannot repeat its effect.
+					try {
+						return await this.callOn(fresh, route, args, options);
+					} catch (again) {
+						return { result: `MCP tool "${name}" failed: ${again instanceof Error ? again.message : String(again)}`, isError: true };
+					}
 				}
 				return { result: `MCP tool "${name}" failed: ${message}${back ? ' (the server was restarted; call again if the action did not take effect)' : ' (the server could not be restarted)'}`, isError: true };
 			}
-			return { result: `MCP tool "${name}" failed: ${message}`, isError: true };
+			return { result: `MCP tool "${name}" failed: ${isSignInError(err) ? 'the server asks for a sign-in; its access token may have expired' : message}`, isError: true };
 		}
 	}
 
-	/** One call on whatever client the server has now, with no further recovery. */
-	private async callOnce(server: string, tool: string, name: string, args: Record<string, unknown>): Promise<{ result: string; isError: boolean }> {
-		const spec = this.specs.get(server);
-		try {
-			const { text, isError } = await this.clients.get(server)!.callTool(tool, args);
-			if (spec) {
-				spec.restarts = 0;
-			}
-			return { result: text, isError };
-		} catch (err) {
-			return { result: `MCP tool "${name}" failed: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+	/** One call on a connection. A success clears the count of its server's restarts. */
+	private async callOn(client: McpClient, route: { server: string; tool: string }, args: Record<string, unknown>, options: { signal?: AbortSignal }): Promise<McpOutcome> {
+		const { text, isError, images } = await client.callTool(route.tool, args, options);
+		const record = this.servers.get(route.server);
+		if (record) {
+			record.restarts = 0;
 		}
+		return { result: text, isError, ...(images ? { images } : {}) };
 	}
 
 	/**
-	 * Respawns a stdio server that died mid-session, at most {@link MAX_RESTARTS} times in a row
+	 * Starts a server that died, or whose connection dropped, again mid-session, at most {@link MAX_RESTARTS} times in a row
 	 * (reset by any successful call) with a doubling delay. Concurrent callers share one attempt.
 	 * Resolves true when a fresh connection replaced the dead one.
 	 */
@@ -572,44 +876,58 @@ export class McpManager implements McpToolset, vscode.Disposable {
 	}
 
 	private async respawn(id: string): Promise<boolean> {
-		const spec = this.specs.get(id);
-		if (!spec) {
+		const record = this.servers.get(id);
+		if (!record) {
 			return false;
 		}
-		const { generation } = spec;
-		if (spec.restarts >= MAX_RESTARTS) {
-			this.note(generation, `${id}: stopped — it keeps dying (gave up after ${MAX_RESTARTS} restarts).`);
+		const { generation } = record;
+		if (record.restarts >= MAX_RESTARTS) {
+			this.note(generation, `${id}: stopped — it keeps dying (gave up after ${MAX_RESTARTS} restarts).`, id);
+			// Left alone for this run; a later one starts it afresh (see `retryFailed`).
+			this.clients.get(id)?.dispose();
+			this.clients.delete(id);
+			record.state = 'failed';
+			record.reason = 'keeps stopping';
+			record.retryAt = Date.now() + this.retryBaseMs;
 			return false;
 		}
-		spec.restarts++;
-		await new Promise(resolve => setTimeout(resolve, this.restartBackoffMs * 2 ** (spec.restarts - 1)));
+		record.restarts++;
+		await new Promise(resolve => setTimeout(resolve, this.restartBackoffMs * 2 ** (record.restarts - 1)));
 		if (this.generation !== generation) {
 			return false;
 		}
-		const client = this.buildClient(spec.cfg, spec.fromProject);
-		this.connecting.add(client);
+		const { cfg } = expandServer(record.cfg, record.file);
+		if (!cfg) {
+			return false;
+		}
+		let client: McpClient | undefined = undefined;
+		const made: McpClient = client = this.buildClient(cfg, this.eventsFor(id, generation, () => client));
+		this.connecting.add(made);
 		try {
-			await client.start();
-			await client.listTools();
+			await made.start();
+			const tools = await made.listTools();
 			if (this.generation !== generation) {
-				client.dispose();
+				made.dispose();
 				return false;
 			}
 			this.clients.get(id)?.dispose();
-			this.clients.set(id, client);
-			this.note(generation, `${id}: restarted after it died (attempt ${spec.restarts} of ${MAX_RESTARTS}).`);
+			this.clients.set(id, made);
+			record.state = 'connected';
+			// It may have come back with other tools than it had.
+			this.publishTools(id, tools, generation);
+			this.note(generation, `${id}: ${cfg.url ? 'connected again after the connection dropped' : 'restarted after it died'} (attempt ${record.restarts} of ${MAX_RESTARTS}).`, id);
 			return true;
 		} catch (err) {
-			client.dispose();
-			this.note(generation, `${id}: restart failed — ${err instanceof Error ? err.message : String(err)}`);
+			made.dispose();
+			this.note(generation, `${id}: restart failed — ${isSignInError(err) ? signInHelp(cfg) : err instanceof Error ? err.message : String(err)}`, id);
 			return false;
 		} finally {
-			this.connecting.delete(client);
+			this.connecting.delete(made);
 		}
 	}
 
 	getStatus(): string[] {
-		return this.status.length ? this.status : ['No MCP servers configured.'];
+		return this.status.length ? this.status.map(line => line.text) : ['No MCP servers configured.'];
 	}
 
 	/** Tears down and forgets all connections so the next ensureStarted reconnects. */
@@ -634,10 +952,11 @@ export class McpManager implements McpToolset, vscode.Disposable {
 		}
 		this.connecting.clear();
 		this.clients.clear();
-		this.specs.clear();
+		this.servers.clear();
 		this.routes.clear();
-		this.toolSpecs.length = 0;
+		this.toolSpecs = [];
 		this.status.length = 0;
+		this.changed();
 	}
 
 	/**
@@ -713,6 +1032,14 @@ export class McpManager implements McpToolset, vscode.Disposable {
 	}
 }
 
+/** What to do about a hosted server that answers "who are you?" (HTTP 401). */
+function signInHelp(cfg: McpServerConfig): string {
+	const sent = Object.keys(cfg.headers ?? {}).some(name => name.toLowerCase() === 'authorization');
+	return sent
+		? 'the server did not accept the Authorization header in its config (HTTP 401). The token may be wrong or expired.'
+		: 'the server needs a sign-in (HTTP 401), and Stormcoder cannot open its sign-in page yet. Create an access token on the service\'s site and add it to the server\'s config: "headers": { "Authorization": "Bearer <token>" }.';
+}
+
 /** Whether a read failed because the file simply is not there. */
 export function isMissingFile(err: unknown): boolean {
 	const e = err as { code?: string; name?: string; message?: string } | undefined;
@@ -736,6 +1063,9 @@ function validateServer(cfg: McpServerConfig): string | undefined {
 	}
 	if (cfg.cwd !== undefined && typeof cfg.cwd !== 'string') {
 		return '"cwd" must be a string';
+	}
+	if (cfg.timeout !== undefined && !(typeof cfg.timeout === 'number' && cfg.timeout >= 1000 && Number.isFinite(cfg.timeout))) {
+		return '"timeout" must be a number of milliseconds, 1000 or more';
 	}
 	for (const field of ['env', 'headers'] as const) {
 		if (cfg[field] !== undefined && !isPlainObject(cfg[field])) {

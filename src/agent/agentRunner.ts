@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { FIND_TOOLS_TOOL, describeFound, findTools, loadedLimit, shouldDefer, toolDirectory } from '../mcp/deferred';
 import { McpToolset } from '../mcp/manager';
 import { SUBAGENT_PREAMBLE, SUBAGENT_WRITE_RULES } from '../persona/prompts';
 import { stripThinking, stripThinkingTags, visibleText } from '../persona/thinking';
@@ -109,14 +110,6 @@ const MIN_CONTEXT_TOKENS = 8_000;
  * loudly rather than crawl.
  */
 const MIN_STATED_CONTEXT_TOKENS = 1_000;
-
-/**
- * Largest share of a request's budget the tool schemas may take before the MCP ones are
- * dropped. Half is generous — it still leaves the conversation less room than the tool
- * definitions — but the point is to catch the case where there is no room at all, not to
- * second-guess a user who connected a server on a model that can afford it.
- */
-const MAX_TOOL_SCHEMA_SHARE = 0.5;
 
 /** Tools that already size their own output to `ToolLimits.maxReadChars`. */
 const SELF_PAGING_TOOLS = ['read_file', 'fetch_url'];
@@ -610,8 +603,14 @@ export class AgentRunner {
 	private contextFloor = MIN_CONTEXT_TOKENS;
 	/** The tightest per-request ceiling applied so far, so later readings can only tighten. */
 	private appliedCeiling?: number;
-	/** Set once the MCP tool schemas were found not to fit the budget; they are then omitted. */
-	private mcpSchemasDropped = false;
+	/** Set once the MCP definitions were too many to send; only names go out then, see `src/mcp/deferred.ts`. */
+	private mcpDeferred = false;
+	/** Names of the held-back MCP tools this run has loaded, oldest first: they are sent after all others, so what was sent before stays as it was. */
+	private mcpLoaded: string[] = [];
+	/** MCP tools this run has called, which stay loaded if the rest is held back later. */
+	private readonly mcpCalled = new Set<string>();
+	/** The tool list the last estimate was made from; servers can add tools while a run is going. */
+	private mcpSeen?: ToolSpec[];
 	/** See {@link AgentOptions.onKeyFailure}. */
 	private readonly onKeyFailure?: (message: string, failedKey?: string) => Promise<string | undefined>;
 	/** See {@link AgentOptions.fastFailRateLimit}. */
@@ -632,7 +631,7 @@ export class AgentRunner {
 	private readonly compactSystem?: string;
 	/** See {@link AgentOptions.onCompactPrompt}. */
 	private readonly onCompactPrompt?: (notice: string) => void;
-	/** Set once the full prompt was found not to fit; one-way, like {@link mcpSchemasDropped}. */
+	/** Set once the full prompt was found not to fit; one-way, like {@link mcpDeferred}. */
 	private compactPrompt = false;
 
 	constructor(
@@ -741,8 +740,11 @@ export class AgentRunner {
 		if (this.depth < this.guardrails.maxSubagentDepth && this.budget.spawned < this.guardrails.maxSubagents) {
 			base.push(SPAWN_SUBAGENT_TOOL);
 		}
-		if (this.mcp && !this.mcpSchemasDropped) {
+		if (this.mcp && !this.mcpDeferred) {
 			base.push(...this.mcp.tools());
+		} else if (this.mcp) {
+			const all = new Map(this.mcp.tools().map(tool => [tool.name, tool]));
+			base.push(FIND_TOOLS_TOOL, ...this.mcpLoaded.map(name => all.get(name)).filter((tool): tool is ToolSpec => !!tool));
 		}
 		return base;
 	}
@@ -1561,7 +1563,7 @@ export class AgentRunner {
 		}
 		// After the ceiling, since that is what can make a tool set that fitted stop fitting.
 		// The prompt check comes last: it is judged against whatever tool set survived.
-		this.enforceToolBudget(callbacks);
+		this.enforceToolBudget();
 		this.enforcePromptBudget(messages, callbacks);
 		try {
 			return this.withUniqueCallIds(this.recoverTextToolCalls(await ask(this.contextBudget)));
@@ -1707,21 +1709,22 @@ export class AgentRunner {
 	}
 
 	/**
-	 * `messages` exactly as a step sends them: {@link fitted}, plus a line naming the MCP tools
-	 * while their schemas are actually offered.
+	 * `messages` exactly as a step sends them: {@link fitted}, plus what the model needs to know about
+	 * the MCP tools: their names while their schemas are offered, and once those are held back the
+	 * list to search in.
 	 *
-	 * The line used to be written into the seed's system prompt by the host, so it survived
-	 * {@link enforceToolBudget} dropping the schemas it described: the model was told to prefer
-	 * tools it could no longer call, and called them. Deriving it per request from the same
-	 * state {@link toolSet} reads keeps the two from disagreeing, and gives it to Auto's
-	 * implementer and to sub-agents, which never had it. Never written into the run's messages,
-	 * so compaction cannot bake a stale copy in.
+	 * Derived per request from the same state {@link toolSet} reads, so the text and the schemas
+	 * cannot disagree, and so that Auto's implementer and sub-agents have it too. Never written into
+	 * the run's messages, so compaction cannot bake a stale copy in.
 	 */
 	private outgoing(messages: ChatMessage[]): ChatMessage[] {
 		const sent = this.fitted(messages);
-		const mcpTools = this.readOnly || !this.mcp || this.mcpSchemasDropped ? [] : this.mcp.tools();
+		const mcpTools = this.readOnly || !this.mcp ? [] : this.mcp.tools();
 		if (!mcpTools.length || sent[0]?.role !== 'system') {
 			return sent;
+		}
+		if (this.mcpDeferred) {
+			return withSystemPrompt(sent, `${sent[0].content}\n\nConnected MCP servers offer ${mcpTools.length} more tools. Their definitions are not loaded: call ${FIND_TOOLS_TOOL.name} first, then the tool. Prefer them when they fit better than the generic file/command tools.\n${toolDirectory(mcpTools, this.contextBudget)}`);
 		}
 		const names = mcpTools.slice(0, MCP_HINT_NAMES).map(t => t.name).join(', ');
 		const more = mcpTools.length > MCP_HINT_NAMES ? ', …' : '';
@@ -1791,29 +1794,64 @@ export class AgentRunner {
 	}
 
 	/**
-	 * Drops the MCP tool schemas when they no longer leave room for a conversation.
+	 * Holds the MCP tool definitions back when they would take too much of every request.
 	 *
-	 * The built-in set is a known ~1.2k tokens; MCP adds an unbounded amount, and every
-	 * request of the run carries all of it. Connect a few servers on a backend with a small
-	 * per-request allowance and the schemas alone can exceed the whole budget — at which
-	 * point every request is refused, the ceiling logic shrinks a conversation that was never
-	 * the problem, and nothing anywhere names the actual cause. Dropping them keeps the run
-	 * working with the built-in tools and says exactly what was given up and why.
+	 * The built-in set is a known size; MCP adds an unbounded amount, and every request of the run
+	 * carries all of it. Past a share of the budget the model gets the names and `find_tools`, so no
+	 * server is ever lost, however many are connected or however small the allowance is. Judged before
+	 * each step, because a server can finish connecting, or change its tools, while a run is going.
 	 *
-	 * One-way: re-adding them after the budget was found too small would just re-fail.
+	 * One-way: sending them in full again after a budget proved too small would just re-fail.
 	 */
-	private enforceToolBudget(callbacks: AgentCallbacks): void {
-		if (this.mcpSchemasDropped || !this.mcp) {
+	private enforceToolBudget(): void {
+		if (!this.mcp || this.readOnly) {
 			return;
 		}
-		const withMcp = this.toolOverhead();
-		if (withMcp <= this.contextBudget * MAX_TOOL_SCHEMA_SHARE) {
+		const tools = this.mcp.tools();
+		if (tools === this.mcpSeen && this.mcpDeferred) {
 			return;
 		}
-		this.mcpSchemasDropped = true;
-		// The memoized figure counted the schemas that are now gone.
+		if (tools !== this.mcpSeen) {
+			// The memoized figure counted another list.
+			this.toolTokens = undefined;
+			this.mcpSeen = tools;
+		}
+		if (!this.mcpDeferred && tools.length && shouldDefer(tools.length, estimateToolsTokens(tools), this.contextBudget)) {
+			this.mcpDeferred = true;
+			this.mcpLoaded = [...this.mcpCalled];
+			this.toolTokens = undefined;
+		}
+	}
+
+	/** Loads held-back MCP tools for the rest of the run. Returns the names put away again to make room. */
+	private loadMcpTools(found: readonly ToolSpec[]): string[] {
+		const all = new Map((this.mcp?.tools() ?? []).map(tool => [tool.name, tool]));
+		const names = new Set(found.map(tool => tool.name));
+		this.mcpLoaded.push(...[...names].filter(name => !this.mcpLoaded.includes(name)));
+		const cost = () => estimateToolsTokens(this.mcpLoaded.map(name => all.get(name)).filter((tool): tool is ToolSpec => !!tool));
+		const away: string[] = [];
+		const limit = loadedLimit(this.contextBudget);
+		while (cost() > limit) {
+			// The oldest one not just asked for goes; what was asked for stays even when it is large.
+			const oldest = this.mcpLoaded.findIndex(name => !names.has(name));
+			if (oldest < 0) {
+				break;
+			}
+			away.push(...this.mcpLoaded.splice(oldest, 1));
+		}
 		this.toolTokens = undefined;
-		callbacks.onNote(`The connected MCP servers' tool definitions come to ~${withMcp} tokens — more than half of this model's ~${Math.round(this.contextBudget)}-token request budget, leaving no room for the conversation itself. Continuing with the built-in tools only (~${this.toolOverhead()} tokens). Disconnect a server, or use a model with a larger allowance, to use them.`);
+		return away;
+	}
+
+	/** Answers a `find_tools` call. */
+	private findMcpTools(call: ToolCall): { result: string; isError: boolean } {
+		const all = this.mcp?.tools() ?? [];
+		const query = asString(call.args.query ?? call.args.name ?? call.args.names).trim();
+		if (!query) {
+			return { result: `${FIND_TOOLS_TOOL.name} needs a "query": a few keywords, or "select:" with exact tool names.`, isError: true };
+		}
+		const found = findTools(all, query, Number(call.args.max ?? call.args.max_results));
+		return { result: describeFound(found, all, this.loadMcpTools(found)), isError: false };
 	}
 
 	/**
@@ -1858,6 +1896,16 @@ export class AgentRunner {
 		if (!outcome.images?.length) {
 			return outcome;
 		}
+		// `read_file` returns the picture and nothing else; an MCP tool's text stands on its own.
+		if (!/ is attached in the next message\.$/.test(outcome.result)) {
+			const blind = this.runModel !== undefined && !modelSupportsVision(this.provider.info, this.runModel);
+			const full = this.imagesViewed + outcome.images.length > MAX_VIEWED_IMAGES;
+			if (!blind && !full) {
+				this.imagesViewed += outcome.images.length;
+			}
+			const said = blind ? `Not shown: ${this.runModel} cannot view images.` : full ? `Not shown: this run has already looked at ${this.imagesViewed} images (limit ${MAX_VIEWED_IMAGES}).` : 'Attached in the next message.';
+			return { ...outcome, images: blind || full ? undefined : outcome.images, result: `${outcome.result}\n(${said})` };
+		}
 		if (this.runModel !== undefined && !modelSupportsVision(this.provider.info, this.runModel)) {
 			return { ...outcome, images: undefined, result: `${outcome.result.replace(/ is attached in the next message\.$/, '')} could not be shown: ${this.runModel} cannot view images. Describe what you need from it differently, or ask the user.` };
 		}
@@ -1872,7 +1920,7 @@ export class AgentRunner {
 	 * Estimated tokens the tool schemas add to every request of this run.
 	 *
 	 * Memoized: the set is fixed by depth, read-only-ness and the connected MCP servers,
-	 * none of which change mid-run. The one exception is `spawn_subagent` dropping out once
+	 * and {@link enforceToolBudget} resets it when those servers' tools change. The one exception is `spawn_subagent` dropping out once
 	 * the spawn budget is spent, which only makes this estimate slightly conservative.
 	 */
 	private toolOverhead(): number {
@@ -2035,6 +2083,13 @@ export class AgentRunner {
 			if (call.name === LIST_AGENT_SESSIONS_TOOL.name) {
 				callbacks.onToolStart(call);
 				const outcome = this.listAgentSessions();
+				callbacks.onToolEnd(call, outcome.result, outcome.isError);
+				outcomes.push({ call, ...outcome });
+				continue;
+			}
+			if (call.name === FIND_TOOLS_TOOL.name && this.mcpDeferred) {
+				callbacks.onToolStart(call);
+				const outcome = this.findMcpTools(call);
 				callbacks.onToolEnd(call, outcome.result, outcome.isError);
 				outcomes.push({ call, ...outcome });
 				continue;
@@ -2207,6 +2262,12 @@ export class AgentRunner {
 		if (this.toolSet().some(t => t.name === call.name)) {
 			return undefined;
 		}
+		const held = this.mcpDeferred && !this.readOnly ? this.mcp?.tools().find(t => t.name === call.name) : undefined;
+		if (held) {
+			// Named from the list without being loaded: its arguments were a guess, so it is loaded, not run.
+			this.loadMcpTools([held]);
+			return `"${held.name}" was not loaded, so it did not run. It is loaded now. Its parameters: ${JSON.stringify(held.parameters)}. Call it again with arguments that fit.`;
+		}
 		return `The tool "${call.name}" is not available in this run${this.readOnly ? ' (read-only mode)' : ''}. Use one of the tools you were given.`;
 	}
 
@@ -2292,7 +2353,7 @@ export class AgentRunner {
 	}
 
 	/** Invokes an MCP tool, prompting for approval first unless the policy auto-approves. */
-	private async callMcp(call: ToolCall): Promise<{ result: string; isError: boolean }> {
+	private async callMcp(call: ToolCall): Promise<{ result: string; isError: boolean; images?: ChatImage[] }> {
 		if (!this.mcp) {
 			return { result: `MCP is not available for "${call.name}".`, isError: true };
 		}
@@ -2315,10 +2376,10 @@ export class AgentRunner {
 				};
 			}
 		}
-		// Raced against Stop: an MCP call may take up to its two-minute timeout, and the
-		// loop only checks for Stop between steps. The server-side call is left to finish
-		// or time out on its own; the run just stops waiting for it.
-		return untilStopped(this.mcp.call(call.name, call.args), this.runSignal);
+		this.mcpCalled.add(call.name);
+		// The signal tells the server to stop working. Raced against it as well, because the loop
+		// only checks for Stop between steps and a server may take its time to give up.
+		return untilStopped(this.mcp.call(call.name, call.args, { signal: this.runSignal }), this.runSignal);
 	}
 
 	/** Runs a nested sub-agent for one delegation call, returning its summary as the tool result. */

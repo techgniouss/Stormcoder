@@ -14,10 +14,11 @@ fs.writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'host/co
 export { host as hostEnvOf } from ${JSON.stringify(path.join(root, 'host/env.ts'))};
 export { commands } from ${JSON.stringify(path.join(root, 'host/vscode.ts'))};
 export { stopQuestion } from ${JSON.stringify(path.join(root, 'host/runs.ts'))};
+export { commands as vscodeCommands } from ${JSON.stringify(path.join(root, 'host/vscode.ts'))};
 `);
 await esbuild.build({ entryPoints: [entry], outfile: path.join(tmp, 'controller.cjs'), bundle: true, platform: 'node', format: 'cjs', logLevel: 'error' });
 const { createRequire } = await import('node:module');
-const { Controller, hostEnvOf, commands, stopQuestion } = createRequire(import.meta.url)(path.join(tmp, 'controller.cjs'));
+const { Controller, hostEnvOf, commands, vscodeCommands, stopQuestion } = createRequire(import.meta.url)(path.join(tmp, 'controller.cjs'));
 
 const data = path.join(tmp, 'data');
 const project = path.join(tmp, 'project');
@@ -260,6 +261,61 @@ c.openChat('x'.repeat(201));
 	await odd.openFolder(project);
 	assert.equal(odd.publicState().trusted, true);
 	make('null');
+}
+
+// Git calls carry the folder they were shown for. When another chat, working in another folder,
+// has become the active one meanwhile, the call is refused and neither folder is touched.
+{
+	const { execFileSync } = await import('node:child_process');
+	const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd, encoding: 'utf8' });
+	const work = path.join(tmp, 'work');
+	const gitData = path.join(tmp, 'git-data');
+	const wt = path.join(gitData, 'worktrees', 'k', 'chat');
+	fs.mkdirSync(work, { recursive: true });
+	fs.mkdirSync(path.dirname(wt), { recursive: true });
+	git(work, 'init', '-q', '-b', 'main');
+	fs.writeFileSync(path.join(work, 'app.ts'), 'v1\n');
+	git(work, 'add', '-A');
+	git(work, 'commit', '-q', '-m', 'first');
+	git(work, 'worktree', 'add', '-q', '-b', 'chat', wt);
+	for (const dir of [work, wt]) { fs.writeFileSync(path.join(dir, 'app.ts'), `edited in ${path.basename(dir)}\n`); }
+	let active = wt;
+	const answers = { trust: 'trust' };
+	const c3 = new Controller({
+		appRoot: root, userDataDir: gitData, uriScheme: 'stormcoder', appVersion: 't', platform: process.platform, secureStorage: false,
+		codec: { encrypt: s => Buffer.from(s), decrypt: b => String(b) },
+		send: () => undefined, openExternal: async () => true, readClipboard: async () => '', writeClipboard: async () => undefined,
+		pickFolder: async () => undefined, pickFiles: async () => undefined, confirmTrust: async () => answers.trust, showFatal: () => undefined,
+	}, { activate: () => { vscodeCommands.registerCommand('stormcoder.activeFolder', () => active); }, deactivate: () => undefined }, h => h);
+	await c3.openFolder(work);
+	const call = (op, ...args) => c3.handleCall('command', ['git.' + op, ...args]);
+	const shown = await call('status');
+	assert.deepEqual([shown.ok, shown.value.folder, shown.value.worktree], [true, wt, true]);
+	const at = { folder: shown.value.folder };
+	active = undefined; // the user switches to an ordinary chat, which works in the project
+	for (const [op, ...args] of [['discard', ['app.ts']], ['stage', ['app.ts']], ['commit', 'm'], ['stash'], ['push', false], ['diff', 'app.ts', 'unstaged'], ['mergeBack', 'main']]) {
+		const res = await call(op, at, ...args);
+		assert.deepEqual([op, res.ok, res.kind], [op, false, 'moved']);
+	}
+	assert.equal((await call('discard', ['app.ts'])).kind, 'moved', 'a call that names no folder is refused too');
+	assert.deepEqual([work, wt].map(d => fs.readFileSync(path.join(d, 'app.ts'), 'utf8')), ['edited in work\n', 'edited in chat\n'], 'both edits are intact');
+	assert.equal(git(work, 'diff', '--cached', '--name-only') + git(wt, 'diff', '--cached', '--name-only'), '');
+	const now = { folder: (await call('status')).value.folder };
+	assert.equal(now.folder, work);
+	assert.equal((await call('discard', now, ['app.ts'])).ok, true);
+	assert.deepEqual([work, wt].map(d => fs.readFileSync(path.join(d, 'app.ts'), 'utf8')), ['v1\n', 'edited in chat\n'], 'the folder on screen, and only that one');
+	assert.equal((await call('mergeInfo', now)).kind, 'nothing', 'an ordinary chat has nothing to merge back');
+	// A folder the engine names outside the app's worktrees is never used.
+	active = tmp;
+	assert.equal((await call('status')).value.folder, work);
+	// Asking the remote, like every change, needs a trusted folder.
+	answers.trust = 'readonly';
+	const plain = path.join(tmp, 'untrusted');
+	fs.mkdirSync(plain);
+	await c3.openFolder(plain);
+	for (const op of ['fetch', 'resolve', 'continue', 'abort', 'mergeBack']) {
+		assert.match((await call(op, { folder: plain }, 'a', 'mark')).error, /Trust this folder/, op);
+	}
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

@@ -185,7 +185,7 @@ const LOOPBACK_SINK_ID = 'loopback';
 const MAX_TRANSCRIPT_PAGE = 100;
 
 /** Paths a run started from a paired phone may not write: instructions and process config that outlive the run. */
-const REMOTE_PROTECTED_PATHS = /(^|\/)(\.stormcoder|\.openvs)\/(skills(\/|$)|mcp\.json$)|(^|\/)\.vscode\/mcp\.json$/i;
+const REMOTE_PROTECTED_PATHS = /(^|\/)(\.stormcoder|\.openvs)\/(skills(\/|$)|mcp\.json$)|(^|\/)(\.vscode\/mcp|\.mcp)\.json$/i;
 
 /**
  * Message `type`s that must never reach a `wantsChat: false` sink (the detached Settings tab
@@ -734,6 +734,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	private readonly engineAnnounced = new Set<string>();
 	/** The MCP servers the harness failed to connect to, as last reported to each chat (so a repeat is not repeated). */
 	private readonly engineMcpNoted = new Map<string, string>();
+	/** The same for the servers Stormcoder connects to itself. */
+	private readonly mcpNoted = new Map<string, string>();
+	/** The settings panel has asked for the MCP list, so it is kept up to date from then on. */
+	private mcpWatched = false;
+	private mcpPosting?: ReturnType<typeof setTimeout>;
 	/** Why servers were left out of the last engine turn (consent refused, bad config), for the settings panel. */
 	private engineMcpIssues: string[] = [];
 	/** A review that found problems, to be put in front of the engine at the start of the chat's next turn. */
@@ -763,6 +768,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		this.sessionStore.setHistoryLoader(id => this.chatFiles.readClosed(id));
 		this.bus.setChatOnlyTypes(CHAT_ONLY_MESSAGE_TYPES);
 		this.restoreSessionState();
+		// Servers connect in the background; the list in Settings follows them.
+		context.subscriptions.push(mcp.onDidChange(() => {
+			if (!this.mcpWatched || this.mcpPosting) {
+				return;
+			}
+			this.mcpPosting = setTimeout(() => {
+				this.mcpPosting = undefined;
+				this.post({ type: 'mcp', status: this.mcp.getStatus(), toolCount: this.mcp.tools().length });
+			}, 150);
+		}), { dispose: () => clearTimeout(this.mcpPosting) });
 		configureMemory({
 			userDir: vscode.Uri.joinPath(context.globalStorageUri, 'memory'),
 			searchChats: (words, limit) => this.searchChats(words, limit),
@@ -4216,9 +4231,11 @@ ${context.content}` }
 			return refuse('Chats in their own worktree are not available with the Claude Code engine yet.');
 		}
 		const created = this.sessionStore.createSession(true, mode);
+		let note: string | undefined;
 		try {
-			const worktree = await addWorktree(project, path.join(this.worktreeHome(project), created.id), worktreeBranchName('', created.id));
+			const { note: said, ...worktree } = await addWorktree(project, path.join(this.worktreeHome(project), created.id), worktreeBranchName('', created.id));
 			this.sessionStore.setWorktree(created.id, worktree);
+			note = said;
 		} catch (err) {
 			this.sessionStore.closeSession(created.id);
 			this.persistSessionState();
@@ -4231,6 +4248,10 @@ ${context.content}` }
 		this.postTranscript(created.id);
 		const worktree = this.sessionStore.getSession(created.id)?.worktree;
 		this.sessionPost(created.id)({ type: 'info', message: `This chat works in its own git worktree on branch ${worktree?.branch}. Its changes stay out of your project folder until you merge that branch.` });
+		if (note) {
+			// To the desktop alone: a hook's output can name folders on this machine.
+			this.bus.postTo(origin, { type: 'info', sessionId: created.id, message: `Git reported a problem while creating the worktree:\n${note.slice(0, 500)}` });
+		}
 	}
 
 	/**
@@ -4258,7 +4279,7 @@ ${context.content}` }
 		}
 		const close = 'Close and Keep the Folder';
 		const choice = await vscode.window.showWarningMessage(
-			`This chat's worktree has uncommitted changes on ${worktree.branch}. Closing the chat keeps the folder, so nothing is lost: ${worktree.path}`,
+			`This chat's worktree (${worktree.branch}) has uncommitted changes, or commits that no branch holds. Closing the chat keeps the folder, so nothing is lost: ${worktree.path}`,
 			{ modal: true }, close);
 		return choice === close ? 'keep' : 'cancel';
 	}
@@ -4333,8 +4354,8 @@ ${context.content}` }
 		for (const model of picked) {
 			const created = this.sessionStore.createSession(false, mode);
 			try {
-				const worktree = await addWorktree(project, path.join(this.worktreeHome(project), created.id), worktreeBranchName(model, created.id));
-				this.sessionStore.setWorktree(created.id, worktree);
+				const { path: folder, branch } = await addWorktree(project, path.join(this.worktreeHome(project), created.id), worktreeBranchName(model, created.id));
+				this.sessionStore.setWorktree(created.id, { path: folder, branch });
 			} catch (err) {
 				this.sessionStore.closeSession(created.id);
 				say(`Could not create a worktree for ${model}: ${err instanceof Error ? err.message : String(err)}`);
@@ -4380,6 +4401,7 @@ ${context.content}` }
 	/** Drops the small per-chat engine notes of a closed chat (its saved engine session stays, so a restored chat can continue). */
 	private forgetEngineNotes(sessionId: string): void {
 		this.engineMcpNoted.delete(sessionId);
+		this.mcpNoted.delete(sessionId);
 		this.engineAnnounced.delete(sessionId);
 		this.engineAutoNoted.delete(sessionId);
 		this.engineUnavailableNoted.delete(sessionId);
@@ -4408,6 +4430,38 @@ ${context.content}` }
 			message: broken.map(s => s.status === 'needs-auth'
 				? `MCP server "${s.name}" needs you to sign in; its tools are unavailable.`
 				: `MCP server "${s.name}" could not connect; its tools are unavailable.`).join('\n'),
+		});
+	}
+
+	/**
+	 * Gets the MCP servers going for an Agent run and waits briefly for them (see
+	 * `McpManager.prepare`). A chat is told, once per distinct problem, which servers it is without.
+	 * Only a few words on why: the message also goes to a paired phone, and what a server printed
+	 * can name anything.
+	 */
+	private async prepareMcp(sessionId: string, post: SessionPost, signal: AbortSignal): Promise<void> {
+		await this.mcp.prepare({ signal });
+		if (signal.aborted) {
+			throw new DOMException('Aborted', 'AbortError');
+		}
+		const missing = this.mcp.unavailable();
+		const key = missing.map(s => `${s.id}:${s.state}`).join(',');
+		if (!key) {
+			this.mcpNoted.delete(sessionId); // recovered: a later failure is news again
+			return;
+		}
+		if (this.mcpNoted.get(sessionId) === key) {
+			return;
+		}
+		this.mcpNoted.set(sessionId, key);
+		const late = missing.filter(s => s.state === 'connecting').map(s => `"${s.id}"`);
+		const failed = missing.filter(s => s.state !== 'connecting').map(s => `"${s.id}" ${s.reason}`);
+		post({
+			type: 'info',
+			message: [
+				...(late.length ? [`Still connecting to ${late.join(', ')}. The agent gets ${late.length === 1 ? 'its' : 'their'} tools as soon as they are ready.`] : []),
+				...(failed.length ? [`Working without these MCP servers: ${failed.join('; ')}. See MCP servers in the sidebar for the reason and to reconnect.`] : []),
+			].join('\n'),
 		});
 	}
 
@@ -4923,7 +4977,7 @@ ${context.content}` }
 
 			if (mode === 'agent') {
 				const maxSteps = this.configuredMaxSteps();
-				await this.mcp.ensureStarted();
+				await this.prepareMcp(sessionId, post, controller.signal);
 				const approver = this.approverFor(sessionId, runId, controller.signal);
 				const orchestrator = new AutoOrchestrator(this.registry, this.router, approver, maxSteps, this.mcp,
 					id => this.modelCache.get(id),
@@ -5472,7 +5526,7 @@ ${context.content}` }
 		const maxSteps = this.configuredMaxSteps();
 		// The runner names the connected MCP tools in each request itself, and only while their
 		// schemas are offered — see `AgentRunner.outgoing`.
-		await this.mcp.ensureStarted();
+		await this.prepareMcp(sessionId, post, params.signal);
 		// Stragglers from an earlier run in this tab only — a correction typed while this
 		// run was assembling its prompt was meant for this run, and is drained below.
 		this.dropForeignSteering(sessionId, runId);
@@ -6074,7 +6128,9 @@ ${context.content}` }
 			});
 			return;
 		}
-		await this.mcp.ensureStarted();
+		// Not waited for: the list shows each server as it stands and is sent again as that changes.
+		this.mcpWatched = true;
+		void this.mcp.ensureStarted();
 		this.post({ type: 'mcp', status: this.mcp.getStatus(), toolCount: this.mcp.tools().length });
 	}
 

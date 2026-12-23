@@ -17,6 +17,10 @@
 	const LINE_CAP = 2000;
 	/** Above this many rows the list does not slide rows to their new place. */
 	const ANIMATE_CAP = 200;
+	/** How often the remote is asked for news while the view is open. */
+	const FETCH_EVERY_MS = 5 * 60 * 1000;
+	/** Operations that can take long and can be cancelled. */
+	const CANCELLABLE = new Set(['commit', 'push', 'pull', 'fetch', 'continue']);
 
 	/** @type {any} Latest repository status, or null before the first answer. */
 	let st = null;
@@ -33,7 +37,7 @@
 	let busyNote = '';
 	/** @type {{ level: string, text: string, detail?: string, action?: { label: string, run: () => void } } | null} */
 	let banner = null;
-	/** @type {{ kind?: string, title: string, rows: string[][], label: string, danger?: boolean, run: () => void, focused?: boolean } | null} A question the git bar is asking before it does something it cannot take back. */
+	/** @type {{ kind?: string, title: string, rows: string[][], label: string, danger?: boolean, run: () => void, extra?: { label: string, run: () => void }, focused?: boolean } | null} A question the git bar is asking before it does something it cannot take back. */
 	let confirm = null;
 	let docked = false;
 	/** The stash open in the right-hand pane, as its ref, and the stash commit it was when opened. */
@@ -41,8 +45,27 @@
 	let stashSha = '';
 	/** A chat run is in flight; stashing then would pull files out from under the agent. */
 	let running = false;
-	/** Paths the agent changed in this session, as the chat reported them. */
-	const agentFiles = new Set();
+	/** The chat in front. Which files its agent changed, and which its last run did, are kept per chat. */
+	let chatId = '';
+	/** @type {Map<string, Set<string>>} Paths each chat's agent changed, as the chat reported them. */
+	const agentFiles = new Map();
+	/** @type {Map<string, Set<string>>} The same for each chat's last run alone. */
+	const runFiles = new Map();
+	/** 'run' lists only what this chat's last run changed. */
+	let scope = 'all';
+	/** @type {Map<string, string>} Commit messages being written, by folder: each checkout keeps its own. */
+	const drafts = new Map();
+	/** @type {Map<string, Array<{ path: string, line: number, old: boolean, text: string }>>} Comments on lines, by folder, until they are added to the chat. */
+	const comments = new Map();
+	/** A comment is being written; the diff under it is not redrawn until it is done. */
+	let writing = false;
+	/** @type {Map<string, number>} When each folder's remote was last asked, whether or not it answered. */
+	const fetchTried = new Map();
+	/** The merge message git prepared that was already offered in the box. */
+	let offered = '';
+	/** What the last drawing was made from, so a refresh that found nothing new leaves the buttons alone. */
+	let drawn = '';
+	let treeStale = false;
 	/** @type {{ files: string[], truncated: boolean } | null} */
 	let tree = null;
 	let treeSel = '';
@@ -87,18 +110,22 @@
 		const b = el('button', 'btn ' + cls, label);
 		b.type = 'button';
 		b.disabled = !!disabled;
+		// Names the control across redraws, whatever count its label carries.
+		b.dataset.act = label.replace(/[\d\s]+$/, '');
 		b.addEventListener('click', onClick);
 		return b;
 	}
 
 	/**
-	 * Calls a git command; failures resolve as { ok: false } rather than throwing.
+	 * Calls a git command; failures resolve as { ok: false } rather than throwing. The folder on screen
+	 * goes with it, and the host refuses the call when another chat's folder has become the active one.
 	 * @param {string} op
 	 * @param {...any} args
 	 */
 	async function git(op, ...args) {
 		try {
-			return await api.command('git.' + op, ...args);
+			if (op === 'status' || op === 'cancelDraft') { return await api.command('git.' + op, ...args); }
+			return await api.command('git.' + op, { folder: folderKey() }, ...args);
 		} catch (err) {
 			return { ok: false, error: err instanceof Error ? err.message : String(err), kind: 'failed' };
 		}
@@ -106,8 +133,32 @@
 
 	/** The repository-relative form of a path the chat reported (relative to the opened folder). @param {string} p */
 	function agentKey(p) { return st && st.prefix ? st.prefix + '/' + p : p; }
+	/** The folder the view shows, as the host named it. */
+	function folderKey() { return st && st.folder ? st.folder : ''; }
+	/** Whether this chat's set of reported paths holds a repository path. @param {Map<string, Set<string>>} sets @param {string} p */
+	function reported(sets, p) {
+		const set = sets.get(chatId);
+		return !!set && (set.has(p) || (!!st && !!st.prefix && p.startsWith(st.prefix + '/') && set.has(p.slice(st.prefix.length + 1))));
+	}
 	/** @param {string} p */
-	function isAgent(p) { return agentFiles.has(p) || (!!st && !!st.prefix && agentFiles.has(p.slice(st.prefix.length + 1))); }
+	function isAgent(p) { return reported(agentFiles, p); }
+	/** @param {string} p */
+	function inRun(p) { return reported(runFiles, p); }
+	/** The files the list shows: all of them, or this chat's last run's. */
+	function shownFiles() { return scope === 'run' ? st.files.filter(f => f.conflict || inRun(f.path)) : st.files; }
+	/** @param {string[]} files */
+	function cleanNames(files) { return files.map(f => String(f).replace(/ \(new\)$/, '')); }
+	/** @param {any} f Whether ticking the row can do something. */
+	function stageable(f) { return f.submodule !== 'inside'; }
+
+	/** How long ago, in words. @param {number} ms */
+	function ago(ms) {
+		const min = Math.floor((Date.now() - ms) / 60000);
+		if (min < 1) { return 'just now'; }
+		if (min < 60) { return min + ' min ago'; }
+		const h = Math.floor(min / 60);
+		return h < 24 ? h + ' h ago' : Math.floor(h / 24) + ' d ago';
+	}
 
 	function baseName(p) { return p.split('/').pop() || p; }
 
@@ -130,6 +181,7 @@
 		const seq = ++refreshSeq;
 		const res = await git('status');
 		if (seq !== refreshSeq) { return; }
+		const before = folderKey();
 		if (!res.ok) {
 			st = null;
 			fatal = res.error;
@@ -138,6 +190,8 @@
 			fatal = '';
 			if (st.gitMissing) { fatal = 'Git is not installed or not on the PATH.'; }
 		}
+		if (before && folderKey() !== before) { moveFolder(before); }
+		treeStale = true;
 		const count = fileTotal();
 		const badge = document.getElementById('changesBadge');
 		if (badge) {
@@ -153,8 +207,47 @@
 			const present = sel && st.files.some(f => f.path === sel.path && areaValid(f, sel.area));
 			if (!present) { sel = firstSelection(); }
 			if (confirm && confirm.kind === 'push' && st.unpushed.length === 0) { confirm = null; }
+			if (scope === 'run' && !st.files.some(f => inRun(f.path))) { scope = 'all'; }
+			const offer = st.merging && st.suggestedMessage ? folderKey() + st.suggestedMessage : '';
+			if (!offer && offered && message && offered === folderKey() + message) { message = ''; offered = ''; drawn = ''; }
+			if (offer && offered !== offer && !message) { message = st.suggestedMessage; offered = offer; drawn = ''; }
 		}
-		if (viewShowing) { render(); }
+		// Clicking into the docked view focuses the window, which refreshes: when nothing changed the
+		// buttons must stay the ones the pointer went down on.
+		if (viewShowing && signature() !== drawn) { render(); }
+		else if (viewShowing && tab === 'changes' && st && st.isRepo) { void loadView(); }
+		if (viewShowing && tab === 'files') { void loadTree(); }
+		autoFetch();
+	}
+
+	/** Everything the list and the buttons are drawn from. */
+	function signature() { return JSON.stringify([st, fatal, tab, sel, mode, stashSel, scope]); }
+
+	/** The active chat works in another folder now: nothing asked or picked for the last one may carry over. @param {string} from */
+	function moveFolder(from) {
+		drafts.set(from, message);
+		message = drafts.get(folderKey()) || '';
+		sel = null;
+		stashSel = ''; stashSha = '';
+		confirm = null;
+		banner = null;
+		writing = false;
+		scope = 'all';
+		tree = null;
+		treeSel = '';
+		drawSeq++;
+		viewToken++;
+		lastView = null;
+		slot.code.textContent = '';
+	}
+
+	/** Asks the remote for news now and then while the view is open, so "in sync" means something. Silent when it fails. */
+	function autoFetch() {
+		if (!viewShowing || !trusted || busy || !st || !st.isRepo || !st.upstream) { return; }
+		const folder = folderKey();
+		if (Date.now() - Math.max(st.fetchedAt || 0, fetchTried.get(folder) || 0) < FETCH_EVERY_MS) { return; }
+		fetchTried.set(folder, Date.now());
+		void git('fetch', true).then(res => { if (res.ok && folder === folderKey()) { void refresh(); } });
 	}
 
 	/** @param {any} f @param {string} area */
@@ -164,11 +257,12 @@
 
 	function firstSelection() {
 		if (!st) { return null; }
-		const c = st.files.find(f => f.conflict);
+		const files = shownFiles();
+		const c = files.find(f => f.conflict);
 		if (c) { return { path: c.path, area: 'conflict' }; }
-		const u = st.files.find(f => f.unstaged);
+		const u = files.find(f => f.unstaged);
 		if (u) { return { path: u.path, area: 'unstaged' }; }
-		const s = st.files.find(f => f.staged);
+		const s = files.find(f => f.staged);
 		return s ? { path: s.path, area: 'staged' } : null;
 	}
 
@@ -193,6 +287,7 @@
 		slot.code.tabIndex = 0;
 		pane.append(slot.head, slot.code);
 		body.append(slot.list, pane);
+		slot.notes = el('div', 'ch-notes hidden');
 		slot.git = el('div', 'ch-git');
 		// The message box lives here for good: rebuilding it on every refresh would drop the caret, the selection and focus.
 		slot.gitTop = el('div', 'ch-git-top');
@@ -204,7 +299,10 @@
 		slot.msg = box;
 		slot.gitBottom = el('div', 'ch-git-bottom');
 		slot.git.append(slot.gitTop, box, slot.gitBottom);
-		root.append(tabs, body, slot.git);
+		root.append(tabs, body, slot.notes, slot.git);
+		slot.code.addEventListener('mouseover', onCodeHover);
+		slot.code.addEventListener('mouseleave', () => addNote.remove());
+		slot.code.addEventListener('click', onCodeClick);
 		window.addEventListener('resize', () => {
 			const now = window.innerWidth >= 1000;
 			if (now !== wide) { wide = now; if (viewShowing) { renderTabs(); } }
@@ -213,7 +311,9 @@
 
 	function render() {
 		canWrite = !!(st && st.isRepo) && trusted;
+		drawn = signature();
 		renderTabs();
+		renderNotes();
 		if (!st || !st.isRepo) {
 			renderNoRepo();
 			return;
@@ -241,7 +341,7 @@
 		lastView = null;
 		slot.code.textContent = '';
 		if (key === 'files') {
-			if (!tree) { void loadTree(); }
+			if (!tree || treeStale) { void loadTree(); }
 			if (treeSel) { void openTreeFile(treeSel); }
 		}
 		render();
@@ -292,13 +392,20 @@
 			t.append(dock);
 		}
 		if (st && st.isRepo) {
-			const sync = !st.branch ? 'detached HEAD' : !st.upstream ? 'not published' : st.ahead || st.behind ? `${st.ahead} ahead, ${st.behind} behind` : 'in sync with origin';
+			const published = !!st.upstream && !st.tracksOther;
+			const counts = st.ahead || st.behind ? `${st.ahead} ahead, ${st.behind} behind` : 'in sync';
+			const sync = !st.branch ? 'detached HEAD' : !published ? 'not published' : counts + (st.fetchedAt ? `, checked ${ago(st.fetchedAt)}` : '');
 			const b = el('span', 'ch-branch', st.branch || 'detached');
 			b.title = st.branch || 'detached';
 			const text = sync + (st.stashes ? `, ${st.stashes} stash${st.stashes === 1 ? '' : 'es'}` : '');
 			const s = el('span', 'ch-sync', text);
-			s.title = text;
+			s.title = (st.upstream ? `Compared with ${st.upstream}. ` : '') + text;
 			t.append(b, s);
+			if (st.upstream && trusted) {
+				const pull = button(st.behind ? `Pull ${st.behind}` : 'Fetch', 'ch-link ch-fetch', () => void act(st.behind ? 'pull' : 'fetch', []), !!busy);
+				pull.title = st.behind ? `Bring in the new commits from ${st.upstream}` : `Ask ${st.upstream.split('/')[0]} for new commits`;
+				t.append(pull);
+			}
 		}
 		if (hadFocus) {
 			const n = t.querySelector('[data-tab="' + hadFocus + '"]');
@@ -317,12 +424,17 @@
 		let text = 'This folder is not a git repository. You can still read its files; initialising one is left to you.';
 		if (fatal && !(st && st.gitMissing)) { title = 'Cannot read the project'; text = fatal; }
 		if (st && st.gitMissing) { title = 'Git is missing'; text = 'Install git and restart Stormcoder to use this view.'; }
+		if (st && st.problem) { title = 'Git will not read this repository'; text = st.problem.text; }
 		const noFolder = !!fatal && /project folder/i.test(fatal) && !(st && st.gitMissing);
 		if (noFolder) { title = 'No project open'; text = 'Open a project folder to see its changes and files.'; }
 		box.append(el('strong', '', title), el('span', '', text));
+		if (st && st.problem && st.problem.fix) {
+			const fix = st.problem.fix;
+			box.append(el('span', '', 'If you trust this folder, run this once in a terminal, then come back:'), el('code', 'ch-fix', fix), button('Copy command', 'ch-open', () => { void navigator.clipboard.writeText(fix); }));
+		}
 		if (noFolder) { box.append(button('Open folder…', 'ch-open', () => { void api.command('app.openFolder'); })); }
 		slot.list.append(box);
-		if (tab === 'files' || (st && !st.isRepo && !st.gitMissing)) {
+		if (tab === 'files' || (st && !st.isRepo && !st.gitMissing && !st.problem)) {
 			if (!tree) { void loadTree(); }
 			if (tab === 'files') { renderTree(); }
 		}
@@ -372,7 +484,7 @@
 		const on = !stashSel && sel && sel.path === f.path && sel.area === area;
 		const r = el('div', 'ch-row' + (on ? ' on' : ''));
 		r.dataset.path = f.path;
-		if (area !== 'conflict') {
+		if (area !== 'conflict' && stageable(f)) {
 			const box = document.createElement('input');
 			box.type = 'checkbox';
 			box.className = 'ch-check';
@@ -391,6 +503,7 @@
 		const name = el('span', 'ch-name', baseName(f.path));
 		name.title = f.path;
 		btn.append(name);
+		if (f.submodule) { const t = el('span', 'ch-tag ch-tag-plain', 'submodule'); t.title = 'A repository of its own. Commit its files there; here only the commit it is on can be staged.'; btn.append(t); }
 		if (isAgent(f.path)) { btn.append(el('span', 'ch-tag', 'agent')); }
 		if (f.conflict) {
 			btn.append(el('span', 'ch-count ch-del', 'conflict'));
@@ -443,18 +556,24 @@
 
 	function buildList() {
 		slot.list.textContent = '';
-		const files = st.files;
+		if (scope === 'run' || st.files.some(f => inRun(f.path))) { slot.list.append(scopeBar()); }
+		const files = shownFiles();
 		const conflicts = files.filter(f => f.conflict);
 		const staged = files.filter(f => f.staged);
 		const unstaged = files.filter(f => f.unstaged && !f.conflict);
-		if (!files.length) {
+		if (!st.files.length) {
 			const box = el('div', 'ch-empty');
 			box.append(el('strong', '', 'Working tree clean'), el('span', '', st.unpushed.length ? 'Nothing to stage. Your commit is local until you push it.' : 'Nothing has changed since the last commit.'));
 			slot.list.append(box);
 		}
 		if (conflicts.length) { group('Conflicts', conflicts, 'conflict', '', () => { /* none */ }); }
 		if (staged.length) { group('Staged', staged, 'staged', 'Unstage all', () => void act('unstage', [staged.flatMap(unstagePaths)])); }
-		if (unstaged.length) { group('Not staged', unstaged, 'unstaged', 'Stage all', () => void act('stage', [unstaged.map(f => f.path)]), 'Discard all', () => askDiscard(unstaged)); }
+		if (unstaged.length) {
+			const can = unstaged.filter(stageable);
+			group('Not staged', unstaged, 'unstaged', can.length ? 'Stage all' : '', () => void act('stage', [can.map(f => f.path)]), can.some(f => !f.submodule) ? 'Discard all' : '', () => askDiscard(can.filter(f => !f.submodule)));
+		}
+		const hidden = st.files.length - files.length;
+		if (hidden) { slot.list.append(el('div', 'ch-note', `${hidden} other changed file${hidden === 1 ? '' : 's'} not from this run.`)); }
 		if (st.moreFiles) {
 			slot.list.append(el('div', 'ch-note', `${st.moreFiles}${st.moreFilesApprox ? '+' : ''} more file${st.moreFiles === 1 ? '' : 's'} not listed. Add build output to .gitignore.`));
 		}
@@ -474,6 +593,27 @@
 			slot.list.append(head);
 			for (const entry of st.stashList) { slot.list.append(stashRow(entry)); }
 		}
+	}
+
+	/** "All" or "This run": whether the list holds every change or only what this chat's last run made. */
+	function scopeBar() {
+		const seg = el('div', 'ch-seg ch-scope');
+		seg.setAttribute('role', 'group');
+		seg.setAttribute('aria-label', 'Which changes');
+		for (const [key, label] of [['all', 'All changes'], ['run', 'This run']]) {
+			const b = el('button', scope === key ? 'on' : '', label);
+			b.type = 'button';
+			b.dataset.nav = 'scope:' + key;
+			b.setAttribute('aria-pressed', String(scope === key));
+			b.addEventListener('click', () => {
+				if (scope === key) { return; }
+				scope = key;
+				if (sel && !shownFiles().some(f => f.path === sel.path)) { sel = firstSelection(); }
+				render();
+			});
+			seg.append(b);
+		}
+		return seg;
 	}
 
 	/** @param {any} entry */
@@ -521,7 +661,20 @@
 		}
 		slot.head.append(path, el('span', 'ch-spacer'));
 		const cur = fileFor(sel.path);
-		if (canWrite && cur && sel.area === 'unstaged') { slot.head.append(button('Discard', 'ch-link ch-link-danger', () => askDiscard([cur]))); }
+		if (canWrite && cur && sel.area === 'conflict') {
+			const file = sel.path;
+			const mk = (label, title, fn) => { const b = button(label, 'ch-link', fn, !!busy); b.title = title; slot.head.append(b); };
+			mk('Mark resolved', 'Accept the file as it is now', () => void markResolved(file, false));
+			mk('Use current', 'Keep the version of the branch you are on', () => askSide(file, 'ours'));
+			mk('Use incoming', 'Take the version being brought in', () => askSide(file, 'theirs'));
+			mk('Ask the agent', 'Write a message asking the agent to resolve the conflicts', () => askAgent());
+		}
+		if (canWrite && cur && sel.area !== 'conflict') {
+			const c = button('Comment', 'ch-link', () => commentHere(), false);
+			c.title = 'Comment on the selected line, or the first change in view. You can also click a line number.';
+			slot.head.append(c);
+		}
+		if (canWrite && cur && sel.area === 'unstaged' && !cur.submodule) { slot.head.append(button('Discard', 'ch-link ch-link-danger', () => askDiscard([cur]))); }
 		slot.head.append(seg);
 	}
 
@@ -539,6 +692,9 @@
 		const pane = slot.code;
 		if (lastView && lastView.key === key && lastView.sig === sig) { return; }
 		const sameFile = !!lastView && lastView.key === key;
+		// The comment being typed sits between the lines; the new text is drawn once it is done.
+		if (sameFile && writing) { return; }
+		writing = false;
 		const top = sameFile ? pane.scrollTop : 0;
 		lastView = { key, sig };
 		const id = ++drawSeq;
@@ -586,12 +742,12 @@
 		const chosen = sel;
 		const res = wantFile
 			? await git('file', chosen.path)
-			: await git('diff', chosen.path, chosen.area === 'staged' ? 'staged' : f && f.untracked ? 'untracked' : 'unstaged');
+			: await git('diff', chosen.path, chosen.area === 'staged' ? 'staged' : chosen.area === 'conflict' ? 'conflict' : f && f.untracked ? 'untracked' : 'unstaged', chosen.area === 'staged' && f && f.from ? f.from : undefined);
 		if (token !== viewToken || sel !== chosen) { return; }
 		const key = JSON.stringify([chosen.path, chosen.area, mode, canWrite]);
-		if (!res.ok) { show(key, 'err:' + res.error, p => p.append(el('div', 'ch-empty', res.error))); return; }
+		if (!res.ok) { if (res.kind === 'moved') { void refresh(); return; } show(key, 'err:' + res.error, p => p.append(el('div', 'ch-empty', res.error))); return; }
 		show(key, JSON.stringify(res.value), (p, id) => {
-			if (wantFile) { drawText(p, id, res.value); } else { drawDiff(p, id, res.value, chosen.area, chosen.path); }
+			if (wantFile) { drawText(p, id, res.value, chosen.path); } else { drawDiff(p, id, res.value, chosen.area, chosen.path); }
 		});
 	}
 
@@ -628,17 +784,19 @@
 		step(FIRST_CHUNK);
 	}
 
-	/** @param {HTMLElement} pane @param {number} id @param {any} v */
-	function drawText(pane, id, v) {
+	/** @param {HTMLElement} pane @param {number} id @param {any} v @param {string} file */
+	function drawText(pane, id, v, file) {
 		if (v.binary) { pane.append(el('div', 'ch-empty', 'Binary file.')); return; }
 		const lines = v.text.split('\n');
 		if (lines.length && lines[lines.length - 1] === '') { lines.pop(); }
-		drawChunked(pane, id, lines.length, i => codeLine('', String(i + 1), '', lines[i]), v.truncated ? 'Showing the first part of a large file.' : '');
+		drawChunked(pane, id, lines.length, i => noted(codeLine('', String(i + 1), '', lines[i]), file, i + 1, false), v.truncated ? 'Showing the first part of a large file.' : '');
 	}
 
 	/** @param {HTMLElement} pane @param {number} id @param {any} v @param {string} area @param {string} file */
 	function drawDiff(pane, id, v, area, file) {
+		if (v.note) { pane.append(el('div', 'ch-note', v.note)); }
 		if (v.binary) { pane.append(el('div', 'ch-empty', 'Binary file changed.')); return; }
+		if (!v.rows.length && v.note) { return; }
 		if (!v.rows.length) { pane.append(el('div', 'ch-empty', v.truncated ? 'The diff is too large to show.' : 'No line changes to show (mode change, or an empty file).')); return; }
 		drawChunked(pane, id, v.rows.length, i => {
 			const r = v.rows[i];
@@ -650,13 +808,17 @@
 				}
 				return h;
 			}
-			return codeLine(r.k, r.o === undefined ? '' : String(r.o), r.n === undefined ? '' : String(r.n), r.t);
+			const old = r.k === 'd';
+			return noted(codeLine(r.k, r.o === undefined ? '' : String(r.o), r.n === undefined ? '' : String(r.n), r.t), file, old ? r.o : r.n, old);
 		}, v.truncated ? 'Showing the first part of a large diff.' : '');
 	}
 
+	/** How each kind of line is tinted: added, deleted, and in a conflict the marker lines and the two sides. */
+	const KIND_CLASS = { a: ' ch-a', d: ' ch-d', m: ' ch-m', o: ' ch-o', t: ' ch-t' };
+
 	/** One code line; a very long one is cut with an expander so layout stays fast. @param {string} kind @param {string} o @param {string} n @param {string} text */
 	function codeLine(kind, o, n, text) {
-		const line = el('div', 'ch-ln' + (kind === 'a' ? ' ch-a' : kind === 'd' ? ' ch-d' : ''));
+		const line = el('div', 'ch-ln' + (KIND_CLASS[kind] || ''));
 		const body = el('span', '', text.length > LINE_CAP ? text.slice(0, LINE_CAP) : text);
 		if (text.length > LINE_CAP) {
 			const more = el('button', 'ch-more', `… ${text.length - LINE_CAP} more characters`);
@@ -668,12 +830,154 @@
 		return line;
 	}
 
+	// ------------------------------------------------------------------ comments on lines
+
+	/** The one "add a comment" button; it moves to the line under the pointer. */
+	const addNote = el('button', 'ch-add-note', '+');
+	addNote.type = 'button';
+	addNote.tabIndex = -1;
+	addNote.setAttribute('aria-label', 'Comment on this line');
+
+	function notesHere() { return comments.get(folderKey()) || []; }
+
+	/** Tells a line which file and line it is, and puts the comments already made on it below it. @param {any} line @param {string} file @param {number | undefined} n @param {boolean} old */
+	function noted(line, file, n, old) {
+		if (!n || !file) { return line; }
+		line.dataset.file = file;
+		line.dataset.n = String(n);
+		if (old) { line.dataset.old = '1'; }
+		const mine = notesHere().filter(c => c.path === file && c.line === n && c.old === old);
+		if (!mine.length) { return line; }
+		const frag = document.createDocumentFragment();
+		frag.append(line, ...mine.map(noteCard));
+		return frag;
+	}
+
+	/** @param {any} c */
+	function noteCard(c) {
+		const card = el('div', 'ch-comment');
+		card.append(el('span', '', c.text), button('Remove', 'ch-link', () => {
+			comments.set(folderKey(), notesHere().filter(x => x !== c));
+			card.remove();
+			renderNotes();
+		}));
+		return card;
+	}
+
+	/** @param {MouseEvent} e */
+	function onCodeHover(e) {
+		const line = e.target instanceof HTMLElement ? e.target.closest('.ch-ln') : null;
+		if (line instanceof HTMLElement && line.dataset.n && canWrite && addNote.parentElement !== line) { line.append(addNote); }
+	}
+
+	/** @param {MouseEvent} e */
+	function onCodeClick(e) {
+		const t = e.target;
+		if (!(t instanceof HTMLElement) || !canWrite || (t !== addNote && t.tagName !== 'I')) { return; }
+		const line = t.closest('.ch-ln');
+		if (line instanceof HTMLElement && line.dataset.n) { openNote(line); }
+	}
+
+	/** Comments on the line the text selection is in, or else the first change in view. */
+	function commentHere() {
+		const at = window.getSelection()?.anchorNode;
+		const picked = at && slot.code.contains(at) ? (at instanceof HTMLElement ? at : at.parentElement)?.closest('.ch-ln') : null;
+		const top = slot.code.getBoundingClientRect().top;
+		const lines = Array.from(slot.code.querySelectorAll('.ch-ln[data-n]'));
+		const visible = lines.filter(l => l.getBoundingClientRect().bottom > top + 4);
+		const line = picked instanceof HTMLElement && picked.dataset.n ? picked : visible.find(l => l.matches('.ch-a, .ch-d')) || visible[0];
+		if (line instanceof HTMLElement) { openNote(line); }
+	}
+
+	/** Opens the box for a comment under a line. @param {HTMLElement} line */
+	function openNote(line) {
+		slot.code.querySelector('.ch-comment-edit')?.remove();
+		addNote.remove();
+		writing = true;
+		const edit = el('div', 'ch-comment ch-comment-edit');
+		const box = document.createElement('textarea');
+		box.className = 'ch-msg';
+		box.rows = 2;
+		box.placeholder = 'What should change here?';
+		box.setAttribute('aria-label', `Comment on ${line.dataset.file} line ${line.dataset.n}`);
+		const close = () => {
+			writing = false;
+			edit.remove();
+			slot.code.focus({ preventScroll: true });
+			void loadView();
+		};
+		const save = () => {
+			const text = box.value.trim();
+			if (text) {
+				const c = { path: String(line.dataset.file), line: Number(line.dataset.n), old: line.dataset.old === '1', text };
+				comments.set(folderKey(), [...notesHere(), c]);
+				edit.before(noteCard(c));
+				renderNotes();
+			}
+			close();
+		};
+		box.addEventListener('keydown', e => {
+			if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+			if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); save(); }
+		});
+		const acts = el('div', 'ch-actions');
+		acts.append(el('span', 'ch-spacer'), button('Cancel', '', close), button('Add comment', 'btn-primary', save));
+		edit.append(box, acts);
+		let after = line;
+		while (after.nextElementSibling instanceof HTMLElement && after.nextElementSibling.classList.contains('ch-comment')) { after = after.nextElementSibling; }
+		after.after(edit);
+		edit.scrollIntoView({ block: 'nearest' });
+		box.focus({ preventScroll: true });
+	}
+
+	/** The bar that hands the collected comments to the chat. */
+	function renderNotes() {
+		const list = st && st.isRepo ? notesHere() : [];
+		slot.notes.classList.toggle('hidden', !list.length);
+		slot.notes.textContent = '';
+		if (!list.length) { return; }
+		slot.notes.append(
+			el('span', 'ch-info', `${list.length} comment${list.length === 1 ? '' : 's'}`), el('span', 'ch-spacer'),
+			button('Clear', 'ch-link', () => { comments.delete(folderKey()); clearNotes(); }),
+			button('Add to message', 'btn-primary', () => {
+				const lines = [...list].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : a.line - b.line)
+					.map(c => `- ${chatPath(c.path)}:${c.line}${c.old ? ' (removed line)' : ''}: ${c.text.replace(/\s*\n\s*/g, ' ')}`);
+				comments.delete(folderKey());
+				clearNotes();
+				compose(`Please address these review comments:\n${lines.join('\n')}`);
+			}));
+	}
+
+	/** Takes the comments off the pane once they are cleared or handed over. */
+	function clearNotes() {
+		for (const card of slot.code.querySelectorAll('.ch-comment:not(.ch-comment-edit)')) { card.remove(); }
+		renderNotes();
+	}
+
+	/** A repository path as the chat's agent knows it: relative to the opened folder. @param {string} p */
+	function chatPath(p) { return st && st.prefix && p.startsWith(st.prefix + '/') ? p.slice(st.prefix.length + 1) : p; }
+
+	/** Puts text into the chat's message box for the user to read, finish and send. @param {string} text */
+	function compose(text) { window.dispatchEvent(new CustomEvent('changes-compose', { detail: { text } })); }
+
 	// ------------------------------------------------------------------ files tab
 
 	async function loadTree() {
+		const folder = folderKey();
 		const res = await git('files');
-		tree = res.ok ? res.value : { files: [], truncated: false };
-		if (tab === 'files') { render(); }
+		if (folder !== folderKey()) { return; }
+		treeStale = false;
+		const next = res.ok ? res.value : { files: [], truncated: false };
+		const same = !!tree && JSON.stringify(tree) === JSON.stringify(next);
+		tree = next;
+		if (treeSel && res.ok && !tree.files.includes(treeSel) && !tree.truncated) { treeSel = ''; lastView = null; drawSeq++; slot.code.textContent = ''; }
+		if (tab !== 'files' || !viewShowing) { return; }
+		if (!same) {
+			const top = slot.list.scrollTop;
+			render();
+			slot.list.scrollTop = top;
+		}
+		if (treeSel) { void readTreeFile(treeSel); }
 	}
 
 	function renderTree() {
@@ -719,26 +1023,65 @@
 		treeSel = path;
 		renderTree();
 		renderFileHead();
+		await readTreeFile(path);
+	}
+
+	/** Shows a file's text, leaving the pane alone when it already shows exactly that. @param {string} path */
+	async function readTreeFile(path) {
 		const token = ++viewToken;
 		const res = await git('file', path);
 		if (token !== viewToken || tab !== 'files') { return; }
-		const id = ++drawSeq;
-		lastView = null;
-		slot.code.textContent = '';
-		if (!res.ok) { slot.code.append(el('div', 'ch-empty', res.error)); return; }
-		drawText(slot.code, id, res.value);
+		const key = JSON.stringify(['tree', path]);
+		if (!res.ok) { show(key, 'err:' + res.error, p => p.append(el('div', 'ch-empty', res.error))); return; }
+		show(key, JSON.stringify(res.value), (p, id) => drawText(p, id, res.value, path));
 	}
 
 	// ------------------------------------------------------------------ git bar
 
-	/** What a running operation shows in the git bar. */
+	const OPERATIONS = { merge: 'Merge', rebase: 'Rebase', 'cherry-pick': 'Cherry-pick', revert: 'Revert' };
+
+	/** When the running operation began, so a long one can say how long it has been going. */
+	let busySince = 0;
+	/** @type {any} */
+	let busyTimer = 0;
+
+	/** Marks an operation as running, or (with '') as over. @param {string} op @param {string} [note] */
+	function setBusyOp(op, note) {
+		busy = op;
+		busyNote = note || '';
+		clearInterval(busyTimer);
+		if (!op) { return; }
+		busySince = Date.now();
+		busyTimer = setInterval(() => {
+			const at = slot.gitBottom.querySelector('.ch-info');
+			if (at) { at.textContent = busyText(); }
+		}, 1000);
+	}
+
+	/** The running operation in words, with its age once it is worth saying. */
 	function busyText() {
+		const s = Math.floor((Date.now() - busySince) / 1000);
+		return busyWords() + (s < 5 ? '' : s < 60 ? ` ${s} s` : ` ${Math.floor(s / 60)} min ${s % 60} s`);
+	}
+
+	/** What a running operation shows in the git bar. */
+	function busyWords() {
 		if (busyNote) { return busyNote; }
-		const labels = { commit: 'Committing…', push: 'Pushing…', pull: 'Pulling…', stash: 'Stashing…', stashApply: 'Applying stash…', stashPop: 'Restoring stash…', stashDrop: 'Dropping stash…', discard: 'Discarding…', stage: 'Staging…', unstage: 'Unstaging…', stageHunk: 'Updating hunk…', undoCommit: 'Undoing commit…', abortMerge: 'Aborting merge…' };
+		const labels = { commit: 'Committing…', push: 'Pushing…', pull: 'Pulling…', stash: 'Stashing…', stashApply: 'Applying stash…', stashPop: 'Restoring stash…', stashDrop: 'Dropping stash…', discard: 'Discarding…', stage: 'Staging…', unstage: 'Unstaging…', stageHunk: 'Updating hunk…', undoCommit: 'Undoing commit…', abort: 'Aborting…', continue: 'Continuing…', fetch: 'Asking the remote…', resolve: 'Resolving…', mergeBack: 'Merging into the project…' };
 		return labels[busy] || 'Working…';
 	}
 
+	/** Draws the git bar, keeping keyboard focus on the control it was on. */
 	function renderGit() {
+		const a = document.activeElement;
+		const act = a instanceof HTMLElement && slot.git.contains(a) ? a.dataset.act || '' : '';
+		drawGit();
+		if (!act || slot.git.contains(document.activeElement)) { return; }
+		const again = Array.from(slot.git.querySelectorAll('[data-act]')).find(n => n instanceof HTMLElement && n.dataset.act === act);
+		if (again instanceof HTMLElement) { again.focus({ preventScroll: true }); }
+	}
+
+	function drawGit() {
 		const top = slot.gitTop;
 		const bot = slot.gitBottom;
 		const box = slot.msg;
@@ -752,8 +1095,11 @@
 			top.append(note('warn', 'Read-only', 'This folder is not trusted. You can view diffs only.'));
 			return;
 		}
-		if (st.merging) {
-			top.append(note('warn', 'Merge in progress', hasConflict ? 'Commit is disabled until the conflicts are resolved.' : 'Commit to finish the merge.'));
+		if (st.operation) {
+			const name = OPERATIONS[st.operation];
+			top.append(note('warn', `${name} in progress`, hasConflict ? 'Resolve each file under Conflicts to go on.' : st.merging ? 'Commit to finish the merge.' : `Continue to finish the ${name.toLowerCase()}.`));
+		} else if (hasConflict) {
+			top.append(note('warn', 'Conflicts to resolve', 'Nothing can be committed until each file under Conflicts is resolved.'));
 		}
 		if (banner) {
 			const n = note(banner.level, banner.text, banner.detail);
@@ -776,15 +1122,17 @@
 			dlg.append(kv);
 			const row2 = el('div', 'ch-actions');
 			const cancel = button('Cancel', '', () => { confirm = null; renderGit(); });
-			row2.append(el('span', 'ch-spacer'), cancel, button(ask.label, ask.danger ? 'ch-danger' : 'btn-primary', () => { confirm = null; ask.run(); }));
+			row2.append(el('span', 'ch-spacer'), cancel);
+			if (ask.extra) { const more = ask.extra; row2.append(button(more.label, '', () => { confirm = null; more.run(); })); }
+			row2.append(button(ask.label, ask.danger ? 'ch-danger' : 'btn-primary', () => { confirm = null; ask.run(); }));
 			dlg.append(row2);
 			dlg.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); confirm = null; renderGit(); } });
 			top.append(dlg);
-			if (!ask.focused) { ask.focused = true; cancel.focus(); }
+			if (!ask.focused) { ask.focused = true; cancel.focus({ preventScroll: true }); }
 			return;
 		}
 
-		const showBox = !!(stagedCount || message || drafting);
+		const showBox = !!(stagedCount || message || drafting || st.merging);
 		box.classList.toggle('hidden', !showBox);
 		if (showBox) {
 			box.disabled = drafting;
@@ -797,10 +1145,10 @@
 		const infoEl = el('span', 'ch-info', info);
 		if (busy) { infoEl.setAttribute('role', 'status'); }
 		acts.append(infoEl);
-		if (busy === 'push' || busy === 'pull') {
+		if (CANCELLABLE.has(busy)) {
 			acts.append(button('Cancel', 'ch-link', () => { void git('cancelDraft'); }));
 		}
-		if (!drafting && st.files.length && !st.merging) {
+		if (!drafting && st.files.length && !st.operation && !hasConflict) {
 			const stashBtn = button('Stash', 'ch-link', () => void act('stash', []), running || !!busy);
 			if (running) { stashBtn.title = 'Wait for the run to finish'; }
 			acts.append(stashBtn);
@@ -813,9 +1161,9 @@
 		}
 		commitBtn = button(stagedCount ? `Commit ${stagedCount}` : 'Commit', stagedCount || !st.unpushed.length ? 'btn-primary' : '', () => void doCommit());
 		commitBtn.disabled = !canCommit();
-		if (st.files.length) { acts.append(commitBtn); }
-		if (!st.merging) {
-			if (!st.upstream && st.branch) {
+		if ((st.files.length || st.merging) && (!st.operation || st.merging)) { acts.append(commitBtn); }
+		if (!st.operation) {
+			if ((!st.upstream || st.tracksOther) && st.branch) {
 				acts.append(button('Publish branch', stagedCount ? '' : 'btn-primary', () => askPush(), !!busy));
 			} else if (st.unpushed.length) {
 				acts.append(button(`Push ${st.unpushed.length}`, stagedCount ? '' : 'btn-primary', () => askPush(), !!busy));
@@ -823,13 +1171,19 @@
 		}
 		bot.append(acts);
 
-		const canPr = !!st.upstream && !st.unpushed.length && !!st.branch && !/^(main|master)$/.test(st.branch);
-		if (st.canUndoCommit || st.merging || st.behind || canPr) {
+		const canPr = !!st.upstream && !st.tracksOther && !st.unpushed.length && !!st.branch && !/^(main|master)$/.test(st.branch);
+		if (st.canUndoCommit || st.operation || st.behind || canPr || st.worktree) {
 			const p = el('div', 'ch-actions');
 			if (st.canUndoCommit) { p.append(button('Undo commit', '', () => void act('undoCommit', []), !!busy)); }
-			if (st.merging) { p.append(button('Abort merge', 'ch-danger', () => void act('abortMerge', []), !!busy)); }
+			if (st.operation) { p.append(button(`Abort ${OPERATIONS[st.operation].toLowerCase()}`, 'ch-danger', () => askAbort(), !!busy)); }
 			p.append(el('span', 'ch-spacer'));
-			if (st.behind) { p.append(button('Pull', '', () => void act('pull', []), !!busy)); }
+			if (st.behind && !st.operation) { p.append(button('Pull', '', () => void act('pull', []), !!busy)); }
+			if (st.operation && !st.merging) { p.append(button('Continue', 'btn-primary', () => void act('continue', []), !!busy || hasConflict)); }
+			if (st.worktree && !st.operation) {
+				const m = button('Merge into project', '', () => void askMergeBack(), !!busy || running);
+				m.title = running ? 'Wait for the run to finish' : 'Merge this chat\'s branch into the branch your project folder is on';
+				p.append(m);
+			}
 			if (canPr) { p.append(button('Open pull request', '', () => void openPR())); }
 			bot.append(p);
 		}
@@ -846,14 +1200,18 @@
 		}, shown.level === 'err' || shown.action ? 15000 : 6000);
 	}
 
+	/** Where a push goes: the branch's upstream, or, when it has none of its own, where publishing would create it. */
+	function pushTarget() { return st.upstream && !st.tracksOther ? st.upstream : st.pushTarget || (st.branch ? 'origin/' + st.branch : 'origin'); }
+
 	/** Asks before a push or publish; the dialog names the target and says force is never used. */
 	function askPush() {
-		const target = st.upstream || (st.branch ? 'origin/' + st.branch : '');
+		const publish = !st.upstream || st.tracksOther;
+		const target = pushTarget();
 		confirm = {
 			kind: 'push',
-			title: 'Push to origin?',
+			title: publish ? 'Publish this branch?' : `Push to ${target.split('/')[0]}?`,
 			rows: [['To', target], ['Sends', `${st.unpushed.length} commit${st.unpushed.length === 1 ? '' : 's'}`], ['Force', 'never']],
-			label: st.upstream ? 'Confirm push' : 'Confirm publish',
+			label: publish ? 'Confirm publish' : 'Confirm push',
 			run: () => void doPush(),
 		};
 		renderGit();
@@ -869,6 +1227,90 @@
 			label: 'Discard',
 			danger: true,
 			run: () => void act('discard', [names]),
+		};
+		renderGit();
+	}
+
+	/** Asks before a merge or rebase is given up, because the conflicts resolved so far go with it. */
+	function askAbort() {
+		const name = OPERATIONS[st.operation].toLowerCase();
+		confirm = {
+			kind: 'abort',
+			title: `Abort the ${name}?`,
+			rows: [['Effect', `back to where you were before the ${name}`], ['Lost', 'conflicts you resolved since it started']],
+			label: `Abort ${name}`,
+			danger: true,
+			run: () => void act('abort', []),
+		};
+		renderGit();
+	}
+
+	/** Asks before one side of a conflict replaces the file. @param {string} file @param {string} side */
+	function askSide(file, side) {
+		confirm = {
+			kind: 'side',
+			title: side === 'ours' ? 'Use the current version?' : 'Use the incoming version?',
+			rows: [['File', file], ['Effect', `the whole file becomes the ${side === 'ours' ? 'current' : 'incoming'} version`], ['Lost', 'the other version, and edits made to this file while resolving']],
+			label: side === 'ours' ? 'Use current' : 'Use incoming',
+			danger: true,
+			run: () => void act('resolve', [file, side]),
+		};
+		renderGit();
+	}
+
+	/** Accepts a conflicted file as it is; asks once more when git's markers are still in it. @param {string} file @param {boolean} force */
+	async function markResolved(file, force) {
+		const res = await act('resolve', [file, 'mark', force], true);
+		if (!res || res.ok || res.kind !== 'markers') { return; }
+		confirm = {
+			kind: 'side',
+			title: 'Conflict markers are still in this file',
+			rows: [['File', file], ['Found', 'lines starting with <<<<<<< and >>>>>>>']],
+			label: 'Mark resolved anyway',
+			danger: true,
+			run: () => void markResolved(file, true),
+		};
+		renderGit();
+	}
+
+	/** Writes the message that asks the agent to resolve every conflict; the user sends it. */
+	function askAgent() {
+		const files = st.files.filter(f => f.conflict).map(f => '- ' + chatPath(f.path));
+		const what = st.operation ? `The ${OPERATIONS[st.operation].toLowerCase()} stopped on conflicts` : 'There are conflicts';
+		compose(`${what} in:\n${files.join('\n')}\n\nResolve them: read both sides, keep what each was for, remove the conflict markers, and tell me what you chose. Do not commit.`);
+	}
+
+	/** Shows what merging this worktree chat's branch would bring into the project, and asks. */
+	async function askMergeBack() {
+		const folder = folderKey();
+		const res = await git('mergeInfo');
+		if (folder !== folderKey()) { return; }
+		const info = res.value;
+		if (!res.ok) { banner = failure(res); }
+		else if (info.dirty) { banner = { level: 'warn', text: 'Commit this chat\'s changes first', detail: 'Only commits can be merged into the project.' }; }
+		else if (!info.commits.length) { banner = { level: 'inf', text: `${info.into} already has everything from this chat.` }; }
+		else {
+			banner = null;
+			confirm = {
+				kind: 'merge',
+				title: `Merge into ${info.into}?`,
+				rows: [['From', info.branch], ['Into', `${info.into}, in your project folder`], ['Brings', `${info.commits.length} commit${info.commits.length === 1 ? '' : 's'}: ${info.commits.slice(0, 3).map(c => c.subject).join('; ')}${info.commits.length > 3 ? '…' : ''}`], ['On conflict', 'taken back, nothing changes']],
+				label: 'Merge',
+				run: () => void act('mergeBack', [info.into]),
+			};
+		}
+		renderGit();
+	}
+
+	/** Both sides have commits: git needs to know how to join them. */
+	function askPullHow() {
+		confirm = {
+			kind: 'pull',
+			title: 'Both sides have new commits',
+			rows: [['Merge', 'joins them with a merge commit'], ['Rebase', 'puts your commits on top of theirs, which rewrites yours']],
+			label: 'Merge',
+			extra: { label: 'Rebase', run: () => void act('pull', ['rebase']) },
+			run: () => void act('pull', ['merge']),
 		};
 		renderGit();
 	}
@@ -900,7 +1342,7 @@
 	function canCommit() {
 		if (!st || busy || drafting) { return false; }
 		if (st.files.some(f => f.conflict)) { return false; }
-		const staged = st.stagedTotal !== undefined ? st.stagedTotal > 0 : st.files.some(f => f.staged);
+		const staged = st.merging || (st.stagedTotal !== undefined ? st.stagedTotal > 0 : st.files.some(f => f.staged));
 		return staged && message.trim().length > 0;
 	}
 
@@ -915,35 +1357,59 @@
 
 	// ------------------------------------------------------------------ actions
 
-	/** Runs a stage/unstage-style call, then re-reads the repository. @param {string} op @param {any[]} args */
-	async function act(op, args) {
-		if (busy) { return; }
-		busy = op;
-		busyNote = '';
+	/** A failed call as a banner: its first line, then a few more. @param {any} res */
+	function failure(res) {
+		if (res.error === 'Cancelled.') { return { level: 'inf', text: 'Cancelled.' }; }
+		const lines = String(res.error).split('\n');
+		return { level: 'err', text: lines[0], detail: lines.slice(1, 9).join('\n').trim() };
+	}
+
+	/** What a finished call says. @param {string} op @param {any} value */
+	function success(op, value) {
+		const said = { undoCommit: 'Commit undone; its changes are staged again.', pull: 'Pulled the latest commits.', stash: 'Stashed your changes. Find them under Stashes.', stashApply: 'Stash applied. It is still on the list.', stashPop: 'Stash applied and removed from the list.', stashDrop: 'Stash dropped.', discard: 'Changes discarded.', abort: 'Aborted. You are back where you were.', continue: 'Done.' };
+		if (op === 'mergeBack') { return { level: 'ok', text: `Merged ${value.commits} commit${value.commits === 1 ? '' : 's'} into ${value.into}.` }; }
+		if (op === 'fetch') { return { level: 'inf', text: st && st.behind ? `${st.behind} new commit${st.behind === 1 ? '' : 's'} to pull.` : 'No new commits.' }; }
+		return said[op] ? { level: 'ok', text: said[op] } : null;
+	}
+
+	/**
+	 * Runs a git call, then re-reads the repository. The answer is returned; with `quiet` a failure is
+	 * the caller's to show.
+	 * @param {string} op @param {any[]} args @param {boolean} [quiet]
+	 */
+	async function act(op, args, quiet) {
+		if (busy) { return undefined; }
+		const folder = folderKey();
+		setBusyOp(op);
 		banner = null;
-		if (st && st.isRepo && tab === 'changes') { renderGit(); }
+		if (st && st.isRepo && tab === 'changes') { renderGit(); renderTabs(); }
 		const res = await git(op, ...args);
-		busy = '';
-		if (!res.ok && res.error === 'Cancelled.') { banner = { level: 'inf', text: 'Cancelled.' }; }
-		else if (!res.ok) { banner = { level: 'err', text: res.error.split('\n')[0], detail: res.error.split('\n').slice(1, 6).join('\n') }; }
-		else if (op === 'undoCommit') { banner = { level: 'ok', text: 'Commit undone; its changes are staged again.' }; }
-		else if (op === 'pull') { banner = { level: 'ok', text: 'Pulled the latest commits.' }; }
-		else if (op === 'stash') { banner = { level: 'ok', text: 'Stashed your changes. Find them under Stashes.' }; }
-		else if (op === 'stashApply') { banner = { level: 'ok', text: 'Stash applied. It is still on the list.' }; }
-		else if (op === 'stashPop') { banner = { level: 'ok', text: 'Stash applied and removed from the list.' }; stashSel = ''; stashSha = ''; }
-		else if (op === 'stashDrop') { banner = { level: 'ok', text: 'Stash dropped.' }; stashSel = ''; stashSha = ''; }
-		else if (op === 'discard') { banner = { level: 'ok', text: 'Changes discarded.' }; }
+		setBusyOp('');
+		if (op === 'fetch') { fetchTried.set(folder, Date.now()); }
+		if (res.ok && (op === 'stashPop' || op === 'stashDrop')) { stashSel = ''; stashSha = ''; }
+		if (res.ok && op === 'undoCommit' && res.value && !message.trim() && folder === folderKey()) { message = res.value.message; }
 		await refresh();
-		if (!viewShowing) { return; }
-		render();
+		const next = res.ok ? success(op, res.value) : quiet && res.kind !== 'moved' ? null : failure(res);
+		// The answer belongs to the folder it was asked for; if another chat is in front now, say so.
+		banner = next && folder !== folderKey() && res.kind !== 'moved' ? Object.assign(next, { text: 'In the other chat\'s folder: ' + next.text }) : next;
+		if (res.kind === 'diverged' && folder === folderKey()) { banner = null; askPullHow(); }
+		if (viewShowing) { render(); }
+		return res;
 	}
 
 	async function draft() {
+		const folder = folderKey();
 		drafting = true;
 		banner = null;
 		renderGit();
 		const res = await git('draft');
 		drafting = false;
+		if (folder !== folderKey()) {
+			// Another chat's folder is on screen now: the message waits with the one it describes.
+			if (res.ok) { drafts.set(folder, String(res.value)); }
+			if (viewShowing && st && st.isRepo && tab === 'changes') { renderGit(); }
+			return;
+		}
 		if (res.ok) { message = String(res.value); banner = { level: 'inf', text: 'Message written from the staged diff. Edit it before committing if you like.' }; }
 		else if (res.error !== 'Cancelled.') { banner = { level: 'err', text: res.error }; }
 		renderGit();
@@ -951,50 +1417,55 @@
 
 	async function doCommit() {
 		if (!canCommit()) { return; }
-		busy = 'commit';
-		busyNote = '';
+		const folder = folderKey();
+		setBusyOp('commit');
 		banner = null;
 		renderGit();
 		const res = await git('commit', message);
-		busy = '';
+		setBusyOp('');
+		/** @type {any} */
+		let next;
 		if (res.ok) {
-			message = '';
-			banner = { level: 'ok', text: 'Committed ' + res.value.hash };
+			if (folder === folderKey()) { message = ''; } else { drafts.delete(folder); }
+			next = { level: 'ok', text: 'Committed ' + res.value.hash };
 		} else if (res.kind === 'identity') {
-			banner = { level: 'err', text: 'Git needs your name and email', detail: 'Run git config user.name and git config user.email once, then commit.' };
+			next = { level: 'err', text: 'Git needs your name and email', detail: 'Run git config user.name and git config user.email once, then commit.' };
 		} else if (res.kind === 'hook') {
-			banner = { level: 'err', text: 'Commit blocked by a git hook', detail: res.error.split('\n').slice(0, 8).join('\n') };
+			next = { level: 'err', text: 'Commit blocked by a git hook', detail: res.error.split('\n').slice(-12).join('\n') };
 		} else {
-			banner = { level: 'err', text: res.error.split('\n')[0], detail: res.error.split('\n').slice(1, 8).join('\n') };
+			next = failure(res);
 		}
 		await refresh();
-		render();
+		banner = next;
+		if (viewShowing) { render(); }
 	}
 
 	async function doPush() {
-		const publish = !st.upstream;
-		busy = 'push';
-		busyNote = (publish ? 'Publishing ' : 'Pushing to ') + (st.upstream || (st.branch ? 'origin/' + st.branch : 'origin')) + '…';
+		const publish = !st.upstream || !!st.tracksOther;
+		const target = pushTarget();
+		setBusyOp('push', (publish ? 'Publishing ' : 'Pushing to ') + target + '…');
 		banner = null;
 		confirm = null;
 		renderGit();
 		const res = await git('push', publish);
-		busy = '';
-		busyNote = '';
+		setBusyOp('');
+		/** @type {any} */
+		let next;
 		if (res.ok) {
-			banner = { level: 'ok', text: 'Pushed to ' + res.value.target };
-			if (st.branch && !/^(main|master)$/.test(st.branch)) { banner.action = { label: 'Open pull request', run: () => void openPR() }; }
+			next = { level: 'ok', text: 'Pushed to ' + res.value.target };
+			if (st && st.branch && !/^(main|master)$/.test(st.branch)) { next.action = { label: 'Open pull request', run: () => void openPR() }; }
 		} else if (res.error === 'Cancelled.') {
-			banner = { level: 'inf', text: 'Push cancelled.' };
+			next = { level: 'inf', text: 'Push cancelled.' };
 		} else if (res.kind === 'rejected') {
-			banner = { level: 'err', text: 'Push rejected', detail: 'The remote has commits you do not have. Pull first, then push again. Stormcoder never force pushes.' };
+			next = { level: 'err', text: 'Push rejected', detail: 'The remote has commits you do not have. Pull first, then push again. Stormcoder never force pushes.', action: { label: 'Pull', run: () => void act('pull', []) } };
 		} else if (res.kind === 'hook') {
-			banner = { level: 'err', text: 'Push blocked by a git hook', detail: res.error.split('\n').slice(0, 8).join('\n') };
+			next = { level: 'err', text: 'Push blocked by a git hook', detail: res.error.split('\n').slice(-12).join('\n') };
 		} else {
-			banner = { level: 'err', text: res.error.split('\n')[0], detail: res.error.split('\n').slice(1, 8).join('\n') };
+			next = failure(res);
 		}
 		await refresh();
-		render();
+		banner = next;
+		if (viewShowing) { render(); }
 	}
 
 	// ------------------------------------------------------------------ public
@@ -1006,7 +1477,14 @@
 		/** Called when the view is shown or hidden; `files` are paths to select first. */
 		show(files) {
 			viewShowing = true;
-			if (Array.isArray(files)) { for (const f of files) { agentFiles.add(String(f).replace(/ \(new\)$/, '')); } }
+			drawn = '';
+			if (Array.isArray(files)) {
+				const names = cleanNames(files);
+				agentFiles.set(chatId, new Set([...(agentFiles.get(chatId) || []), ...names]));
+				// "Review changes" under a run: show that run's files.
+				runFiles.set(chatId, new Set(names));
+				scope = 'run';
+			}
 			void refresh().then(() => {
 				if (Array.isArray(files) && st && st.isRepo) {
 					const first = files.map(f => agentKey(String(f).replace(/ \(new\)$/, ''))).find(p => st.files.some(f => f.path === p));
@@ -1020,15 +1498,29 @@
 			});
 			render();
 		},
-		hide() { viewShowing = false; },
+		/** The view is no longer on screen; a question left open must not be waiting when it returns. */
+		hide() { viewShowing = false; confirm = null; },
+		/** Another chat is in front. It may work in another folder, so what was asked is dropped and the folder read again. @param {string} id */
+		setChat(id) {
+			if (id === chatId) { return; }
+			chatId = id;
+			confirm = null;
+			scope = 'all';
+			drawn = '';
+			if (viewShowing && st && st.isRepo) { render(); }
+			void refresh();
+		},
 		setRunning(value) { if (running !== value) { running = value; if (viewShowing && st && st.isRepo) { renderHead(); renderGit(); } } },
 		setDocked(value) { docked = value; if (viewShowing) { renderTabs(); } },
 		setTrusted(value) { if (trusted !== value) { trusted = value; if (viewShowing) { render(); } } },
-		/** Remembers which files the agent touched so rows can say so. */
-		noteAgentFiles(files) {
-			for (const f of files || []) { agentFiles.add(String(f).replace(/ \(new\)$/, '')); }
+		/** Remembers which files a chat's agent touched in a run, so rows can say so and "This run" can list them. An empty list means the run was undone. @param {string[]} files @param {string} [id] */
+		noteAgentFiles(files, id) {
+			const key = id || chatId;
+			const names = cleanNames(files || []);
+			agentFiles.set(key, new Set([...(agentFiles.get(key) || []), ...names]));
+			runFiles.set(key, new Set(names));
 			if (viewShowing) { render(); }
 		},
-		forget() { refreshSeq++; drawSeq++; lastView = null; tree = null; st = null; sel = null; message = ''; banner = null; stashSel = ''; stashSha = ''; agentFiles.clear(); },
+		forget() { refreshSeq++; drawSeq++; lastView = null; tree = null; st = null; sel = null; message = ''; banner = null; confirm = null; writing = false; scope = 'all'; treeSel = ''; drawn = ''; stashSel = ''; stashSha = ''; agentFiles.clear(); runFiles.clear(); drafts.clear(); comments.clear(); },
 	};
 }());

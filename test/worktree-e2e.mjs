@@ -101,6 +101,92 @@ try {
 	assert.equal(fs.readFileSync(path.join(project, 'outside.txt'), 'utf8'), 'written by the agent: outside.txt\n');
 	assert.equal(fs.existsSync(path.join(worktree, 'outside.txt')), false);
 
+	// 5b. The Changes view docked beside the chat: a Discard asked for one chat's folder is dropped
+	// when another chat comes to the front, and neither folder loses anything.
+	await page.click('[data-view=changes]');
+	await changes.getByRole('button', { name: 'Dock beside chat' }).click();
+	await chat.locator('.chat-tab:has(.tab-wt)').click();
+	const kept = changes.locator('.ch-row', { hasText: 'kept.txt' });
+	await kept.waitFor({ timeout: 10000 });
+	await kept.click();
+	await changes.locator('.ch-pane-head').getByRole('button', { name: 'Discard' }).click();
+	await changes.locator('.ch-confirm').waitFor();
+	await chat.locator('.chat-tab').first().click();
+	await changes.locator('.ch-confirm').waitFor({ state: 'detached', timeout: 10000 });
+	await changes.locator('.ch-row', { hasText: 'outside.txt' }).waitFor({ timeout: 10000 });
+	assert.equal(await kept.count(), 0, 'the list is the project\'s now');
+	assert.ok(fs.existsSync(path.join(worktree, 'kept.txt')) && fs.existsSync(path.join(project, 'outside.txt')));
+	// The same click a moment too early (the view still shows the old folder) is refused by the host.
+	const refused = await page.evaluate(folder => window.stormcoder.command('git.discard', { folder }, ['outside.txt', 'kept.txt']), worktree);
+	assert.deepEqual([refused.ok, refused.kind], [false, 'moved']);
+	assert.ok(fs.existsSync(path.join(worktree, 'kept.txt')) && fs.existsSync(path.join(project, 'outside.txt')));
+	// A comment on a line goes into the message box, with the file and line, and is not sent.
+	await changes.locator('.ch-row', { hasText: 'outside.txt' }).click();
+	await changes.locator('.ch-ln', { hasText: 'written by the agent' }).locator('i').last().click();
+	await changes.getByRole('textbox', { name: 'Comment on outside.txt line 1' }).fill('Say who wrote it');
+	await changes.getByRole('button', { name: 'Add comment' }).click();
+	await changes.locator('.ch-comment', { hasText: 'Say who wrote it' }).waitFor();
+	await changes.getByRole('button', { name: 'Add to message' }).click();
+	await page.waitForFunction(() => /outside\.txt:1: Say who wrote it/.test(document.querySelector('#view-chat').contentDocument.querySelector('#input').value), undefined, { timeout: 5000 });
+	assert.equal(await changes.locator('.ch-comment').count(), 0);
+	await chat.locator('#input').fill('');
+	// "This run" hides what the run did not touch.
+	fs.writeFileSync(path.join(project, 'by-hand.txt'), 'x\n');
+	await page.evaluate(() => window.StormChanges.refresh());
+	await changes.locator('.ch-row', { hasText: 'by-hand.txt' }).waitFor({ timeout: 10000 });
+	await changes.getByRole('button', { name: 'This run' }).click();
+	assert.equal(await changes.locator('.ch-row', { hasText: 'by-hand.txt' }).count(), 0);
+	assert.equal(await changes.locator('.ch-row', { hasText: 'outside.txt' }).count(), 1);
+	fs.rmSync(path.join(project, 'by-hand.txt'));
+
+	// 5c. A worktree chat's commits are merged into the project from the view, after a question.
+	await chat.locator('body').evaluate(() => { window.dispatchEvent(new CustomEvent('stormcoder-new-worktree-chat')); });
+	await chat.locator('.chat-tab:has(.tab-wt)').nth(1).waitFor({ timeout: 15000 });
+	const merging = worktreeDirs().find(d => d !== worktree);
+	fs.writeFileSync(path.join(merging, 'merged.txt'), 'from the chat\n');
+	await page.evaluate(() => window.StormChanges.refresh());
+	await changes.locator('.ch-row', { hasText: 'merged.txt' }).waitFor({ timeout: 10000 });
+	await changes.getByRole('button', { name: 'Merge into project' }).click();
+	await changes.getByText('Commit this chat\'s changes first').waitFor({ timeout: 10000 });
+	git(merging, 'add', '-A');
+	git(merging, 'commit', '-q', '-m', 'work to merge');
+	await page.evaluate(() => window.StormChanges.refresh());
+	await changes.getByText('Working tree clean').waitFor({ timeout: 10000 });
+	await changes.getByRole('button', { name: 'Merge into project' }).click();
+	await changes.locator('.ch-confirm', { hasText: 'work to merge' }).waitFor({ timeout: 10000 });
+	assert.equal(fs.existsSync(path.join(project, 'merged.txt')), false, 'nothing is merged before the answer');
+	await changes.locator('.ch-confirm').getByRole('button', { name: 'Merge', exact: true }).click();
+	await changes.getByText('Merged 1 commit into main').waitFor({ timeout: 15000 });
+	assert.equal(fs.readFileSync(path.join(project, 'merged.txt'), 'utf8'), 'from the chat\n');
+	await chat.locator('.chat-tab.active .tab-close').click();
+	for (let i = 0; i < 80 && fs.existsSync(merging); i++) { await new Promise(r => setTimeout(r, 100)); }
+	await chat.locator('.chat-tab').first().click();
+	// 5d. A conflict can be finished in the view: one side is taken after a question, then committed.
+	await changes.locator('.ch-row', { hasText: 'outside.txt' }).waitFor({ timeout: 10000 });
+	git(project, 'checkout', '-q', '-b', 'side');
+	fs.writeFileSync(path.join(project, 'README.md'), 'side\n');
+	git(project, 'commit', '-q', '-am', 'side');
+	git(project, 'checkout', '-q', 'main');
+	fs.writeFileSync(path.join(project, 'README.md'), 'main\n');
+	git(project, 'commit', '-q', '-am', 'main');
+	try { git(project, 'merge', 'side'); } catch { /* the conflict is the point */ }
+	await page.evaluate(() => window.StormChanges.refresh());
+	await changes.locator('.ch-row', { hasText: 'README.md' }).click();
+	await changes.locator('.ch-t', { hasText: 'side' }).waitFor({ timeout: 10000 });
+	await changes.getByRole('button', { name: 'Mark resolved' }).click();
+	await changes.getByText('Conflict markers are still in this file').waitFor({ timeout: 10000 });
+	await changes.getByRole('button', { name: 'Cancel' }).click();
+	await changes.getByRole('button', { name: 'Use incoming' }).click();
+	assert.match(fs.readFileSync(path.join(project, 'README.md'), 'utf8'), /<<<<<<</, 'nothing changes before the answer');
+	await changes.locator('.ch-confirm').getByRole('button', { name: 'Use incoming' }).click();
+	await changes.getByText('Commit to finish the merge.').waitFor({ timeout: 10000 });
+	assert.equal(fs.readFileSync(path.join(project, 'README.md'), 'utf8'), 'side\n');
+	await changes.getByRole('button', { name: /^Commit/ }).click();
+	await changes.getByText('Committed', { exact: false }).waitFor({ timeout: 15000 });
+	assert.equal(git(project, 'log', '-1', '--format=%s').trim(), "Merge branch 'side'", 'with the message git prepared');
+	await changes.getByRole('button', { name: 'Undock' }).click();
+	await page.click('[data-view=chat]');
+
 	// 6. Closing the worktree chat while it has uncommitted work asks first; cancelling keeps
 	// the chat, and confirming keeps the folder.
 	const wtTab = chat.locator('.chat-tab:has(.tab-wt)');

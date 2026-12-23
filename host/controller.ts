@@ -568,6 +568,7 @@ export class Controller {
 				{ base: folder, rel: path.join('.stormcoder', 'mcp.json') },
 				{ base: folder, rel: path.join('.openvs', 'mcp.json') },
 				{ base: folder, rel: path.join('.vscode', 'mcp.json') },
+				{ base: folder, rel: '.mcp.json' },
 				{ base: folder, rel: path.join('.stormcoder', 'skills'), prefix: true },
 				{ base: folder, rel: path.join('.openvs', 'skills'), prefix: true },
 			);
@@ -583,11 +584,6 @@ export class Controller {
 		});
 	}
 
-	/**
-	 * The Changes view's git calls. Reading needs an open folder; anything that changes the
-	 * repository needs a trusted one. Failures come back as `{ ok: false, kind, error }` so the
-	 * view can show git's own words and choose what to offer next.
-	 */
 	/**
 	 * The folder git calls apply to: the active chat's worktree when it has one, the project
 	 * otherwise. The engine names the folder, so it is checked here: only a directory inside
@@ -609,47 +605,86 @@ export class Controller {
 		return inside ? path.resolve(named) : project;
 	}
 
+	/** Git calls that change something, or that make git talk to a server: they need a trusted folder. */
+	private static readonly GIT_WRITES = new Set(['stage', 'unstage', 'stageHunk', 'discard', 'resolve', 'stash', 'stashApply', 'stashPop', 'stashDrop', 'commit', 'push', 'pull', 'fetch', 'undoCommit', 'abort', 'continue', 'mergeBack', 'draft']);
+	/** Git calls that are not about one folder's contents, so they carry no folder. */
+	private static readonly GIT_UNBOUND = new Set(['status', 'cancelDraft']);
+
+	/**
+	 * The Changes view's git calls. Reading needs an open folder; anything that changes the
+	 * repository needs a trusted one. Every call but `status` carries, as its first argument,
+	 * `{ folder }`: the folder the view was showing when the user pressed the button. It must
+	 * still be the active one, because switching chats can switch the folder underneath the view and
+	 * a Discard meant for one checkout must never land in another. Failures come back as
+	 * `{ ok: false, kind, error }` so the view can show git's own words and choose what to offer next.
+	 */
 	private async gitCall(op: string, args: unknown[]): Promise<{ ok: true; value: unknown } | { ok: false; error: string; kind: string }> {
 		const project = this.state.folder;
 		const trusted = !!project && this.state.trusted.includes(project);
 		const folder = project ? await this.gitFolder(project) : undefined;
 		const list = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : []);
 		try {
-			if (!folder) {
+			if (!project || !folder) {
 				throw new repo.GitError('Open a project folder first.', 'failed');
 			}
-			const writes = new Set(['stage', 'unstage', 'stageHunk', 'discard', 'stash', 'stashApply', 'stashPop', 'stashDrop', 'commit', 'push', 'pull', 'undoCommit', 'abortMerge', 'draft']);
-			if (writes.has(op) && !trusted) {
+			let rest = args;
+			if (!Controller.GIT_UNBOUND.has(op)) {
+				const target = args[0] as { folder?: unknown } | undefined;
+				if (typeof target !== 'object' || target === null || target.folder !== folder) {
+					throw new repo.GitError('You switched to a chat that works in another folder. Nothing was changed.', 'moved');
+				}
+				rest = args.slice(1);
+			}
+			if (Controller.GIT_WRITES.has(op) && !trusted) {
 				throw new repo.GitError('Trust this folder to change its git state.', 'failed');
 			}
-			let value: unknown;
-			switch (op) {
-				case 'status': value = await repo.status(folder); break;
-				case 'diff': value = await repo.diff(folder, String(args[0]), args[1] === 'staged' ? 'staged' : args[1] === 'untracked' ? 'untracked' : 'unstaged'); break;
-				case 'file': value = await repo.fileText(folder, String(args[0])); break;
-				case 'files': value = await repo.listFiles(folder); break;
-				case 'stage': await repo.stage(folder, list(args[0])); break;
-				case 'unstage': await repo.unstage(folder, list(args[0])); break;
-				case 'stageHunk': await repo.stageHunk(folder, String(args[0]), args[1] === 'staged' ? 'staged' : 'unstaged', Number(args[2]), String(args[3])); break;
-				case 'discard': await repo.discard(folder, list(args[0])); break;
-				case 'stash': await repo.stash(folder); break;
-				case 'stashShow': value = await repo.stashShow(folder, String(args[0])); break;
-				case 'stashApply': await repo.stashRestore(folder, String(args[0]), false); break;
-				case 'stashPop': await repo.stashRestore(folder, String(args[0]), true); break;
-				case 'stashDrop': await repo.stashDrop(folder, String(args[0])); break;
-				case 'prUrl': value = await repo.pullRequestUrl(folder); break;
-				case 'commit': value = await repo.commit(folder, String(args[0] ?? '')); break;
-				case 'push': value = await repo.push(folder, args[0] === true); break;
-				case 'pull': await repo.pull(folder); break;
-				case 'undoCommit': await repo.undoCommit(folder); break;
-				case 'abortMerge': await repo.abortMerge(folder); break;
-				case 'draft': value = await runCommand('stormcoder.git.draftMessage', folder); break;
-				case 'cancelDraft': await runCommand('stormcoder.git.cancelDraft'); break;
-				default: throw new repo.GitError(`Unknown git call: ${op}`, 'failed');
-			}
-			return { ok: true, value };
+			return { ok: true, value: await this.gitRun(op, rest, folder, project, list) };
 		} catch (err) {
 			return { ok: false, error: err instanceof Error ? err.message : String(err), kind: err instanceof repo.GitError ? err.kind : 'failed' };
+		}
+	}
+
+	/** Runs one git call that {@link gitCall} has let through, in `folder`. */
+	private async gitRun(op: string, args: unknown[], folder: string, project: string, list: (v: unknown) => string[]): Promise<unknown> {
+		switch (op) {
+			// `folder` identifies what is shown and comes back with every later call; `worktree` says it is a chat's own checkout.
+			case 'status': return { ...await repo.status(folder), folder, worktree: folder !== project };
+			case 'diff': return repo.diff(folder, String(args[0]), args[1] === 'staged' || args[1] === 'untracked' || args[1] === 'conflict' ? args[1] : 'unstaged', typeof args[2] === 'string' ? args[2] : undefined);
+			case 'file': return repo.fileText(folder, String(args[0]));
+			case 'files': return repo.listFiles(folder);
+			case 'stage': return repo.stage(folder, list(args[0]));
+			case 'unstage': return repo.unstage(folder, list(args[0]));
+			case 'stageHunk': return repo.stageHunk(folder, String(args[0]), args[1] === 'staged' ? 'staged' : 'unstaged', Number(args[2]), String(args[3]));
+			case 'discard': return repo.discard(folder, list(args[0]));
+			case 'resolve': {
+				if (args[1] !== 'mark' && args[1] !== 'ours' && args[1] !== 'theirs') {
+					throw new repo.GitError('Choose how to resolve the conflict.', 'failed');
+				}
+				return repo.resolveConflict(folder, String(args[0]), args[1], args[2] === true);
+			}
+			case 'stash': return repo.stash(folder);
+			case 'stashShow': return repo.stashShow(folder, String(args[0]));
+			case 'stashApply': return repo.stashRestore(folder, String(args[0]), false);
+			case 'stashPop': return repo.stashRestore(folder, String(args[0]), true);
+			case 'stashDrop': return repo.stashDrop(folder, String(args[0]));
+			case 'prUrl': return repo.pullRequestUrl(folder);
+			case 'commit': return repo.commit(folder, String(args[0] ?? ''));
+			case 'push': return repo.push(folder, args[0] === true);
+			case 'pull': return repo.pull(folder, args[0] === 'merge' || args[0] === 'rebase' ? args[0] : 'ff');
+			case 'fetch': return repo.fetchUpstream(folder, args[0] === true);
+			case 'undoCommit': return repo.undoCommit(folder);
+			case 'continue': return repo.continueOperation(folder);
+			case 'abort': return repo.abortOperation(folder);
+			case 'mergeInfo':
+			case 'mergeBack': {
+				if (folder === project) {
+					throw new repo.GitError('This chat works in the project folder itself, so there is nothing to merge.', 'nothing');
+				}
+				return op === 'mergeInfo' ? repo.worktreeMergeInfo(project, folder) : repo.mergeWorktree(project, folder, String(args[0] ?? ''));
+			}
+			case 'draft': return runCommand('stormcoder.git.draftMessage', folder);
+			case 'cancelDraft': return runCommand('stormcoder.git.cancelDraft');
+			default: throw new repo.GitError(`Unknown git call: ${op}`, 'failed');
 		}
 	}
 
@@ -707,7 +742,7 @@ export class Controller {
 				const text = String(args[1]);
 				const isSettings = path.resolve(file) === path.join(this.opts.userDataDir, 'settings.json');
 				// Settings are validated before they replace the file: a typo must not wipe every setting on reload.
-				if (isSettings || path.basename(file) === 'mcp.json') {
+				if (isSettings || /^\.?mcp\.json$/.test(path.basename(file))) {
 					let parsed: unknown;
 					try {
 						parsed = JSON.parse(stripBom(text));

@@ -11,6 +11,7 @@ import { RoleRouter } from './auto/router';
 import { ChatViewProvider, InlineKind } from './chatViewProvider';
 import { engineSelectedAtStart, readEngineSetting } from './engine/engineHost';
 import { cancelDraftCommitMessage, draftCommitMessage, generateCommitMessage } from './git/commitMessage';
+import { splitCommandLine } from './mcp/client';
 import { McpManager, isMissingFile, promptingConsent, rememberProjectConsent } from './mcp/manager';
 import { loadEnvFile } from './oauth';
 import { ProviderRegistry } from './providers/registry';
@@ -124,7 +125,7 @@ export function activate(context: vscode.ExtensionContext): void {
 				return;
 			}
 			mcp.reconnect();
-			await mcp.ensureStarted();
+			await mcp.prepare({ waitMs: 10_000 });
 			vscode.window.showInformationMessage(`MCP: ${mcp.getStatus().join('  ·  ')}`);
 		}),
 		vscode.commands.registerCommand('stormcoder.mcpStatus', async () => {
@@ -132,7 +133,7 @@ export function activate(context: vscode.ExtensionContext): void {
 				vscode.window.showInformationMessage(await engineMcpSummary(mcp));
 				return;
 			}
-			await mcp.ensureStarted();
+			await mcp.prepare({ waitMs: 10_000 });
 			vscode.window.showInformationMessage(`MCP: ${mcp.getStatus().join('  ·  ')}`);
 		}),
 		vscode.commands.registerCommand('stormcoder.selectSkill', () => selectSkill(viewProvider, context.extensionUri)),
@@ -534,14 +535,17 @@ async function mcpAdd(mcp: McpManager, workspaceState: vscode.Memento, engineAct
 	} else {
 		const commandLine = await vscode.window.showInputBox({
 			title: 'MCP server (2/2): launch command',
-			prompt: 'The stdio command to start the server (arguments separated by spaces)',
+			prompt: 'The stdio command to start the server (arguments separated by spaces; put quotes around one that contains spaces)',
 			placeHolder: 'e.g. npx -y @modelcontextprotocol/server-github',
 			ignoreFocusOut: true,
 		});
 		if (!commandLine?.trim()) {
 			return;
 		}
-		const [command, ...args] = commandLine.trim().split(/\s+/);
+		const [command, ...args] = splitCommandLine(commandLine);
+		if (!command) {
+			return;
+		}
 		entry = { command, ...(args.length ? { args } : {}) };
 	}
 
@@ -594,7 +598,7 @@ async function mcpAdd(mcp: McpManager, workspaceState: vscode.Memento, engineAct
 		return;
 	}
 	mcp.reconnect();
-	await mcp.ensureStarted();
+	await mcp.prepare({ waitMs: 10_000 });
 	vscode.window.showInformationMessage(`MCP: ${mcp.getStatus().join('  ·  ')}`);
 }
 
