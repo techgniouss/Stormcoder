@@ -1717,7 +1717,7 @@
 	/**
 	 * Folds what each finished run did, from the prompt to its answer, into one line ("Worked for
 	 * 2m 14s, 18 steps") that opens again, so the answer stands next to the question. Failed calls,
-	 * errors, pages and approvals still open stay in view below it. A run that ended without an
+	 * errors, notices of something that did not work, pages and approvals still open stay in view below it. A run that ended without an
 	 * answer is left as it is: there the work is all there is to read. So is everything when the
 	 * user asked to see every call (`toolCalls: all`).
 	 * @param {Session} s
@@ -1730,6 +1730,8 @@
 			&& !el.classList.contains('steering') && !el.classList.contains('agent-message');
 		const isAnswer = el => el.classList.contains('assistant') && !el.classList.contains('info')
 			&& !el.classList.contains('error') && !el.classList.contains('page');
+		// A step that is tried again is not news once the run has got past it.
+		const isTrouble = el => el.matches('.message.info') && /\b(?:could not|failed|unavailable|refused)\b/i.test(el.textContent || '') && !/retrying/i.test(el.textContent || '');
 		const flush = () => {
 			const els_ = segment;
 			segment = [];
@@ -1740,7 +1742,7 @@
 			if (answer < 1 || els_.slice(answer + 1).some(el => el.matches('.tool, .tool-group'))) { return; }
 			const work = els_.slice(0, answer);
 			const steps = work.reduce((n, el) => n + (el.classList.contains('tool') ? 1 : 0) + (el.classList.contains('tool-group') ? el.querySelectorAll(':scope > .tool-group-body > .tool').length : 0), 0);
-			const inside = work.filter(el => !el.matches('.tool-error, .message.error, .message.page, .prompt-open, .run-mark'));
+			const inside = work.filter(el => !el.matches('.tool-error, .message.error, .message.page, .prompt-open, .run-mark') && !isTrouble(el));
 			if (!steps || inside.length < 2) { return; }
 			const run = els_.map(el => runMarks.get(el)).find(ev => ev?.kind === 'run');
 			const failed = work.filter(el => el.classList.contains('tool-error'));

@@ -366,6 +366,7 @@ try {
 	// 15. The context meter: there after the first answer, quiet while there is room, opened and
 	//     closed from the keyboard, loud past 70%, and gone in a chat that has said nothing.
 	await page.setViewportSize({ width: 1280, height: 800 });
+	await chat.locator('.chat-tab', { hasText: 'cap the delay' }).click();
 	const meter = chat.locator('#contextMeter');
 	assert.match(await meter.getAttribute('aria-label'), /^Context \d+% full$/);
 	assert.equal(await meter.locator('.meter-label').textContent(), '', 'no figure while there is room');
@@ -377,8 +378,8 @@ try {
 	await page.keyboard.press('Escape');
 	assert.ok(!(await popover.isVisible()));
 	assert.equal(await chat.locator(':focus').getAttribute('id'), 'contextMeter', 'focus goes back to the ring');
-	await deliver({ type: 'contextUsage', usage: { used: 26_000, limit: 29_000, window: 64_000, model: 'm', parts: { instructions: 2_000, rules: 1_000, tools: 3_000, chat: 20_000 } } });
-	assert.equal(await meter.locator('.meter-label').textContent(), '90%');
+	await deliver({ type: 'contextUsage', sessionId: await chat.locator('.chat-tab.active').getAttribute('data-sid'), usage: { used: 26_000, limit: 29_000, window: 64_000, model: 'm', parts: { instructions: 2_000, rules: 1_000, tools: 3_000, chat: 20_000 } } });
+	await meter.getByText('90%', { exact: true }).waitFor();
 	await chat.locator('#tabs .new-tab, #tabs [title*="New chat"], #tabs [data-tip*="New chat"], #tabs [aria-label*="New chat"]').first().click();
 	await meter.waitFor({ state: 'hidden' });
 
