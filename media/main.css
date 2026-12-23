@@ -1047,6 +1047,9 @@ body.settings-window #settingsPanel {
 .tool.tool-error > details > .tool-head > .ui-icon, .tool.tool-error > details > .tool-head > .tool-result { color: var(--negative); }
 .tool.tool-edit { margin: 4px 0; border-color: var(--border); background: var(--surface); }
 .tool.tool-edit .tool-label { color: var(--text); }
+.tool-cmd { font-family: var(--mono); font-size: var(--fs-small); } /* taste-skill-ignore: a command */
+/* The card below asks about this call: "running" beside it would be wrong. */
+#messages:has(> .prompt-open) > .tool.running .tool-result { visibility: hidden; }
 /* A tool call is the longest wait in an agent run: it gets an animated mark so it never reads as
    stalled. Height only, width auto: the axe is tall and narrow and keeps its own aspect. */
 .tool-glyph { display: inline-flex; align-items: center; margin-right: 5px; vertical-align: -3px; }
@@ -1733,6 +1736,7 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 /* What is happening, then for how long, then the app's own line in small print. */
 .working-line { display: inline-flex; align-items: baseline; gap: 10px; min-width: 0; flex: 1 1 0; line-height: 1.4; }
 .working-now { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-ui); font-weight: 500; color: var(--text-2); }
+.working.asking .working-word, .working.asking .working-glyph { display: none; }
 .working-meta { flex: none; font-size: var(--fs-small); color: var(--muted); font-variant-numeric: tabular-nums; }
 .working-word { flex: 0 100 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-small); font-style: italic; color: var(--muted); }
 .working-hint {

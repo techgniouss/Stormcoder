@@ -136,7 +136,8 @@ kbd {
 #progressBar span { position: absolute; inset: 0 auto 0 0; width: 30%; background: var(--accent-fill); animation: run 1.3s var(--ease-in-out) infinite; }
 
 /* ---------------------------------------------------------------- views */
-#views { flex: 1; position: relative; min-height: 0; background: var(--ground); }
+/* A view on its way out slides down 8px; clipped, or the page behind it would be that much taller than the window. */
+#views { flex: 1; position: relative; min-height: 0; overflow: clip; background: var(--ground); }
 .view {
 	position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--ground);
 	transition: opacity 260ms var(--ease-out), transform 360ms var(--ease-out), visibility 0s linear 0s;

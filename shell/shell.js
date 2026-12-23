@@ -72,6 +72,8 @@
 			const view = String(d.view);
 			if (e.source === frames.chat.contentWindow && (view === 'chat' || view === 'history') && (current === 'chat' || current === 'history')) { mark(view); }
 			if (e.source === frames.settings.contentWindow && SETTINGS_VIEWS.includes(view) && SETTINGS_VIEWS.includes(current)) { mark(view); }
+		} else if (d.mj === 'waiting' && e.source === frames.chat.contentWindow) {
+			showWaiting(Number(d.count) || 0);
 		} else if (d.mj === 'theme' && e.source === frames.settings.contentWindow) {
 			chooseTheme(d.choice);
 		} else if (d.mj === 'go' && (e.source === frames.chat.contentWindow || e.source === frames.settings.contentWindow)) {
@@ -99,6 +101,13 @@
 	/** The chat tabs and the archive, titles only, for the palette. */
 	let openChats = [];
 	let pastChats = [];
+	/** The Chat button says how many chats wait for the user, whatever view is open. @param {number} count */
+	function showWaiting(count) {
+		const badge = $('chatBadge');
+		badge.textContent = count > 9 ? '9+' : String(count);
+		badge.classList.toggle('hidden', !count);
+		document.querySelector('.rail-btn[data-view="chat"]').setAttribute('aria-label', count ? `Chat, ${count} waiting for your answer` : 'Chat');
+	}
 	/** True while any chat tab has a run in flight; drives the run line and the rail dot. */
 	function setBusy(busy) {
 		// A run that just ended may have changed files: refresh the Changes badge and view.
@@ -680,7 +689,7 @@
 		const m = MOD();
 		return [
 			['Go to', [['Chat', [m, '1']], ['History', [m, '2']], ['Skills', [m, '3']], ['MCP servers', [m, '4']], ['Changes', [m, '5']], ['Settings', [m, ',']], ['Command palette', [m, 'K']]]],
-			['Chat', [['Send', ['Enter']], ['New line', ['Shift', 'Enter']], ['Stash or restore draft', [m, 'Shift', 'S']], ['Slash commands', ['/']], ['New chat', [m, 'N']], ['Close chat', [m, 'W']], ['Next chat', ['Ctrl', 'Tab']], ['Previous chat', ['Ctrl', 'Shift', 'Tab']], ['Open project', [m, 'O']]]],
+			['Chat', [['Send', ['Enter']], ['New line', ['Shift', 'Enter']], ['Stop, or deny a question', ['Esc']], ['Allow a question', [m, 'Enter']], ['Earlier prompts', ['↑', '↓']], ['Stash or restore draft', [m, 'Shift', 'S']], ['Slash commands', ['/']], ['New chat', [m, 'N']], ['Close chat', [m, 'W']], ['Next chat', ['Ctrl', 'Tab']], ['Previous chat', ['Ctrl', 'Shift', 'Tab']], ['Open project', [m, 'O']]]],
 			['Menus and window', [['Move', ['↑', '↓']], ['Choose', ['Enter']], ['Close', ['Esc']], ['Search a list', ['type']], ['Zoom', [m, '+', '−']], ['Reset zoom', [m, '0']]]],
 		];
 	}

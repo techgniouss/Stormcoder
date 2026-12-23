@@ -26,9 +26,9 @@
 
 	/** Agent approval levels (mirrors `stormcoder.guardrails.approval`), most permissive first. */
 	const APPROVAL_OPTIONS = [
-		{ value: 'yolo', label: 'Full Auto', desc: 'Never asks — the agent edits files and runs commands on its own. Hard guardrails (protected paths, denied commands, workspace confinement) still apply.' },
-		{ value: 'auto-edits', label: 'Default', desc: 'Auto-approves file edits inside the workspace; asks before running commands.' },
-		{ value: 'always', label: 'Always Ask', desc: 'Asks before every file write and command (safest). Reading, listing and searching never ask, under any level.' },
+		{ value: 'yolo', label: 'Full Auto', desc: 'Never asks. The agent edits files and runs commands on its own; the hard guardrails still apply.' },
+		{ value: 'auto-edits', label: 'Default', desc: 'Edits files in the project without asking. Asks before it runs a command.' },
+		{ value: 'always', label: 'Always Ask', desc: 'Asks before every file write and every command. The safest choice.' },
 	];
 
 	/**
@@ -716,7 +716,7 @@
 			empty.innerHTML = `
 				<img class="empty-hero" src="${HERO_URI}" alt="" draggable="false" />
 				<div class="empty-title">Stormcoder</div>
-				<div class="empty-sub">Ask about your code, plan a change, or hand the whole task to the agent — powered by the provider and model you choose.</div>
+				<div class="empty-sub">Ask about your code, plan a change, or hand the whole task to the agent, with the provider and model you choose.</div>
 				<div class="empty-chips"></div>
 				<div class="empty-keys"><span><kbd>Enter</kbd> send</span><span><kbd>Shift</kbd><kbd>Enter</kbd> new line</span><span><kbd>/</kbd> commands</span></div>
 `;
@@ -1247,6 +1247,16 @@
 	}
 
 	/**
+	 * `path`, then the other files of the last run that changed it: the Changes view selects the
+	 * first and lists them all as "This run", so opening one file does not hide the rest.
+	 * @param {Session} s @param {string} path
+	 */
+	function runOf(s, path) {
+		const run = (sessionEvents.get(s.id) || []).filter(ev => ev.kind === 'changes' && !ev.undone && ev.files.some(f => f.path === path)).pop();
+		return [path, ...(run ? run.files.map(f => f.path).filter(p => p !== path) : [])];
+	}
+
+	/**
 	 * @param {string} path
 	 * @param {number} [line]
 	 * @param {boolean} [diff] the diff is wanted, whatever is known about the file
@@ -1254,7 +1264,7 @@
 	function openFileRef(path, line, diff = false) {
 		const s = cur();
 		if (!s) { return; }
-		if (window.parent !== window && (diff || changedPaths(s).has(path))) { openChanges([path]); return; }
+		if (window.parent !== window && (diff || changedPaths(s).has(path))) { openChanges(runOf(s, path)); return; }
 		vscode.postMessage({ type: 'openFile', sessionId: s.id, path, line, where: 'editor' });
 	}
 
@@ -1266,7 +1276,7 @@
 		if (!s || !menu || !path) { return false; }
 		const line = Number(el.dataset.line) || undefined;
 		const items = [];
-		if (window.parent !== window && changedPaths(s).has(path)) { items.push({ label: 'Show changes', onSelect: () => openChanges([path]) }); }
+		if (window.parent !== window && changedPaths(s).has(path)) { items.push({ label: 'Show changes', onSelect: () => openChanges(runOf(s, path)) }); }
 		items.push({ label: line ? `Open in editor at line ${line}` : 'Open in editor', onSelect: () => vscode.postMessage({ type: 'openFile', sessionId: s.id, path, line, where: 'editor' }) });
 		items.push({ label: 'Show in folder', onSelect: () => vscode.postMessage({ type: 'openFile', sessionId: s.id, path, where: 'folder' }) });
 		items.push({ label: 'Copy path', onSelect: () => { void copyToClipboard(path); } });
@@ -1463,10 +1473,10 @@
 		wrap.className = 'message assistant error';
 		const roleEl = document.createElement('div');
 		roleEl.className = 'role';
-		roleEl.textContent = 'Assistant';
+		roleEl.textContent = 'Error';
 		const body = document.createElement('div');
 		body.className = 'body';
-		body.textContent = 'Warning: ' + m.content;
+		body.textContent = m.content;
 		body.dataset.raw = m.content;
 		wrap.append(roleEl, body);
 		wrap.dataset.turn = m.id || '';
@@ -1531,6 +1541,12 @@
 		}, s);
 	}
 
+	/** A long path without its middle, so that the file's name is never the part cut off. @param {string} path */
+	function shortPath(path) {
+		const parts = path.split('/');
+		return path.length <= 72 || parts.length < 4 ? path : `${parts[0]}/…/${parts.slice(-2).join('/')}`;
+	}
+
 	/**
 	 * Renders a tool call as one row: icon, what it did, a muted result, and a chevron when there
 	 * is output to open. `container`, when given, is a sub-agent's `.tool-children` group (see
@@ -1554,8 +1570,13 @@
 			file.className = 'file-ref';
 			file.dataset.path = what.path;
 			if (what.line) { file.dataset.line = String(what.line); }
-			file.textContent = what.text;
+			file.textContent = shortPath(what.text);
 			label.append(what.verb + ' ', file);
+		} else if (name === 'run_command' || name === 'Bash') {
+			const command = document.createElement('span');
+			command.className = 'tool-cmd';
+			command.textContent = what.text;
+			label.append(what.verb + ' ', command);
 		} else {
 			label.textContent = StormToolGroups.label(name, args);
 		}
@@ -2038,8 +2059,6 @@
 		list.className = 'tab-list';
 		list.setAttribute('role', 'tablist');
 		list.setAttribute('aria-label', 'Chats');
-		/** @type {HTMLElement | null} */
-		let activeTab = null;
 		for (const s of sessions) {
 			const active = s.id === activeSessionId;
 			const tab = document.createElement('div');
@@ -2084,7 +2103,6 @@
 				closeSession(s.id);
 			});
 			list.appendChild(tab);
-			if (active) { activeTab = tab; }
 		}
 		tabsEl.appendChild(list);
 		const add = document.createElement('button');
@@ -2109,17 +2127,24 @@
 		// tab being read is brought into view if it is not — by scrollLeft on the list alone,
 		// since scrollIntoView would also scroll every ancestor.
 		list.scrollLeft = previousScroll;
-		if (activeTab) {
-			// `.tab-list` is positioned, so this is the tab's offset within the list itself.
-			const left = activeTab.offsetLeft;
-			const right = left + activeTab.offsetWidth;
-			if (left < list.scrollLeft) {
-				list.scrollLeft = left;
-			} else if (right > list.scrollLeft + list.clientWidth) {
-				list.scrollLeft = right - list.clientWidth;
-			}
+		showActiveTab();
+	}
+
+	/** Scrolls the strip, and nothing around it, until the open chat's tab is in view. */
+	function showActiveTab() {
+		const list = /** @type {HTMLElement | null | undefined} */ (tabsEl?.querySelector('.tab-list'));
+		const tab = /** @type {HTMLElement | null | undefined} */ (list?.querySelector('.chat-tab.active'));
+		if (!list || !tab) { return; }
+		// `.tab-list` is positioned, so this is the tab's offset within the list itself.
+		const left = tab.offsetLeft;
+		const right = left + tab.offsetWidth;
+		if (left < list.scrollLeft) {
+			list.scrollLeft = left;
+		} else if (right > list.scrollLeft + list.clientWidth) {
+			list.scrollLeft = right - list.clientWidth;
 		}
 	}
+	window.addEventListener('resize', showActiveTab);
 	// The strip's scrollbar is hidden, and a plain mouse wheel scrolls vertically, so without
 	// this an overflowing strip could only be scrolled with Shift+wheel or a trackpad.
 	tabsEl?.addEventListener('wheel', (e) => {
@@ -2389,7 +2414,7 @@
 		const to = gone && gone.model === els.modelSelect.value ? gone.replacement : undefined;
 		els.modelGone.classList.toggle('hidden', !to);
 		if (gone && to) {
-			els.modelGone.textContent = `Switch to ${shortModel(to)}`;
+			els.modelGone.textContent = `${shortModel(gone.model)} is no longer offered. Switch to ${shortModel(to)}`;
 			els.modelGone.title = `${gone.model} is no longer listed by this provider. Switch to ${to}.`;
 			els.modelGone.dataset.model = to;
 		}
@@ -2441,10 +2466,10 @@
 		}
 		els.modelSelect.value = model;
 		els.modelSelect.title = modelErrors[p.id]
-			? `Couldn't load ${p.label}'s models (${modelErrors[p.id]}) — showing suggested models`
+			? `Couldn't load ${p.label}'s models (${modelErrors[p.id]}). These are suggested models`
 			: live.length
 				? `${live.length} models fetched from the provider · "tools" = supports Agent mode · "free" = no cost`
-				: 'Suggested models — the live list has not loaded yet · "tools" = supports Agent mode';
+				: 'Suggested models: the live list has not loaded yet · "tools" = supports Agent mode';
 		els.refreshModels.classList.toggle('busy', refreshingModels.has(p.id));
 		renderEffortSelect();
 		renderModelGone();
@@ -2464,7 +2489,7 @@
 		const model = els.modelSelect.value || (p && p.model) || '';
 		els.modeSelect.title = (!p || modelSupportsTools(p, model))
 			? 'Chat mode'
-			: `Model "${model}" doesn't support tool calling — selecting Agent switches to a tool-capable model automatically.`;
+			: `Model "${model}" doesn't support tool calling. Choosing Agent switches to a model that does.`;
 	}
 
 	/**
@@ -2482,7 +2507,7 @@
 			els.modelSelect.value = alt;
 			vscode.postMessage({ type: 'setModel', provider: selectedProvider, model: alt });
 			setChatModel();
-			showNotice(`"${model}" can't run Agent mode (no tool calling) — switched the model to "${alt}".`, false);
+			showNotice(`"${model}" can't run Agent mode (no tool calling), so the model is now "${alt}".`, false);
 		} else {
 			showNotice(`No listed ${p.label} model reports tool-calling support, so Agent runs may fail. Try another provider (e.g. NVIDIA or OpenRouter) or type a tool-capable model id.`, true);
 		}
@@ -2661,9 +2686,9 @@
 						: p.id === 'openrouter' ? 'Sign in with OpenRouter'
 							: (p.accounts?.length ? 'Add another account' : 'Sign in');
 			const signInTitle = p.id === 'anthropic'
-				? 'Log in with your Claude (claude.ai) account — works with a Claude subscription, no API key needed'
+				? 'Log in with your Claude (claude.ai) account. Works with a Claude subscription, no API key needed'
 				: p.id === 'openai'
-					? 'Log in with your ChatGPT (openai.com) account — works with a ChatGPT subscription, no API key needed'
+					? 'Log in with your ChatGPT (openai.com) account. Works with a ChatGPT subscription, no API key needed'
 					: p.id === 'copilot'
 						? 'Opens GitHub\u2019s device sign-in. To add a second account, switch to it on github.com first'
 					: p.id === 'kiro'
@@ -2671,7 +2696,7 @@
 					: p.id === 'antigravity'
 						? 'Log in with a Google account that has Antigravity access. Add several accounts and Stormcoder switches to the next one when one runs out of allowance'
 						: p.id === 'openrouter'
-							? 'One-click login at openrouter.ai (Google/GitHub/email) — an API key is created for you automatically'
+							? 'One-click login at openrouter.ai (Google, GitHub or email). An API key is created for you'
 							: (p.authUrl ? 'Sign in with your configured web login' : 'Opens the provider’s sign-in page in a browser, then paste the key back here');
 			// Cloudflare Workers AI needs the account id too — a token alone can't
 			// authenticate, since the id goes in the request URL, not a header.
@@ -3240,7 +3265,7 @@
 		els.mcpList.innerHTML = '';
 		const noServers = !status || !status.length || (status.length === 1 && /no mcp servers/i.test(status[0]));
 		if (!toolCount && !engineServers && noServers) {
-			els.mcpList.appendChild(emptyCard('mcp', 'No MCP servers yet', 'Add a server to give the agent databases, browsers and APIs. Tools appear as mcp__server__tool.'));
+			els.mcpList.appendChild(emptyCard('mcp', 'No MCP servers yet', 'Add one to give the agent databases, browsers and APIs.'));
 			return;
 		}
 		const summary = document.createElement('div');
@@ -3696,6 +3721,7 @@
 	function drawHistory() {
 		els.historyList.innerHTML = '';
 		els.historySearch.classList.toggle('hidden', !history.length);
+		$('historyHint')?.classList.toggle('hidden', !history.length);
 		if (!history.length) {
 			els.historyList.appendChild(emptyCard('history', 'No saved chats yet', 'Close a chat tab and its conversation lands here, ready to reopen.'));
 			return;
@@ -3823,15 +3849,15 @@
 		const s = cur();
 		if (s && s.streaming) {
 			return s.runMode === 'agent' && s.steerable !== false
-				? 'Agent is running — type here to steer it live (Enter to send)…'
-				: 'Streaming — type here to queue your next message (Enter to add)…';
+				? 'Write to steer the agent while it works…'
+				: 'Write your next message. It is sent when this answer is done…';
 		}
 		const m = curMode();
 		return m === 'plan'
-			? 'Describe the requirement to plan (no changes are made)…'
+			? 'Describe what to plan. Nothing is changed yet…'
 			: m === 'agent'
-				? 'Give the agent a task (it can read/write/edit files and run commands)…'
-				: 'Ask anything about this project… (Enter to send, Shift+Enter for newline)';
+				? 'Give the agent a task. It can edit files and run commands…'
+				: 'Ask anything about this project…';
 	}
 
 	/**
@@ -4339,6 +4365,8 @@
 		const now = currentActivity();
 		const el = /** @type {HTMLElement} */ (workingEl.querySelector('.working-now'));
 		if (el.textContent !== now) { el.textContent = now; el.title = now; }
+		// While the run waits for the user, the card is the one thing to look at: the strip holds still.
+		workingEl.classList.toggle('asking', !!activeSessionId && prompts.waiting(activeSessionId));
 		const since = runClock.get(activeSessionId);
 		const ms = since === undefined ? 0 : Date.now() - since;
 		const clock = ms >= 1000 ? StormToolGroups.elapsed(ms) : '';
@@ -5341,7 +5369,7 @@
 		// Said before the dialog, not after: otherwise the user picks files only to have every
 		// one of them refused.
 		if (pendingImages.length >= MAX_IMAGES_PER_MESSAGE) {
-			showNotice(`You can attach at most ${MAX_IMAGES_PER_MESSAGE} images per message — remove one to add another.`, true);
+			showNotice(`You can attach at most ${MAX_IMAGES_PER_MESSAGE} images per message. Remove one to add another.`, true);
 			return;
 		}
 		vscode.postMessage({ type: 'pickImages' });
@@ -5958,7 +5986,7 @@
 				const s = sessionFor(msg);
 				if (!s || !Array.isArray(msg.phases) || !msg.phases.length) { break; }
 				commitPending(s);
-				const text = 'Models used — ' + msg.phases
+				const text = 'Models used: ' + msg.phases
 					.map(p => `${p.label || p.role}: ${p.provider} · ${p.model} (${p.source === 'configured' ? 'pinned' : 'auto'})`)
 					.join('; ');
 				s.messages.push({ id: msg.turnId, role: 'assistant', content: text, kind: 'auto', phases: msg.phases });

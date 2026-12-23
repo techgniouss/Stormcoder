@@ -123,7 +123,7 @@ try {
 		};
 		const gone = chat.locator('#modelGone');
 		await gone.waitFor({ timeout: 15_000 });
-		assert.equal(await gone.textContent(), 'Switch to gpt-9.1-sol');
+		assert.match(await gone.innerText(), / is no longer offered\. Switch to gpt-9\.1-sol$/);
 		await shot('model-gone');
 		await gone.click();
 		await gone.waitFor({ state: 'hidden' });
@@ -141,9 +141,9 @@ try {
 		await shot('effort-narrow');
 		// In a narrow window the row wraps: no picker is squeezed to nothing, no button leaves the box.
 		const box = await chat.locator('.composer-bar').boundingBox();
-		for (const id of ['#providerSelectButton', '#modelSelectButton', '#effortSelectButton', '#settingsButton']) {
+		for (const id of ['#providerSelectButton', '#modelSelectButton', '#effortSelectButton', '#enhanceButton']) {
 			const b = await chat.locator(id).boundingBox();
-			assert.ok(b.width >= (id === '#settingsButton' ? 20 : 80) && b.x + b.width <= box.x + box.width + 1, `${id}: ${JSON.stringify(b)}`);
+			assert.ok(b.width >= (id === '#enhanceButton' ? 20 : 80) && b.x + b.width <= box.x + box.width + 1, `${id}: ${JSON.stringify(b)}`);
 		}
 		await chat.locator('.seg-btn[data-value=agent]').click();
 		await shot('effort-narrow-agent');

@@ -77,6 +77,8 @@ button, input, select, textarea { font-family: inherit; }
 	opacity: .55;
 }
 #app > * { position: relative; z-index: 1; }
+/* Room for the scrollbar on both sides, always: the column stays put, and centred over the composer, when one appears. */
+#messages { scrollbar-gutter: stable both-edges; }
 #messages, #messages.is-empty { background: none; padding: 16px max(22px, calc((100% - 800px) / 2)) calc(var(--composer-h, 176px) + 16px); scroll-padding-bottom: calc(var(--composer-h, 176px) + 16px); }
 /* Only what has just arrived (media/main.js addToTranscript): never what was already on screen. */
 #messages > .enter { animation: rise 420ms var(--ease-out) both; }
@@ -89,7 +91,7 @@ button, input, select, textarea { font-family: inherit; }
 .tab-list { gap: 4px; padding: 3px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
 .chat-tab {
 	position: relative; height: 30px; padding: 0 8px 0 12px; gap: 8px; border-radius: 9px; color: var(--muted);
-	background: transparent; box-shadow: none; max-width: 220px; border: 0;
+	background: transparent; box-shadow: none; max-width: 220px; min-width: 104px; border: 0;
 }
 .chat-tab:hover { color: var(--text); background: var(--hover); }
 .chat-tab.active { color: var(--text); background: var(--raised); box-shadow: var(--shadow-menu), inset 0 0 0 1px var(--border); }
@@ -103,11 +105,15 @@ button, input, select, textarea { font-family: inherit; }
 .chat-tab.waiting .tab-title, .chat-tab.unread .tab-title, .chat-tab.failed .tab-title { color: var(--text); font-weight: 600; }
 .chat-tab .tab-title { font-weight: 500; font-size: var(--fs-small); }
 /* 16px glyph box with a 24px hit area (inset pseudo-element): the target is easy to hit without widening the tab. */
-.chat-tab .tab-close { position: relative; opacity: 0; border-radius: 6px; transition: opacity var(--t-hover) ease, background-color var(--t-hover) ease; }
+/* Over the end of the title on hover, so a tab nobody points at spends its width on its name and none changes size. */
+.chat-tab .tab-close { position: absolute; right: 7px; opacity: 0; pointer-events: none; border-radius: 6px; transition: opacity var(--t-hover) ease, background-color var(--t-hover) ease; }
 .chat-tab .tab-close::before { content: ""; position: absolute; inset: -4px; }
-.chat-tab:hover .tab-close, .chat-tab.active .tab-close, .chat-tab .tab-close:focus-visible { opacity: .7; }
-.chat-tab .tab-close:hover { opacity: 1; background: var(--active-bg); }
-@media (hover: none) { .chat-tab .tab-close { opacity: .5; } }
+.chat-tab:not(.active) { padding-right: 12px; }
+.chat-tab.active { padding-right: 30px; }
+.chat-tab:not(.active):hover .tab-close, .chat-tab:not(.active) .tab-close:focus-visible { background: var(--raised); box-shadow: 0 0 0 4px var(--raised); }
+.chat-tab:hover .tab-close, .chat-tab.active .tab-close, .chat-tab .tab-close:focus-visible { opacity: 1; pointer-events: auto; color: var(--muted); }
+.chat-tab .tab-close:hover, .chat-tab.active .tab-close:hover { color: var(--text); background: var(--active-bg); }
+@media (hover: none) { .chat-tab .tab-close { opacity: 1; pointer-events: auto; color: var(--muted); } .chat-tab:not(.active) { padding-right: 30px; } }
 .tab-add { width: 30px; height: 30px; border-radius: 50%; color: var(--muted); border: 1px solid var(--border); background: var(--surface); }
 .tab-add:hover { color: var(--text); background: var(--raised); border-color: var(--border-strong); transform: rotate(90deg); }
 @keyframes pulse { 0% { box-shadow: 0 0 0 0 var(--accent-line); } 70%, 100% { box-shadow: 0 0 0 7px transparent; } }
@@ -153,7 +159,7 @@ button, input, select, textarea { font-family: inherit; }
 @media (max-height: 700px) { .empty-sub { display: none; } .empty-chip { padding: 10px 14px; } .empty-chip .chip-hint { display: none; } .empty-chips { gap: 8px; } }
 @media (max-height: 640px) { .empty-keys, .empty-recent, .empty.starting .empty-hero { display: none; } }
 .empty-keys { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 18px; margin-top: 10px; color: var(--muted); font-size: 12px; }
-.empty-keys kbd { margin-right: 2px; }
+.empty-keys span { display: inline-flex; align-items: center; gap: 5px; }
 .empty-recent { width: 100%; margin-top: 14px; text-align: left; }
 .empty-recent-title { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 6px 4px; }
 .empty-recent-item { display: flex; justify-content: space-between; gap: 12px; width: 100%; padding: 9px 12px; border-radius: 10px; background: transparent; border: 0; color: var(--text-2); text-align: left; }
@@ -281,6 +287,11 @@ details.thinking .thinking-body { margin: 8px 0 4px 10px; padding: 2px 0 2px 14p
 .context-chip, .image-chip, .queue-chip { border-radius: 10px; background: var(--panel); border: 1px solid var(--border); }
 .slash-menu { border-radius: 14px; border: 1px solid var(--border-strong); background: var(--raised); box-shadow: var(--shadow-float); padding: 6px; }
 .slash-item { border-radius: 9px; }
+/* As wide as the composer it belongs to and just above it, not across the whole window. */
+#composer > .slash-menu { left: max(20px, calc((100% - 840px) / 2)); right: max(20px, calc((100% - 840px) / 2)); bottom: calc(100% - 40px); margin-bottom: 8px; max-height: min(300px, 40vh); }
+.slash-item { padding: 6px 12px; gap: 12px; }
+.slash-cmd { font-family: var(--font); font-size: var(--fs-ui); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slash-desc { font-size: var(--fs-small); }
 .jump-latest { border-radius: 999px; background: var(--raised); border: 1px solid var(--border-strong); box-shadow: var(--shadow-soft); }
 .todo-panel { position: relative; z-index: 3; margin: 0 max(22px, calc((100% - 800px) / 2)) 4px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); }
 .prompt-card, .approval-card { border-radius: 14px; background: var(--surface); border: 1px solid var(--border-strong); box-shadow: var(--shadow-soft); }
@@ -307,7 +318,7 @@ details.thinking .thinking-body { margin: 8px 0 4px 10px; padding: 2px 0 2px 14p
 body.settings-window #closeSettings { display: none; }
 body.settings-window #settingsPanel { display: flex !important; flex-direction: row; align-items: stretch; padding: 0; overflow: hidden; max-width: none; width: 100%; margin: 0; border: 0; height: 100vh; background: transparent; }
 body.settings-window #settingsPanel > .panel-header { display: none; }
-.area-nav { flex: none; width: 226px; display: flex; flex-direction: column; gap: 3px; padding: 26px 14px; border-right: 1px solid var(--border); background: var(--surface); overflow-y: auto; }
+.area-nav { position: relative; flex: none; width: 226px; display: flex; flex-direction: column; gap: 3px; padding: 18px 14px; border-right: 1px solid var(--border); background: var(--surface); overflow-y: auto; }
 #settingsSearch { flex: none; height: 34px; margin: 0 0 12px; padding: 0 12px; border: 1px solid var(--field-border); border-radius: 10px; background: var(--ground); color: var(--text); font-size: var(--fs-ui); }
 #settingsSearch::placeholder { color: var(--muted); }
 #settingsSearch:focus { border-color: var(--focus); box-shadow: 0 0 0 3px var(--accent-soft); outline: none !important; }
@@ -317,7 +328,8 @@ body.settings-window #settingsPanel > .panel-header { display: none; }
 .area-hit-label { max-width: 100%; overflow-wrap: anywhere; line-height: 1.35; }
 .area-hit-where { color: var(--muted); font-size: var(--fs-small); font-weight: 400; }
 .area-none { margin: 4px 12px 6px; color: var(--muted); font-size: var(--fs-small); line-height: 1.5; }
-.area-nav h1 { margin: 0 0 14px 10px; font-size: 20px; font-weight: 700; letter-spacing: -.02em; color: var(--text); }
+/* The bar above already says where this is; the name stays for a screen reader. */
+.area-nav h1 { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .area-nav button { position: relative; display: flex; align-items: center; gap: 10px; text-align: left; height: 36px; padding: 0 12px; color: var(--muted); background: none; border: 0; border-radius: 10px; font: 500 var(--fs-ui) var(--font); cursor: pointer; }
 .area-nav button:hover { color: var(--text); background: var(--hover); }
 .area-nav button[aria-current] { color: var(--text); background: var(--active-bg); }
@@ -446,13 +458,11 @@ body.settings-window #settingsPanel > .panel-header { display: none; }
 @media (max-width: 680px) {
 	body.settings-window #settingsPanel { flex-direction: column; }
 	.area-nav { width: auto; flex-direction: row; overflow-x: auto; scrollbar-width: none; padding: 12px; border-right: 0; border-bottom: 1px solid var(--border); }
-	.area-nav h1 { flex: none; margin: 0 12px 0 0; font-size: 16px; align-self: center; }
 	.area-nav button { flex: none; }
 	.area-nav #settingsSearch { flex: none; width: 150px; margin: 0 8px 0 0; }
 	.area-nav:not(.searching) { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent 100%); mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent 100%); }
 	.area-nav.searching { flex-direction: column; align-items: stretch; max-height: 60vh; overflow-y: auto; }
 	.area-nav.searching #settingsSearch { width: 100%; margin: 0 0 6px; }
-	.area-nav.searching h1 { display: none; }
 	.area-nav button[aria-current]::before { display: none; }
 	#settingsPanel .area { padding: 20px 16px 40px; }
 	#providerList { grid-template-columns: minmax(0, 1fr); }
@@ -510,6 +520,7 @@ input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px;
 #settingsPanel .settings-header:first-child, #historyPanel .settings-header:first-child { position: static; background: transparent; border: 0; padding: 0; margin: 0 0 8px; }
 #settingsPanel .area > .settings-header { margin-top: 0; }
 #settingsPanel .area > .settings-header + .hint, .area .hint { margin-top: 4px; }
+#settingsPanel .area > .settings-header:not(:first-child) { margin: 26px 0 6px; }
 
 .skill-row { padding: 14px 16px; margin-bottom: 10px; gap: 16px; align-items: center; }
 .skill-row .skill-info { flex: 1; display: flex; flex-direction: column; gap: 3px; }
@@ -530,19 +541,18 @@ input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px;
 .link-button { padding: 4px 0; border: 0; border-radius: 6px; background: none; color: var(--text-2); font-size: var(--fs-small); cursor: pointer; }
 .link-button:hover { color: var(--accent); text-decoration: underline; }
 .composer-bar { flex-wrap: nowrap; }
-.composer-bar > * { min-width: 0; }
+.composer-bar > *, .composer-models > * { min-width: 0; }
+/* The rail has History and Settings; a second pair here only crowded the pickers. */
+#historyButton, #settingsButton { display: none; }
+/* Provider, model and effort belong together. On one row with the rest while they fit; otherwise they
+   take a second row of their own, so every picker can be read instead of being cut to a letter. */
+.composer-models { display: contents; }
 .composer-actions { flex: none; display: inline-flex; gap: 2px; }
 #modelSelect, #providerSelect { flex: 0 1 auto; max-width: 34%; }
-/* In a narrow frame the provider and the model take a second row, half each, so every picker can be
-   read: squeezed onto one row they were cut to a letter. */
-@media (max-width: 780px) {
-	.composer-bar { flex-wrap: wrap; }
-	.composer-bar .spacer { display: none; }
-	.composer-actions { margin-left: auto; }
-}
 /* Content scrolls out beneath a soft edge instead of being cut by the tab strip. */
 #tabs { position: relative; z-index: 3; background: linear-gradient(to bottom, var(--ground) 62%, transparent); padding-bottom: 14px; margin-bottom: -10px; } /* taste-skill-ignore: deliberate depth and accent */
-.model-picker { flex: 1 1 150px; min-width: 120px; display: inline-flex; align-items: center; gap: 4px; max-width: none; }
+/* The model's name is what people read here: the provider gives way first. */
+.model-picker { flex: 1 0 176px; min-width: 120px; display: inline-flex; align-items: center; gap: 4px; max-width: 320px; }
 .model-picker #modelSelect { flex: 1 1 auto; width: 100%; max-width: none; min-width: 0; }
 #providerSelect { flex: 0 1 190px; min-width: 120px; max-width: none; }
 .skill-row .skill-info code { align-self: flex-start; margin-left: 0; }
@@ -555,30 +565,27 @@ input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px;
 .picker:hover { background: var(--raised); color: var(--text); border-color: var(--border-strong); }
 .picker[aria-expanded="true"] { background: var(--raised); color: var(--text); border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft); }
 .picker:disabled { opacity: .5; cursor: default; }
-.picker-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.picker-label { flex: 0 1 auto; margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .picker-chev { width: 12px; height: 12px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; opacity: .7; transition: transform var(--t-ui) var(--ease-out); }
 .picker[aria-expanded="true"] .picker-chev { transform: rotate(180deg); }
 .picker.hidden { display: none !important; }
 .model-picker .picker { flex: 1 1 auto; width: 100%; justify-content: space-between; }
-#providerSelectButton { flex: 0 1 200px; }
+#providerSelectButton { flex: 0 1 auto; max-width: 200px; }
 #effortSelectButton { flex: 0 0 auto; }
 #approvalSelectButton { flex: 0 0 auto; }
-/* One more picker than fits beside the others in a narrow frame, or with the switch button shown: a second row, not crushed labels. */
-.composer-bar:has(.model-gone:not(.hidden)) { flex-wrap: wrap; }
-.composer-bar:has(.model-gone:not(.hidden)) .composer-actions { margin-left: auto; }
-@media (max-width: 720px) {
-	.composer-bar:has(#effortSelectButton:not(.hidden)) { flex-wrap: wrap; }
-	.composer-bar:has(#effortSelectButton:not(.hidden)) .composer-actions { margin-left: auto; }
-}
+/* The offer to replace a model that is gone has a line of its own: it is news, not one more picker. */
 .model-gone {
-	flex: 0 0 auto; max-width: 100%; height: 28px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--warning); background: var(--panel); color: var(--text);
+	display: block; max-width: 100%; height: 28px; margin-top: 8px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--warning); background: var(--panel); color: var(--text);
 	font: 500 12px var(--font); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
 }
 .model-gone:hover { background: var(--raised); }
 .model-gone.hidden { display: none; }
 
 /* ============================================================ message actions, empty states, shimmer */
-kbd { font-family: var(--font); }
+kbd {
+	display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 6px; font: 500 11px/1 var(--font); color: var(--muted);
+	background: var(--hover); border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 5px;
+}
 .message { position: relative; }
 .msg-actions { position: absolute; top: 0; right: 0; display: flex; gap: 4px; opacity: 0; transform: translateY(2px); transition: opacity var(--t-hover) ease, transform var(--t-ui) var(--ease-out); }
 .message.user .msg-actions { right: auto; left: 0; top: 6px; }
@@ -601,6 +608,7 @@ kbd { font-family: var(--font); }
 /* While the agent works, its status line shimmers. */
 .working-now { background: linear-gradient(100deg, var(--text-2) 30%, var(--accent) 50%, var(--text-2) 70%); background-size: 220% 100%; -webkit-background-clip: text; background-clip: text; color: transparent !important; animation: shimmer 2.2s linear infinite; } /* taste-skill-ignore: shimmer on status text */
 @keyframes shimmer { from { background-position: 120% 0; } to { background-position: -120% 0; } }
+.working.asking .working-now { animation: none; background: none; color: var(--text) !important; }
 @media (prefers-reduced-motion: reduce) { .working-now { animation: none; color: var(--text-2) !important; background: none; } .msg-copy.done svg path { animation: none; stroke-dashoffset: 0; } .empty-card { animation: none; } }
 
 /* ============================================================ narrow and touch */
@@ -615,8 +623,6 @@ kbd { font-family: var(--font); }
 	.empty-recent-item, .history-row { min-height: var(--touch); }
 }
 @media (max-width: 520px) {
-	/* The shell's own title already says Settings; the nav row keeps only the areas, fading where it scrolls. */
-	.area-nav h1 { display: none; }
 	.area-nav { gap: 4px; }
 	#settingsPanel .area { padding: 16px 14px 32px; }
 }
@@ -633,10 +639,19 @@ kbd { font-family: var(--font); }
 
 /* A long placeholder is clipped with an ellipsis instead of wrapping into a scrollbar. */
 #input:placeholder-shown { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+/* Two rows: how it works and what to attach, then which model. With an effort picker that is sooner. */
 @media (max-width: 780px) {
-	/* Provider and model share a row so the composer stays short and the hero stays visible above it. */
-	#providerSelectButton, .model-picker, #autoSummary { order: 1; }
-	#providerSelectButton, .model-picker { flex: 1 1 calc(50% - 6px); min-width: 0; max-width: none; }
+	.composer-bar { flex-wrap: wrap; }
+	.composer-models { display: flex; flex: 1 0 100%; order: 1; align-items: center; gap: 6px; }
+	#providerSelectButton, .model-picker { flex: 1 1 0; max-width: none; }
+	.composer-models > .auto-summary { flex: 2 1 0; }
+}
+@media (max-width: 880px) {
+	.composer-bar:has(#effortSelectButton:not(.hidden)) {
+		flex-wrap: wrap;
+		.composer-models { display: flex; flex: 1 0 100%; order: 1; align-items: center; gap: 6px; }
+		#providerSelectButton, .model-picker { flex: 1 1 0; max-width: none; }
+	}
 }
 @media (max-width: 520px) {
 	.empty-chips { gap: 8px; }

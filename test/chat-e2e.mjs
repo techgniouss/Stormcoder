@@ -95,7 +95,7 @@ try {
 
 	// 3. History: what was replaced is there; search reads messages, rename and pin stay.
 	let history = chat.locator('#historyPanel');
-	await chat.locator('#historyButton').click();
+	await page.click('.rail-btn[data-view=history]');
 	await history.locator('.history-row').first().waitFor();
 	assert.equal(await history.locator('.history-row').count(), 1);
 	await history.locator('#historySearch').fill('wrote the notes');
@@ -131,7 +131,7 @@ try {
 	await shot('interrupted');
 	await page.setViewportSize({ width: 420, height: 720 });
 	await shot('interrupted-narrow');
-	await chat.locator('#historyButton').click();
+	await page.click('.rail-btn[data-view=history]');
 	await history.locator('.history-row').first().waitFor();
 	assert.match(await history.locator('.history-row').first().innerText(), /The first try\s+Pinned/, 'the name and the pin survive a restart');
 	await shot('history-narrow');

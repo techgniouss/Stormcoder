@@ -375,6 +375,8 @@
 	}
 	// Rows the chat UI draws later (Auto routing) get the same picker.
 	window.StormPicker = { build: buildPicker };
+	// Its rows may already be there: the host's first answer can arrive before this script has run.
+	for (const el of document.querySelectorAll('.role-controls select')) { buildPicker(/** @type {HTMLSelectElement} */ (el)); }
 	if (window.StormMenu) { window.StormMenu.tooltips(); }
 
 	// ------------------------------------------------------------------ message actions
@@ -570,6 +572,15 @@
 	}
 
 	if (!settingsWindow) {
+		// How many chats wait for an answer, as their tabs say it: the rail shows it from any view.
+		const tabs = document.getElementById('tabs');
+		if (tabs) {
+			let told = 0;
+			new MutationObserver(() => {
+				const count = tabs.querySelectorAll('.chat-tab.waiting').length;
+				if (count !== told) { told = count; tellShell({ mj: 'waiting', count }); }
+			}).observe(tabs, { childList: true, subtree: true });
+		}
 		// The chat opens and closes History by itself too (Esc, picking a chat); the shell's rail follows.
 		const history = document.getElementById('historyPanel');
 		if (history) {

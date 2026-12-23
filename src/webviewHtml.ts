@@ -150,7 +150,7 @@ export const CHAT_APP_HTML = `
 
 			<div class="area" data-area="permissions">
 						<div class="settings-header"><h2>Agent permissions</h2></div>
-			<p class="hint">Controls when Agent mode pauses for your approval. <strong>Always Ask</strong> confirms every write and command; <strong>Default</strong> auto-approves file edits but asks before running commands; <strong>Full Auto</strong> never asks (the hard guardrails — protected paths, denied commands, workspace confinement — still apply). Reading, listing and searching never ask.</p>
+			<p class="hint">When the agent stops to ask you. Reading, listing and searching never ask. The hard guardrails (protected paths, denied commands, staying inside the project) apply at every level.</p>
 			<div id="approvalList"></div>
 			</div>
 
@@ -192,18 +192,18 @@ export const CHAT_APP_HTML = `
 
 			<div class="area" data-area="skills">
 						<div class="settings-header"><h2>Skills</h2>
-				<button id="newSkill" class="mini-button" title="Create a new skill file in this workspace (.stormcoder/skills)">＋ New Skill</button>
+				<button id="newSkill" class="mini-button" title="Create a new skill file in this workspace (.stormcoder/skills)">New skill</button>
 			</div>
-			<p class="hint">Skills are named instruction packs that steer every message while active. Activate as many as you like — they combine. Create your own — it opens as a Markdown file you can edit any time.</p>
+			<p class="hint">Skills are named instruction packs that steer every message while active. Activate as many as you like: they combine. A skill you create opens as a Markdown file you can edit any time.</p>
 			<div id="skillList"></div>
 			</div>
 
 			<div class="area" data-area="mcp">
 						<div class="settings-header"><h2>MCP servers</h2>
 				<span class="header-actions">
-					<button id="mcpAdd" class="mini-button" title="Register a new MCP server">＋ Add Server</button>
+					<button id="mcpAdd" class="mini-button" title="Register a new MCP server">Add server</button>
 					<button id="mcpReconnectBtn" class="mini-button" title="Restart all MCP connections">Reconnect</button>
-					<button id="mcpOpenConfig" class="mini-button" title="Open .stormcoder/mcp.json">Open Config</button>
+					<button id="mcpOpenConfig" class="mini-button" title="Open .stormcoder/mcp.json">Open config</button>
 				</span>
 			</div>
 			<p class="hint">MCP (Model Context Protocol) servers add extra tools the agent can call (databases, browsers, APIs…). Tools appear to the agent as <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>.</p>
@@ -258,10 +258,10 @@ export const CHAT_APP_HTML = `
 
 		<section id="historyPanel" class="hidden" role="dialog" aria-modal="true" aria-label="Chat history">
 			<div class="settings-header panel-header">
-				<h2>Chat History</h2>
+				<h2>Chat history</h2>
 				<button id="closeHistory" class="panel-close" title="Close history (Esc)"><svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 8.707l3.646 3.647.708-.707L8.707 8l3.647-3.646-.707-.708L8 7.293 4.354 3.646l-.707.708L7.293 8l-3.646 3.646.707.708L8 8.707z"/></svg>Close</button>
 			</div>
-			<p class="hint">Closed chats are saved here automatically. Click one to reopen it in a tab.</p>
+			<p class="hint" id="historyHint">Closed chats are saved here. Click one to reopen it in a tab.</p>
 			<input id="historySearch" type="search" placeholder="Search titles and messages" aria-label="Search saved chats" autocomplete="off" spellcheck="false" />
 			<div id="historyList"></div>
 		</section>
@@ -277,7 +277,7 @@ export const CHAT_APP_HTML = `
 				<div id="queueChips" class="queue-chips hidden"></div>
 				<div id="imageChips" class="image-chips hidden"></div>
 				<div class="composer-input-row">
-					<textarea id="input" rows="1" aria-label="Message" aria-controls="slashMenu mentionMenu" placeholder="Ask anything… (Enter to send, Shift+Enter for newline)"></textarea>
+					<textarea id="input" rows="1" aria-label="Message" aria-controls="slashMenu mentionMenu" placeholder="Ask anything about this project…"></textarea>
 					<button id="sendButton" class="send-button" title="Send">
 						<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2 2l12 6-12 6 3-6-3-6z"/></svg>
 					</button>
@@ -291,11 +291,12 @@ export const CHAT_APP_HTML = `
 						<option value="plan">Plan</option>
 						<option value="agent">Agent</option>
 					</select>
-					<select id="approvalSelect" class="approval-pill hidden" title="Agent permissions — when the agent must ask before acting">
+					<select id="approvalSelect" class="approval-pill hidden" title="Agent permissions: when the agent must ask before acting">
 						<option value="always">Always Ask</option>
 						<option value="auto-edits">Default</option>
 						<option value="yolo">Full Auto</option>
 					</select>
+					<span class="composer-models">
 					<select id="providerSelect" title="Provider"></select>
 					<span class="model-picker">
 						<select id="modelSelect" title="Model"></select>
@@ -303,9 +304,9 @@ export const CHAT_APP_HTML = `
 							<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M13.5 2.5v4h-4l1.62-1.62A4.98 4.98 0 0 0 3 8a5 5 0 0 0 9.9 1h1.02A6 6 0 1 1 11.83 4.17L13.5 2.5z"/></svg>
 						</button>
 					</span>
-					<button id="modelGone" class="model-gone hidden" type="button"></button>
 					<select id="effortSelect" class="effort-pill hidden" data-prefix="Effort" title="Reasoning effort: how hard the model thinks in this chat"></select>
-					<span id="autoSummary" class="auto-summary hidden" title="Auto routing — configure under Settings, Auto routing"></span>
+					<span id="autoSummary" class="auto-summary hidden" title="Auto routing: change it under Settings, Auto routing"></span>
+					</span>
 					<span class="spacer"></span>
 					<span class="composer-actions">
 						<button id="attachButton" class="icon-button" title="Attach a file as context">
@@ -328,6 +329,7 @@ export const CHAT_APP_HTML = `
 						</button>
 					</span>
 				</div>
+				<button id="modelGone" class="model-gone hidden" type="button"></button>
 			</div>
 		</footer>
 	</div>

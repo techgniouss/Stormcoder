@@ -343,6 +343,7 @@
 		if (key === 'files') {
 			if (!tree || treeStale) { void loadTree(); }
 			if (treeSel) { void openTreeFile(treeSel); }
+			else { slot.code.append(el('div', 'ch-empty', 'Select a file to read it.')); }
 		}
 		render();
 	}
@@ -394,7 +395,7 @@
 		if (st && st.isRepo) {
 			const published = !!st.upstream && !st.tracksOther;
 			const counts = st.ahead || st.behind ? `${st.ahead} ahead, ${st.behind} behind` : 'in sync';
-			const sync = !st.branch ? 'detached HEAD' : !published ? 'not published' : counts + (st.fetchedAt ? `, checked ${ago(st.fetchedAt)}` : '');
+			const sync = !st.branch ? 'detached HEAD' : !published ? (noRemote() ? 'no remote' : 'not published') : counts + (st.fetchedAt ? `, checked ${ago(st.fetchedAt)}` : '');
 			const b = el('span', 'ch-branch', st.branch || 'detached');
 			b.title = st.branch || 'detached';
 			const text = sync + (st.stashes ? `, ${st.stashes} stash${st.stashes === 1 ? '' : 'es'}` : '');
@@ -563,7 +564,7 @@
 		const unstaged = files.filter(f => f.unstaged && !f.conflict);
 		if (!st.files.length) {
 			const box = el('div', 'ch-empty');
-			box.append(el('strong', '', 'Working tree clean'), el('span', '', st.unpushed.length ? 'Nothing to stage. Your commit is local until you push it.' : 'Nothing has changed since the last commit.'));
+			box.append(el('strong', '', 'Working tree clean'), el('span', '', st.unpushed.length ? (noRemote() ? 'Nothing to stage.' : 'Nothing to stage. Your commit is local until you push it.') : 'Nothing has changed since the last commit.'));
 			slot.list.append(box);
 		}
 		if (conflicts.length) { group('Conflicts', conflicts, 'conflict', '', () => { /* none */ }); }
@@ -728,7 +729,7 @@
 			return;
 		}
 		if (!sel) {
-			show('none', '', p => p.append(el('div', 'ch-empty', 'Select a file to see what changed.')));
+			show('none', String(!!st.files.length), p => p.append(el('div', 'ch-empty', st.files.length ? 'Select a file to see what changed.' : 'Changes show up here as you or the agent edit files.')));
 			return;
 		}
 		const f = fileFor(sel.path);
@@ -1141,7 +1142,7 @@
 		}
 
 		const acts = el('div', 'ch-actions');
-		const info = busy ? busyText() : stagedCount ? `${stagedCount} staged` : st.unpushed.length ? `${st.ahead || st.unpushed.length} ahead of ${st.upstream || 'origin'}` : '0 staged';
+		const info = busy ? busyText() : stagedCount ? `${stagedCount} staged` : !st.unpushed.length ? '0 staged' : st.upstream ? `${st.ahead || st.unpushed.length} ahead of ${st.upstream}` : commitCount(st.unpushed.length) + (noRemote() ? ', no remote to publish to' : ' not published');
 		const infoEl = el('span', 'ch-info', info);
 		if (busy) { infoEl.setAttribute('role', 'status'); }
 		acts.append(infoEl);
@@ -1163,7 +1164,7 @@
 		commitBtn.disabled = !canCommit();
 		if ((st.files.length || st.merging) && (!st.operation || st.merging)) { acts.append(commitBtn); }
 		if (!st.operation) {
-			if ((!st.upstream || st.tracksOther) && st.branch) {
+			if (noRemote()) { /* nowhere to publish to: the line on the left says so */ } else if ((!st.upstream || st.tracksOther) && st.branch) {
 				acts.append(button('Publish branch', stagedCount ? '' : 'btn-primary', () => askPush(), !!busy));
 			} else if (st.unpushed.length) {
 				acts.append(button(`Push ${st.unpushed.length}`, stagedCount ? '' : 'btn-primary', () => askPush(), !!busy));
@@ -1200,6 +1201,12 @@
 		}, shown.level === 'err' || shown.action ? 15000 : 6000);
 	}
 
+	/** @param {number} n */
+	function commitCount(n) { return `${n} commit${n === 1 ? '' : 's'}`; }
+
+	/** The repository has nowhere to publish this branch to. */
+	function noRemote() { return !!st.branch && !st.upstream && !st.pushTarget; }
+
 	/** Where a push goes: the branch's upstream, or, when it has none of its own, where publishing would create it. */
 	function pushTarget() { return st.upstream && !st.tracksOther ? st.upstream : st.pushTarget || (st.branch ? 'origin/' + st.branch : 'origin'); }
 
@@ -1210,7 +1217,7 @@
 		confirm = {
 			kind: 'push',
 			title: publish ? 'Publish this branch?' : `Push to ${target.split('/')[0]}?`,
-			rows: [['To', target], ['Sends', `${st.unpushed.length} commit${st.unpushed.length === 1 ? '' : 's'}`], ['Force', 'never']],
+			rows: [['To', target], ['Sends', commitCount(st.unpushed.length)], ['Force', 'never']],
 			label: publish ? 'Confirm publish' : 'Confirm push',
 			run: () => void doPush(),
 		};

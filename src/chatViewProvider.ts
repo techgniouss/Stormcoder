@@ -443,6 +443,11 @@ type SessionPost = (message: Record<string, unknown> & { type: string }) => void
 
 const CHAT_MODE_VALUES: readonly string[] = ['ask', 'plan', 'edit', 'agent'];
 
+/** What a chat says when its worktree folder no longer exists. No path in it: this goes to every client, a paired phone included. */
+function worktreeGone(branch: string): string {
+	return `This chat's worktree folder is gone. What was committed there is on branch ${branch}. Start a new chat to go on.`;
+}
+
 /** A chat mode from a message field that crossed a transport boundary: anything else falls back. */
 function asChatMode(value: unknown, fallback: ChatMode = 'ask'): ChatMode {
 	return typeof value === 'string' && CHAT_MODE_VALUES.includes(value) ? value as ChatMode : fallback;
@@ -2165,6 +2170,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				this.postHistory();
 				this.postSessions();
 				this.postTranscript(restored.id);
+				// Said on opening, not only after the user has written a message it cannot take.
+				if (restored.worktree && !this.worktreeThere(restored.worktree.path)) {
+					this.bus.postTo(origin, { type: 'info', sessionId: restored.id, message: worktreeGone(restored.worktree.branch) });
+				}
 				break;
 			}
 			case 'setMode': {
@@ -3426,8 +3435,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		if (!this.scopedSends.has(message)) {
 			this.scopedSends.add(message);
 			const worktree = message.sessionId ? this.sessionStore.getSession(message.sessionId)?.worktree : undefined;
-			if (worktree && origin === WEBVIEW_SINK_ID && !fs.existsSync(worktree.path)) {
-				return this.rejectTurn(message, origin, true, `This chat's worktree folder is missing. Its work, if committed, is on branch ${worktree.branch}. Start a new chat to continue.`);
+			if (worktree && !this.worktreeThere(worktree.path) && origin === WEBVIEW_SINK_ID) {
+				return this.rejectTurn(message, origin, true, worktreeGone(worktree.branch));
 			}
 			return this.inSessionFolder(message.sessionId, message.runId, () => this.handleSend(message, origin, how));
 		}
@@ -3647,7 +3656,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		this.trackSessionSend(sessionId, how.once ? undefined : requestedMode, providerId, model);
 
 		if (mode === 'agent' && !this.modelToolCapable(providerId, provider, model)) {
-			fail(`The model "${model}" doesn't support Agent mode (tool calling). Pick a model marked 🔧 in the dropdown, or use Ask/Plan.`);
+			fail(`The model "${model}" doesn't support Agent mode (tool calling). Pick a model marked "tools" in the model menu, or use Ask or Plan.`);
 			return;
 		}
 
@@ -4314,6 +4323,30 @@ ${context.content}` }
 	}
 
 	/**
+	 * Whether a chat's worktree folder is there to work in. A project opened as a subfolder has
+	 * that subfolder of the checkout as its folder, and git keeps no empty folders: a branch switch
+	 * or a clean in the worktree can take it away with the checkout still there. Then it is made again.
+	 */
+	private worktreeThere(folder: string): boolean {
+		if (fs.existsSync(folder)) {
+			return true;
+		}
+		const project = projectFolders()?.[0]?.uri.fsPath;
+		const home = project && this.worktreeHome(project);
+		const inside = home ? path.relative(home, folder) : '';
+		const [checkout, ...rest] = inside.split(path.sep);
+		if (!home || !rest.length || !checkout || checkout === '..' || path.isAbsolute(inside) || !fs.existsSync(path.join(home, checkout, '.git'))) {
+			return false;
+		}
+		try {
+			fs.mkdirSync(folder, { recursive: true });
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
 	 * Runs one chat's work with that chat's worktree as the workspace, so the agent's tools,
 	 * its commands and the guardrails' confinement all apply to the worktree and not to the
 	 * project folder (see the host's `workspace.runInFolder`). A chat without a worktree runs
@@ -4332,8 +4365,7 @@ ${context.content}` }
 		}
 		if (!fs.existsSync(worktree.path)) {
 			const post = this.sessionPost(sessionId as string, runId);
-			// No path in the text: this message goes to every client, a paired phone included.
-			post({ type: 'error', message: `This chat's worktree folder is missing. Its work, if committed, is on branch ${worktree.branch}. Start a new chat to continue.` });
+			post({ type: 'error', message: worktreeGone(worktree.branch) });
 			post({ type: 'done' });
 			this.postTranscript(sessionId as string);
 			return;
