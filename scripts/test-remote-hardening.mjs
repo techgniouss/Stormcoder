@@ -25,7 +25,7 @@ assert.match(provider, /this\.runOriginLocal\.set\(sessionId, \{ runId, local: o
 // Undo: the checkpoint is not spliced before the restore, and survives a throw or leftovers.
 const undo = provider.slice(provider.indexOf('private async restoreLastRun'), provider.indexOf('/** Builds the per-run channel'));
 assert.ok(!/list\.splice\(index/.test(undo), 'undo must not remove the entry before restoring');
-assert.match(undo, /try \{\s*report = await entry\.checkpoint\.restore\(\)/);
+assert.match(undo, /try \{\s*report = await entry\.checkpoint\.restore\(/);
 assert.match(undo, /remaining\.length === 0/);
 
 // A failed save is logged and reported once per streak, never an unhandled rejection.
