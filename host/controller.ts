@@ -451,7 +451,8 @@ export class Controller {
 		}
 		// One spelling per folder (a trailing slash, or `c:` for `C:`), or trust and history would not be found again.
 		const target = [...this.state.trusted, ...this.state.recent].find(f => sameFolder(f, picked)) ?? path.resolve(picked);
-		const alreadyOpen = this.state.folder !== undefined && sameFolder(this.state.folder, target);
+		// With an engine on it: at the start the folder is only the one remembered from last time.
+		const alreadyOpen = this.context !== undefined && this.state.folder !== undefined && sameFolder(this.state.folder, target);
 		const trusted = this.state.trusted.includes(target);
 		if (alreadyOpen && trusted) {
 			return;

@@ -235,6 +235,11 @@ c.openChat('x'.repeat(201));
 	await c4.launch(one);
 	assert.deepEqual([open(), starts], [one, 1]);
 	c4.shutdownNow();
+	// The folder remembered from last time still has to be opened when nothing runs yet.
+	const c5 = new Controller(c4.opts, engine3, h => h);
+	await c5.openFolder(one);
+	assert.deepEqual([open(), starts], [one, 2]);
+	c5.shutdownNow();
 
 	assert.match(stopQuestion(1, 'quit').message, /^A chat is still running\. Stop it and quit\?$/);
 	assert.match(stopQuestion(3, 'update').message, /^3 chats are still running\. Stop them and restart to update\?$/);

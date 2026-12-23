@@ -111,14 +111,21 @@ function relaunch(): void {
 }
 
 /**
- * An app opened from the Dock or a desktop menu has the bare system PATH. Started now, so it
- * is usually done by the time the engine needs it; a terminal has already set the PATH up.
+ * An app opened from the Dock or a desktop menu has the bare system PATH; from a terminal it
+ * has the user's already.
  */
-const pathReady = process.platform !== 'win32' && !tty.isatty(0)
-	? adoptLoginShellPath(process.env.SHELL || os.userInfo().shell || undefined).then(
-		found => { if (!found) { logMain('warn', 'the login shell gave no PATH; keeping the one the app was started with'); } },
-		err => logMain('warn', 'the login shell could not be asked for its PATH', err instanceof Error ? err : String(err)))
-	: Promise.resolve();
+async function adoptUserPath(): Promise<void> {
+	if (process.platform === 'win32' || tty.isatty(0)) {
+		return;
+	}
+	try {
+		if (!await adoptLoginShellPath(process.env.SHELL || os.userInfo().shell || undefined)) {
+			logMain('warn', 'the login shell gave no PATH; keeping the one the app was started with');
+		}
+	} catch (err) {
+		logMain('warn', 'the login shell could not be asked for its PATH', err instanceof Error ? err : String(err));
+	}
+}
 
 const ASSET_SCHEME = 'stormcoder-asset';
 const APP_NAME = 'Stormcoder';
@@ -261,11 +268,11 @@ function showAttention(kind: AttentionKind, sessionId: string | undefined): void
 		return;
 	}
 	const note = new Notification({ title: APP_NAME, body: attentionText(kind) });
-	// Held until it is gone: once collected as garbage it would no longer hear the click.
-	openNotes.add(note);
-	note.on('close', () => openNotes.delete(note));
+	// Held on to, or it is collected as garbage and no longer hears the click. That can come long
+	// after the note left the screen, from the system's list of past ones, so the last few are kept.
+	recentNotes.push(note);
+	recentNotes.splice(0, recentNotes.length - 20);
 	note.on('click', () => {
-		openNotes.delete(note);
 		showWindow();
 		window?.webContents.send('app:navigate', { view: 'chat' });
 		controller.openChat(sessionId);
@@ -273,7 +280,7 @@ function showAttention(kind: AttentionKind, sessionId: string | undefined): void
 	note.show();
 }
 
-const openNotes = new Set<Notification>();
+const recentNotes: Notification[] = [];
 
 /** Brings the window to the front, making one if it was closed (macOS keeps running without). */
 function showWindow(): void {
@@ -450,6 +457,8 @@ function handleDeepLink(url: string): void {
 if (!app.requestSingleInstanceLock()) {
 	app.quit();
 } else {
+	// Started now, so it is usually done by the time the engine needs it.
+	const pathReady = adoptUserPath();
 	app.on('second-instance', (_e, argv, cwd) => {
 		if (closing) {
 			startAgain = true;
