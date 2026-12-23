@@ -280,6 +280,24 @@ test('the agent opens a skill by itself, and /<skill> uses one for a message', a
 	model.close();
 });
 
+test('the chat knows what fills its context: after each request, on request, and after /compact', async () => {
+	const model = await mock((r, n) => r.messages.at(-1).content?.includes?.('Summarize the conversation above') ? 'SUMMARY' : `Answer ${n} ${'long '.repeat(900)}`);
+	const app = await start({ port: model.port, files: { 'AGENTS.md': 'Use tabs.\n'.repeat(200) } });
+	const chat = app.id();
+	const command = async line => { app.post({ type: 'slash', sessionId: chat, command: line }); return app.wait(m => m.type === 'info' && /Context|Compacted/.test(m.message)); };
+	assert.match((await command('/context')).message, /Chat: 0\n/, 'before the first message too');
+	for (let i = 0; i < 6; i++) { await app.ask(`question number ${i} about it`); }
+	const { usage } = app.last('contextUsage');
+	assert.ok(usage.parts.rules > 400 && usage.parts.tools > 500 && usage.parts.chat > 5_000 && usage.used < usage.limit, JSON.stringify(usage));
+	assert.match((await command('/context')).message, /Rules, memory and skills: \d+/);
+	assert.match((await command('/compact')).message, /Compacted/);
+	assert.ok(app.last('contextUsage').usage.parts.chat < usage.parts.chat, 'the meter follows');
+	app.post({ type: 'createSession', activate: false });
+	const listed = await app.wait(m => m.type === 'sessions');
+	assert.equal(listed.sessions.find(s => s.id === chat).contextUsage.model, 'gpt-oss-120b', 'and is in every list of chats, so a reload has it');
+	model.close();
+});
+
 test('an error stays in the chat, and a restart after a crash offers to continue', async () => {
 	const model = await mock((_r, n) => n === 1 ? { status: 401, message: 'bad key' } : n === 2 ? { text: 'Working on it.', tool: { name: 'write_file', args: { path: 'a.txt', content: 'a' } } } : n === 3 ? { stream: 'Now the', hold: true } : 'ok');
 	const app = await start({ port: model.port });

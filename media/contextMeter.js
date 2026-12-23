@@ -31,6 +31,9 @@
 		return n < 1000 ? String(Math.round(n)) : n < 999500 ? `${short(n / 1000)}k` : `${Number((n / 1e6).toFixed(2))}M`;
 	}
 
+	/** How full, for people: a chat already past the point where it is summarized is simply full. @param {Usage} u */
+	function percent(u) { return Math.min(100, Math.round(u.used / Math.max(1, u.limit) * 100)); }
+
 	/** @param {string} tag @param {string} [className] @param {string} [text] */
 	function el(tag, className, text) {
 		const node = document.createElement(tag);
@@ -77,7 +80,7 @@
 			const u = usage;
 			const scale = Math.max(u.limit, u.used, 1);
 			const head = el('div', 'meter-head');
-			head.append(el('strong', '', `${tokens(u.used)} of ${tokens(u.limit)} tokens`), el('span', 'meter-share', `${Math.round(u.used / Math.max(1, u.limit) * 100)}%`));
+			head.append(el('strong', '', `${tokens(u.used)} of ${tokens(u.limit)} tokens`), el('span', 'meter-share', `${percent(u)}%`));
 			const bar = el('div', 'meter-bar');
 			bar.setAttribute('aria-hidden', 'true');
 			const list = el('dl', 'meter-parts');
@@ -122,11 +125,12 @@
 				button.classList.toggle('hidden', !usage);
 				if (!usage) { close(); return; }
 				const share = usage.used / usage.limit;
+				const full = percent(usage);
 				const loud = share >= LOUD;
 				fill.setAttribute('stroke-dashoffset', String(LENGTH * (1 - Math.min(1, share))));
 				button.classList.toggle('loud', loud);
-				label.textContent = loud ? `${Math.round(share * 100)}%` : '';
-				const text = `Context ${Math.round(share * 100)}% full`;
+				label.textContent = loud ? `${full}%` : '';
+				const text = `Context ${full}% full`;
 				button.setAttribute('aria-label', text);
 				button.title = `${text}: ${tokens(usage.used)} of ${tokens(usage.limit)} tokens`;
 				if (isOpen()) { draw(); }

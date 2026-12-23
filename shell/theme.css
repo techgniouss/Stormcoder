@@ -292,10 +292,11 @@ details.thinking .thinking-body { margin: 8px 0 4px 10px; padding: 2px 0 2px 14p
 .meter-bar { display: flex; gap: 2px; height: 6px; margin: 10px 0 12px; border-radius: var(--radius-control); overflow: hidden; background: var(--control); }
 .meter-part { min-width: 2px; background: var(--text-2); }
 .meter-dot { display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 2px; background: var(--text-2); }
-/* One hue in four strengths: these are parts of a whole, not states. */
-.meter-part.rules, .meter-dot.rules { opacity: .74; }
-.meter-part.tools, .meter-dot.tools { opacity: .5; }
-.meter-part.chat, .meter-dot.chat { opacity: 1; background: var(--accent); }
+/* One hue in four strengths: these are parts of a whole, not states. The chat, the part that grows, is the strongest. */
+.meter-part.instructions, .meter-dot.instructions { opacity: .62; }
+.meter-part.rules, .meter-dot.rules { opacity: .42; }
+.meter-part.tools, .meter-dot.tools { opacity: .28; }
+.meter-part.chat, .meter-dot.chat { background: var(--text); }
 .meter-parts { display: grid; gap: 5px; margin: 0; }
 .meter-parts > div { display: flex; justify-content: space-between; gap: 12px; }
 .meter-parts dt, .meter-parts dd { margin: 0; }

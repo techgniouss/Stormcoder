@@ -46,7 +46,7 @@ export function shortTokens(n: number): string {
 export function describeContextUsage(u: ContextUsage): string {
 	const line = (label: string, n: number): string => `- ${label}: ${shortTokens(n)}`;
 	return [
-		`**Context**: about ${shortTokens(u.used)} of ${shortTokens(u.limit)} tokens (${Math.round(u.used / Math.max(1, u.limit) * 100)}%) with ${u.model}`,
+		`**Context**: about ${shortTokens(u.used)} of ${shortTokens(u.limit)} tokens (${Math.min(100, Math.round(u.used / Math.max(1, u.limit) * 100))}%) with ${u.model}`,
 		line('Instructions', u.parts.instructions),
 		line('Rules, memory and skills', u.parts.rules),
 		line('Tools', u.parts.tools),
