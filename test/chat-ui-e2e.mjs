@@ -334,6 +334,24 @@ try {
 	assert.equal(await column(), long);
 	await chat.locator('.chat-tab').last().click();
 
+	// A very long chat: every step of it is kept, and the page is laid out once for all of it, not once a row.
+	await chat.locator('.tab-add').click();
+	await chat.locator('#messages.is-empty').waitFor();
+	const longId = await chat.locator('.chat-tab.active').getAttribute('data-sid');
+	await chat.locator('#messages').evaluate(el => {
+		const own = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+		/** @type {any} */ (window).__scrolls = 0;
+		Object.defineProperty(el, 'scrollTop', { configurable: true, get() { return own?.get?.call(this); }, set(v) { /** @type {any} */ (window).__scrolls++; own?.set?.call(this, v); } });
+	});
+	await deliver({ type: 'transcript', sessionId: longId, messages: [
+		{ id: 'u', role: 'user', content: 'a long job' },
+		...Array.from({ length: 700 }, (_, i) => ({ id: 'e' + i, role: 'assistant', content: '', kind: 'event', event: { type: 'tool', id: 'c' + i, name: 'read_file', args: { path: `src/f${i}.ts` }, result: 'x' } })),
+		{ id: 'a', role: 'assistant', content: 'The long job is done.' },
+	] });
+	await chat.getByText('The long job is done.').waitFor();
+	assert.equal(await chat.locator('#messages .tool').count(), 700, 'no step is dropped');
+	assert.ok(await chat.locator('#messages').evaluate(() => /** @type {any} */ (window).__scrolls) <= 4);
+
 	// 14. In a narrow window every picker can still be read.
 	await page.setViewportSize({ width: 640, height: 700 });
 	await page.waitForTimeout(300);

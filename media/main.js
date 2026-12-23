@@ -95,7 +95,8 @@
 	 * @type {Map<string, any[]>}
 	 */
 	const sessionEvents = new Map();
-	const EVENT_CAP = 500;
+	/** Per chat. Rows are only drawn with the messages around them (WINDOW_STEP), so this bounds memory, not drawing. */
+	const EVENT_CAP = 5000;
 	/**
 	 * @param {Session} s
 	 * @param {any} ev
@@ -1591,7 +1592,8 @@
 		mark.setAttribute('aria-hidden', 'true');
 		mark.innerHTML = pickToolGlyph();
 		summary.insertBefore(mark, summary.firstChild);
-		head.append(label, summary);
+		// The space is not drawn; it keeps the two apart when the row is read out.
+		head.append(label, ' ', summary);
 		// Nothing to open until there is output (or a delegate's own calls).
 		head.addEventListener('click', e => { if (!wrap.classList.contains('has-output')) { e.preventDefault(); } });
 		const out = document.createElement('pre');
@@ -1839,6 +1841,9 @@
 	 * @param {boolean} [force]
 	 */
 	function scrollToBottom(force = false) {
+		// While a whole transcript is being drawn, drawTranscript scrolls once at the end: measuring
+		// after every row laid the page out hundreds of times and made a long chat slow to open.
+		if (rebuilding && !force) { return; }
 		if (!force && !followOutput) {
 			jumpEl.classList.remove('hidden');
 			return;
@@ -2719,22 +2724,22 @@
 				<p class="hint">Works with any OpenAI-compatible server: Ollama, LM Studio, llama.cpp, vLLM and similar, on this computer or elsewhere. Only the address is needed; add an API key only if your server asks for one.</p>
 				<label class="field-label">Server address</label>
 				<div class="provider-row">
-					<input type="text" class="base-url-input" placeholder="http://localhost:11434/v1" value="${escapeHtml(p.baseUrlOverride || '')}" />
+					<input type="text" class="base-url-input" aria-label="${escapeHtml(p.label)} server address" placeholder="http://localhost:11434/v1" value="${escapeHtml(p.baseUrlOverride || '')}" />
 					<button class="save-base-url">Save</button>
 				</div>
 				<label class="field-label">Model name</label>
 				<div class="provider-row">
-					<input type="text" class="custom-model-input" placeholder="llama3.1" value="${escapeHtml(p.model || '')}" />
+					<input type="text" class="custom-model-input" aria-label="${escapeHtml(p.label)} model name" placeholder="llama3.1" value="${escapeHtml(p.model || '')}" />
 					<button class="save-custom-model" title="Used when the server does not list its models. Models it does list appear in the model picker.">Save</button>
 				</div>
 				<label class="field-label">API key (optional)</label>` : ''}
 				<div class="provider-row">
-					<input type="password" class="key-input" placeholder="${p.requiresApiKey ? 'Paste API key…' : isCustom ? 'Only if your server needs one…' : 'Paste API key… (optional)'}" />
+					<input type="password" class="key-input" aria-label="${escapeHtml(p.label)} API key" placeholder="${p.requiresApiKey ? 'Paste API key…' : isCustom ? 'Only if your server needs one…' : 'Paste API key… (optional)'}" />
 					${hasAccountId ? '' : '<button class="save-key">Add key</button>'}
 				</div>
 				${hasAccountId ? `
 				<div class="provider-row">
-					<input type="text" class="account-id-input" placeholder="Cloudflare account id…"
+					<input type="text" class="account-id-input" aria-label="Cloudflare account id" placeholder="Cloudflare account id…"
 						value="${escapeHtml(p.cloudflareAccountId || '')}" />
 					<button class="save-credentials" title="Saves the API token above together with this account id">Save</button>
 				</div>` : ''}
@@ -2751,7 +2756,7 @@
 				<details class="provider-advanced">
 					<summary>Base URL</summary>
 					<div class="provider-row">
-						<input type="text" class="base-url-input"
+						<input type="text" class="base-url-input" aria-label="${escapeHtml(p.label)} base URL"
 							placeholder="${p.id === 'custom' ? 'http://localhost:11434/v1' : 'Default endpoint'}"
 							value="${escapeHtml(p.baseUrlOverride || '')}" />
 						<button class="save-base-url">Save</button>
@@ -2761,7 +2766,7 @@
 				<details class="provider-advanced">
 					<summary>Additional API keys${p.extraApiKeyCount ? ` (${p.extraApiKeyCount} saved)` : ''}</summary>
 					<div class="provider-row">
-						<textarea class="extra-keys-input" rows="3"
+						<textarea class="extra-keys-input" aria-label="${escapeHtml(p.label)} additional keys" rows="3"
 							placeholder="${p.id === 'web_gemini'
 								? 'One Chrome user-data-directory path per line — one per additional Google account, rotated in the same way a backup key would be'
 								: 'One backup key per line — replaces the saved backup keys; use Add key to add one account at a time'}"></textarea>

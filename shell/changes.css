@@ -69,6 +69,7 @@
 .ch-a { background: var(--pill-positive-bg); }
 .ch-a b { color: var(--pill-positive-ink); }
 .ch-d { background: var(--pill-negative-bg); }
+.ch-a i, .ch-d i { color: var(--muted); }
 .ch-d b { color: var(--pill-negative-ink); }
 .ch-ln { position: relative; }
 .ch-ln[data-n] i { cursor: pointer; }
