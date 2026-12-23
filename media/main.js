@@ -1730,6 +1730,7 @@
 			&& !el.classList.contains('steering') && !el.classList.contains('agent-message');
 		const isAnswer = el => el.classList.contains('assistant') && !el.classList.contains('info')
 			&& !el.classList.contains('error') && !el.classList.contains('page');
+		const isStep = el => el.matches('.tool, .tool-group');
 		// A step that is tried again is not news once the run has got past it.
 		const isTrouble = el => el.matches('.message.info') && /\b(?:could not|failed|unavailable|refused)\b/i.test(el.textContent || '') && !/retrying/i.test(el.textContent || '');
 		const flush = () => {
@@ -1739,7 +1740,14 @@
 			let answer = els_.length - 1;
 			while (answer >= 0 && !isAnswer(els_[answer])) { answer--; }
 			// Work after the last words means they were not the answer (a stopped run).
-			if (answer < 1 || els_.slice(answer + 1).some(el => el.matches('.tool, .tool-group'))) { return; }
+			if (answer < 1 || els_.slice(answer + 1).some(isStep)) { return; }
+			// A reviewer's verdict comes with the answer it is about, not in place of it.
+			const phase = els_.slice(0, answer).map(el => el.classList.contains('auto-phase')).lastIndexOf(true);
+			if (phase > 0 && !els_.slice(phase, answer).some(isStep)) {
+				let before = phase - 1;
+				while (before > 0 && !isAnswer(els_[before]) && !isStep(els_[before])) { before--; }
+				if (before > 0 && isAnswer(els_[before])) { answer = before; }
+			}
 			const work = els_.slice(0, answer);
 			const steps = work.reduce((n, el) => n + (el.classList.contains('tool') ? 1 : 0) + (el.classList.contains('tool-group') ? el.querySelectorAll(':scope > .tool-group-body > .tool').length : 0), 0);
 			const inside = work.filter(el => !el.matches('.tool-error, .message.error, .message.page, .prompt-open, .run-mark') && !isTrouble(el));

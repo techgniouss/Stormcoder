@@ -627,6 +627,13 @@ try {
 	await phone.locator('#status.status-ok').waitFor({ timeout: 30000 });
 	await waitAssistant('The slow answer arrived in full after the link came back.', 30000);
 	await stopGone(15000);
+	// After a reconnect the phone holds the newest part of a long chat, and asks for the rest a page at a time.
+	const earlier = phone.locator('.load-earlier');
+	for (let page = 0; page < 10 && await earlier.count(); page++) {
+		const shown = await phone.locator('#messages > *').count();
+		await earlier.tap();
+		await until('the earlier messages', async () => await phone.locator('#messages > *').count() > shown);
+	}
 	const all = await assistantText();
 	assert.ok(all.some(t => t.includes('Hello from the mock model.')), 'earlier replies are still there');
 	assert.ok(all.some(t => t.includes('Wrote remote-e2e.txt.')), 'earlier agent replies are still there');

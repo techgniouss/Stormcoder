@@ -760,24 +760,32 @@ dangling: {
 		fsMod.symlinkSync(pathMod.join(outside, 'new.txt'), pathMod.join(ws, 'dangling'));
 		fsMod.symlinkSync(pathMod.join(outside, 'nodir'), pathMod.join(ws, 'dir'));
 		fsMod.symlinkSync(pathMod.join(ws, 'inner.txt'), pathMod.join(ws, 'inside'));
+		// The same project under a second name, which a link inside it uses.
+		fsMod.symlinkSync(ws, pathMod.join(base, 'alias'), 'junction');
+		fsMod.symlinkSync(pathMod.join(base, 'alias', 'other.txt'), pathMod.join(ws, 'by-alias'));
 	} catch {
 		canLink = false; // creating symlinks needs elevation on Windows: nothing to assert here
 	}
+	const savedJoin = vscodeStub.Uri.joinPath;
 	try {
 		if (!canLink) { break dangling; }
 		reset({});
+		vscodeStub.Uri.joinPath = (b, ...parts) => uri(pathMod.join(b.fsPath, ...parts));
 		setFolders([[ws, 'ws']]);
 		for (const p of ['dangling', 'dir/f.txt']) {
 			const got = await run('write_file', { path: p, content: 'x' });
 			assert.strictEqual(got.isError, true, `blocked: ${p}`);
-			assert.match(got.result, /outside the workspace|escapes the workspace/);
+			assert.match(got.result, /outside the workspace/);
 		}
 		assert.strictEqual(files.size, 0, 'nothing was written');
 		const ok = await run('write_file', { path: 'inside', content: 'x' });
 		assert.strictEqual(ok.isError, false, 'a dangling link that stays inside the workspace is fine');
+		const alias = await run('write_file', { path: 'by-alias', content: 'x' });
+		assert.strictEqual(alias.isError, false, `and so is one that names the project another way: ${alias.result}`);
 		const fresh = await run('write_file', { path: 'new/dir/a.txt', content: 'x' });
 		assert.strictEqual(fresh.isError, false, 'an ordinary new path is fine');
 	} finally {
+		vscodeStub.Uri.joinPath = savedJoin;
 		fsMod.rmSync(base, { recursive: true, force: true });
 		setFolders([[ROOT, 'repo']]);
 	}

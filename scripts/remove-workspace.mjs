@@ -18,7 +18,7 @@ export async function removeWorkspace(dir, ms = 10_000) {
 			return;
 		} catch (err) {
 			if (process.platform === 'win32' && !list && Date.now() - started > 1_000) {
-				list = spawnSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ge 1000 -and $_.Name -match "node|sh|cmd|npm|git|taskkill|conhost" } | ForEach-Object { "$($_.ProcessId) parent $($_.ParentProcessId) $($_.CreationDate.ToString("HH:mm:ss.fff")) $($_.Name) $($_.CommandLine)" }`], { encoding: 'utf8' }).stdout;
+				list = spawnSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ge 1000 -and $_.CreationDate -gt (Get-Date).AddMinutes(-3) } | ForEach-Object { "$($_.ProcessId) parent $($_.ParentProcessId) $($_.CreationDate.ToString("HH:mm:ss.fff")) $($_.Name) $($_.CommandLine)" }`], { encoding: 'utf8' }).stdout;
 			}
 			if (Date.now() - started > ms) {
 				throw new Error(`${err.message}\nThis is ${process.pid}, now ${new Date().toISOString()}. Still running:\n${list ?? ''}`);

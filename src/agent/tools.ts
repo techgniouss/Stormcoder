@@ -1307,7 +1307,8 @@ export async function linkEscape(target: WorkspacePath, g: Guardrails): Promise<
 	for (let probe = target.uri.fsPath; ;) {
 		try {
 			const real = await fsp.realpath(probe);
-			return outside(nodePath.relative(root, real)) ? blocked(real) : protectedHit(nodePath.join(real, tail));
+			const whole = nodePath.join(real, tail);
+			return outside(nodePath.relative(root, real)) ? blocked(whole) : protectedHit(whole);
 		} catch {
 			// realpath fails for a dangling link too, and climbing to the parent would then
 			// approve a write that creates the link's target. Look at the probe itself.
@@ -1321,16 +1322,14 @@ export async function linkEscape(target: WorkspacePath, g: Guardrails): Promise<
 				if (!info.isSymbolicLink() || ++hops > 40) {
 					return `Writing ${target.display} is blocked: ${probe} could not be resolved safely.`;
 				}
-				const dest = nodePath.resolve(nodePath.dirname(probe), await fsp.readlink(probe));
-				if (outside(nodePath.relative(root, dest))) {
-					return blocked(dest);
-				}
-				probe = dest;
+				// Not judged by its spelling: it can name the project through another link or a Windows
+				// short name. The nearest folder that exists says where it really is.
+				probe = nodePath.resolve(nodePath.dirname(probe), await fsp.readlink(probe));
 				continue;
 			}
 			const parent = nodePath.dirname(probe);
 			if (parent === probe) {
-				return undefined;
+				return hops ? blocked(nodePath.join(probe, tail)) : undefined;
 			}
 			tail = tail ? nodePath.join(nodePath.basename(probe), tail) : nodePath.basename(probe);
 			probe = parent;
