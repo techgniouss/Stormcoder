@@ -256,4 +256,18 @@ assert.deepStrictEqual(
 	await assert.rejects(provider.testConnection('sk-ant-oat-x', 'https://api.anthropic.com/v1', signal), /Sign in again/);
 }
 
+// 11. A reply the user stops still counts: its prompt was sent and charged.
+{
+	const { setUsageSink } = await import(new URL('../out/usage/usageLog.js', import.meta.url));
+	const used = [];
+	setUsageSink({ record: (_provider, _model, usage) => used.push(usage) });
+	const stop = new AbortController();
+	globalThis.fetch = async () => new Response(new ReadableStream({
+		start(c) { c.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 70, cache_read_input_tokens: 30, output_tokens: 1 } } })}\n\n`)); setTimeout(() => stop.abort(), 20); },
+	}), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+	await assert.rejects(new AnthropicProvider().streamChat(request('claude-opus-5-6', { signal: stop.signal })));
+	assert.deepStrictEqual(used.map(u => [u.input, u.cacheRead]), [[70, 30]]);
+	setUsageSink(undefined);
+}
+
 console.log('test-anthropic: all assertions passed');
