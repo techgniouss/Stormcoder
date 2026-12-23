@@ -7,9 +7,13 @@
 	const ORIGIN = location.origin;
 	const $ = id => document.getElementById(id);
 
-	/** 'dark' or 'light'; the choice is remembered, and the first run follows the system. */
-	let theme = 'dark';
-	try { theme = localStorage.getItem('sc-theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'); } catch (e) { /* storage unavailable */ }
+	const systemLight = matchMedia('(prefers-color-scheme: light)');
+	/** What the user chose: 'system' (also when nothing was chosen yet), 'light' or 'dark'. */
+	let themeChoice = 'system';
+	try { const saved = localStorage.getItem('sc-theme'); if (saved === 'light' || saved === 'dark') { themeChoice = saved; } } catch (e) { /* storage unavailable */ }
+	const resolveTheme = () => themeChoice === 'system' ? (systemLight.matches ? 'light' : 'dark') : themeChoice;
+	/** The theme on screen: 'dark' or 'light'. */
+	let theme = resolveTheme();
 	document.documentElement.dataset.theme = theme;
 	if (api.setChrome) { api.setChrome(theme); }
 
@@ -19,6 +23,8 @@
 	let current = 'chat';
 	/** Area to select once the settings frame has finished loading. */
 	let pendingArea = null;
+	/** Things to do in the chat frame once it has finished loading. @type {string[]} */
+	const pendingActs = [];
 	let appState = { folder: null, recent: [], trusted: false, userDataDir: '', commands: [] };
 	/** @type {Array<{id: string, title: string}>} */
 	let hostCommands = [];
@@ -41,11 +47,12 @@
 		frames[view].addEventListener('load', () => {
 			if (!frames[view].src || frames[view].src === 'about:blank') { return; }
 			frameReady[view] = true;
-			navFrame(view, { theme: theme });
+			navFrame(view, { theme: theme, themeChoice: themeChoice });
 			if (view === 'settings' && pendingArea) {
 				navFrame('settings', { area: pendingArea });
 				pendingArea = null;
 			}
+			if (view === 'chat') { for (const act of pendingActs.splice(0)) { navFrame('chat', { act }); } }
 		});
 	}
 
@@ -58,8 +65,22 @@
 		} else if (d.mj === 'key') {
 			// Only the chat and settings frames, from this origin, and not while a dialog or the palette is up.
 			const fromFrame = e.origin === ORIGIN && (e.source === frames.chat.contentWindow || e.source === frames.settings.contentWindow);
-			if (!fromFrame || document.querySelector('.overlay:not(.hidden)') || !/^([1-5,k?])$/.test(String(d.key))) { return; }
+			if (!fromFrame || overlayOpen() || !/^([1-5,kwn?]|tab|shift\+tab)$/.test(String(d.key))) { return; }
 			shortcut(d.key);
+		} else if (d.mj === 'at') {
+			// A frame changed what it shows by itself (History closed, another settings area): keep the rail and title in step.
+			const view = String(d.view);
+			if (e.source === frames.chat.contentWindow && (view === 'chat' || view === 'history') && (current === 'chat' || current === 'history')) { mark(view); }
+			if (e.source === frames.settings.contentWindow && SETTINGS_VIEWS.includes(view) && SETTINGS_VIEWS.includes(current)) { mark(view); }
+		} else if (d.mj === 'theme' && e.source === frames.settings.contentWindow) {
+			chooseTheme(d.choice);
+		} else if (d.mj === 'go' && (e.source === frames.chat.contentWindow || e.source === frames.settings.contentWindow)) {
+			// The few places a frame may send the person; each is something they pressed a button for.
+			if (d.to === 'providers') { navigate('settings', undefined, 'providers'); }
+			else if (d.to === 'chat') { navigate('chat'); }
+			else if (d.to === 'openFolder') { api.command('app.openFolder'); }
+			else if (d.to === 'newScratch') { api.command('app.newScratch'); }
+			else if (d.to === 'settingsFile') { openSettingsFile(); }
 		} else if (d.mj === 'openChanges' && e.source === frames.chat.contentWindow) {
 			navigate('changes', Array.isArray(d.files) ? d.files.map(String) : undefined);
 		}
@@ -75,6 +96,9 @@
 	/** The folder the Changes view last read, so a switch clears it. */
 	let lastFolder = null;
 	let storageToastShown = false;
+	/** The chat tabs and the archive, titles only, for the palette. */
+	let openChats = [];
+	let pastChats = [];
 	/** True while any chat tab has a run in flight; drives the run line and the rail dot. */
 	function setBusy(busy) {
 		// A run that just ended may have changed files: refresh the Changes badge and view.
@@ -88,6 +112,11 @@
 	api.onViewMessage(({ view, message }) => {
 		if (message && message.type === 'sessions' && Array.isArray(message.sessions)) {
 			setBusy(message.sessions.some(x => x && x.streaming));
+			openChats = message.sessions.filter(x => x && typeof x.id === 'string')
+				.map(x => ({ id: x.id, title: String(x.title || 'New chat'), streaming: !!x.streaming, active: x.id === message.activeSessionId }));
+		}
+		if (view === 'chat' && message && message.type === 'history' && Array.isArray(message.history)) {
+			pastChats = message.history.filter(x => x && typeof x.id === 'string').map(x => ({ id: x.id, title: String(x.title || 'Untitled chat'), savedAt: Number(x.savedAt) || 0 }));
 		}
 		if (message && message.type === 'checkpoint' && Array.isArray(message.files)) {
 			StormChanges.noteAgentFiles(message.files);
@@ -102,22 +131,34 @@
 		frames[view].src = frameUrl(view);
 	});
 
-	function setTheme(next) {
-		theme = next === 'light' ? 'light' : 'dark';
+	/** Applies and remembers a theme choice: 'system', 'light' or 'dark'. */
+	function chooseTheme(choice) {
+		themeChoice = choice === 'light' || choice === 'dark' ? choice : 'system';
+		try { localStorage.setItem('sc-theme', themeChoice); } catch (e) { /* storage unavailable */ }
+		applyTheme();
+	}
+	const setTheme = next => chooseTheme(next === 'light' ? 'light' : 'dark');
+
+	/** Repaints the shell and both frames in the theme the choice leads to. */
+	function applyTheme() {
+		theme = resolveTheme();
 		const root = document.documentElement;
 		root.classList.add('theme-switching');
 		// Tell the frames first so they repaint in the same frame as the shell, then flip the shell.
-		for (const view of Object.keys(frames)) { navFrame(view, { theme: theme }); }
+		for (const view of Object.keys(frames)) { navFrame(view, { theme: theme, themeChoice: themeChoice }); }
 		root.dataset.theme = theme;
 		if (api.setChrome) { api.setChrome(theme); }
-		try { localStorage.setItem('sc-theme', theme); } catch (e) { /* storage unavailable */ }
 		requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('theme-switching')));
 		setTimeout(() => root.classList.remove('theme-switching'), 150);
 	}
 	window.__setTheme = setTheme;
+	systemLight.addEventListener('change', () => { if (themeChoice === 'system') { applyTheme(); } });
 	$('themeBtn').addEventListener('click', () => setTheme(theme === 'light' ? 'dark' : 'light'));
 
 	// ------------------------------------------------------------------ navigation
+
+	/** Things the menu and shortcuts can do to chat tabs. */
+	const CHAT_ACTS = ['newChat', 'closeChat', 'nextChat', 'prevChat'];
 
 	function showFrame(view) {
 		for (const [name, el] of Object.entries(frames)) { el.classList.toggle('hidden', name !== view); }
@@ -130,6 +171,8 @@
 		try { el.contentWindow.focus(); } catch (e) { /* cross-origin focus is best effort */ }
 	}
 
+	/** Rail destinations that live in the settings frame. */
+	const SETTINGS_VIEWS = ['settings', 'skills', 'mcp'];
 	const TITLES = { chat: 'Chat', history: 'History', changes: 'Changes', skills: 'Skills', mcp: 'MCP servers', settings: 'Settings' };
 
 	/** Slides the single accent indicator to the active rail button. */
@@ -161,8 +204,27 @@
 		placeIndicator();
 	}
 
-	/** @param {string} viewKey @param {string[]} [files] Paths for the Changes view to select first. */
-	function navigate(viewKey, files) {
+	/** Whether a dialog, the palette or a sheet is up; the page behind it takes no shortcuts then. */
+	function overlayOpen() { return !!document.querySelector('.overlay:not(.hidden)'); }
+
+	/** Does something in the chat frame (see `stormcoder-nav` in frame.js), once it is there. @param {string} act */
+	function inChat(act) {
+		navigate('chat');
+		if (frameReady.chat) { navFrame('chat', { act }); } else { pendingActs.push(act); }
+	}
+
+	/** Shows the chat and its next, previous or a new tab; closes the current one. */
+	function chatTab(what) {
+		// From another view, closing brings the chat back first: a tab nobody can see is not closed.
+		if (what === 'closeChat' && current !== 'chat' && !(panelOpen && current === 'changes')) { navigate('chat'); return; }
+		inChat(what);
+	}
+
+	/**
+	 * @param {string} viewKey @param {string[]} [files] Paths for the Changes view to select first.
+	 * @param {string} [settingsArea] A settings area to open; without one, Settings returns to the last.
+	 */
+	function navigate(viewKey, files, settingsArea) {
 		const prev = current;
 		mark(viewKey);
 		if (viewKey === 'changes') {
@@ -190,7 +252,7 @@
 			navFrame('chat', { to: viewKey });
 			return;
 		}
-		const area = viewKey === 'settings' ? 'providers' : viewKey;
+		const area = settingsArea || (viewKey === 'settings' ? 'last' : viewKey);
 		if (frameReady.settings) {
 			navFrame('settings', { area: area });
 		} else {
@@ -201,7 +263,11 @@
 		api.command('stormcoder.openSettings');
 	}
 
-	api.onNavigate(({ view }) => navigate(view));
+	api.onNavigate(({ view }) => {
+		// The native menu's shortcuts arrive here even while a question is on screen.
+		if (overlayOpen()) { return; }
+		if (CHAT_ACTS.includes(view)) { chatTab(view); } else { navigate(view); }
+	});
 	StormChanges.setDocked(docked);
 	window.addEventListener('changes-dock', () => {
 		docked = !docked;
@@ -212,7 +278,7 @@
 	});
 	// A window narrowed below the dock width falls back to the full-width view.
 	window.addEventListener('resize', () => { if (panelOpen && !canDock()) { panelOpen = false; navigate('changes'); } });
-	api.onPalette(() => openCommands());
+	api.onPalette(() => { if (closeCommands) { closeCommands(); } else if (!overlayOpen()) { openCommands(); } });
 	for (const btn of document.querySelectorAll('.rail-btn[data-view]')) {
 		btn.addEventListener('click', () => navigate(btn.dataset.view));
 	}
@@ -228,15 +294,20 @@
 		else if (key === '3') { navigate('skills'); }
 		else if (key === '4') { navigate('mcp'); }
 		else if (key === '5') { navigate('changes'); }
+		else if (key === 'n') { chatTab('newChat'); }
+		else if (key === 'w') { chatTab('closeChat'); }
+		else if (key === 'tab') { chatTab('nextChat'); }
+		else if (key === 'shift+tab') { chatTab('prevChat'); }
 		else if (key === '?') { openShortcuts(); }
 	}
 	window.addEventListener('keydown', e => {
 		// While a dialog or the palette is up the page behind it does not take shortcuts (the palette handles its own Esc).
-		if (document.querySelector('.overlay:not(.hidden)')) { return; }
+		if (overlayOpen()) { return; }
 		const t = e.target;
 		const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
 		if (e.key === '?' && !typing && !e.ctrlKey && !e.metaKey) { e.preventDefault(); shortcut('?'); return; }
-		if ((e.ctrlKey || e.metaKey) && /^[1-5,k]$/i.test(e.key)) {
+		if (e.ctrlKey && e.key === 'Tab') { e.preventDefault(); shortcut(e.shiftKey ? 'shift+tab' : 'tab'); return; }
+		if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && /^[1-5,kwn]$/i.test(e.key)) {
 			e.preventDefault();
 			shortcut(e.key.toLowerCase());
 		}
@@ -272,10 +343,9 @@
 			const foot = $('paletteFoot');
 			const items = opts.items || [];
 			const picked = new Set(items.map((it, i) => it.picked ? i : -1).filter(i => i >= 0));
+			/** Items on screen, in order, each with its index in `items` and its row. */
 			let shown = [];
 			let selected = 0;
-
-			const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 			input.setAttribute('role', 'combobox');
 			input.setAttribute('aria-autocomplete', 'list');
 			input.setAttribute('aria-expanded', String(opts.mode !== 'input'));
@@ -293,17 +363,13 @@
 			setFoot(foot, opts.mode === 'input' ? [['Enter', 'confirm'], ['Esc', 'cancel']]
 				: opts.many ? [['Space', 'toggle'], ['Enter', 'confirm'], ['Esc', 'cancel']] : [['\u2191\u2193', 'move'], ['Enter', 'choose'], ['Esc', 'close']]);
 
-			function matches(it, q) {
-				if (!q) { return true; }
-				const hay = (it.label + ' ' + (it.description || '') + ' ' + (it.detail || '')).toLowerCase();
-				return q.toLowerCase().split(/\s+/).every(w => hay.includes(w));
-			}
-
 			function render() {
 				const q = opts.mode === 'input' ? '' : input.value.trim();
-				shown = items.map((it, i) => ({ it, i })).filter(x => matches(x.it, q));
+				// Ranked while typing; as given (with its group headings) while the box is empty.
+				shown = StormFuzzy.rank(items, q, opts.recent).map(i => ({ it: items[i], i, row: null })).filter(x => q || !x.it.searchOnly);
 				if (selected >= shown.length) { selected = Math.max(0, shown.length - 1); }
 				list.textContent = '';
+				let group = '';
 				if (!shown.length && opts.mode !== 'input') {
 					const li = document.createElement('li');
 					li.className = 'empty';
@@ -312,7 +378,16 @@
 					return;
 				}
 				shown.forEach((x, n) => {
+					if (!q && x.it.group && x.it.group !== group) {
+						group = x.it.group;
+						const head = document.createElement('li');
+						head.className = 'head';
+						head.setAttribute('role', 'presentation');
+						head.textContent = group;
+						list.appendChild(head);
+					}
 					const li = document.createElement('li');
+					x.row = li;
 					li.setAttribute('role', 'option');
 					li.id = 'paletteOpt' + n;
 					li.setAttribute('aria-selected', String(n === selected));
@@ -325,11 +400,18 @@
 					label.className = 'label';
 					highlight(label, x.it.label.replace(/\$\([a-z-]+\)\s*/g, ''), q);
 					li.appendChild(label);
-					if (x.it.description) {
+					const about = x.it.description || (q ? x.it.group : '');
+					if (about) {
 						const d = document.createElement('span');
 						d.className = 'desc';
-						d.textContent = x.it.description.replace(/\$\([a-z-]+\)\s*/g, '');
+						d.textContent = about.replace(/\$\([a-z-]+\)\s*/g, '');
 						li.appendChild(d);
+					}
+					if (x.it.keys) {
+						const k = document.createElement('span');
+						k.className = 'keys-k';
+						for (const key of x.it.keys) { const kb = document.createElement('kbd'); kb.textContent = key; k.appendChild(kb); }
+						li.appendChild(k);
 					}
 					if (x.it.detail) {
 						const d = document.createElement('span');
@@ -360,10 +442,11 @@
 			}
 
 			function markSelected() {
-				[...list.children].forEach((li, n) => li.setAttribute('aria-selected', String(n === selected)));
-				const el = list.children[selected];
-				if (el && el.id) { input.setAttribute('aria-activedescendant', el.id); } else { input.removeAttribute('aria-activedescendant'); }
-				if (el && el.scrollIntoView) { el.scrollIntoView({ block: 'nearest' }); }
+				shown.forEach((x, n) => { if (x.row) { x.row.setAttribute('aria-selected', String(n === selected)); } });
+				const el = shown[selected] && shown[selected].row;
+				if (el) { input.setAttribute('aria-activedescendant', el.id); } else { input.removeAttribute('aria-activedescendant'); }
+				// The first row scrolls all the way up, so its group heading is seen too.
+				if (selected === 0) { list.scrollTop = 0; } else if (el) { el.scrollIntoView({ block: 'nearest' }); }
 			}
 
 			function finish(value) {
@@ -373,7 +456,8 @@
 				overlay.removeEventListener('mousedown', onBackdrop);
 				overlay.removeEventListener('keydown', onOverlayKey);
 				input.removeAttribute('aria-activedescendant');
-				if (previousFocus && previousFocus.isConnected) { try { previousFocus.focus({ preventScroll: true }); } catch { /* element gone */ } }
+				if (opts.commands) { closeCommands = null; }
+				release();
 				resolve(value);
 			}
 
@@ -390,6 +474,7 @@
 
 			function onKey(e) {
 				if (e.key === 'Escape') { e.preventDefault(); finish(undefined); }
+				else if (opts.commands && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); e.stopPropagation(); finish(undefined); }
 				else if (e.key === 'Enter') {
 					e.preventDefault();
 					if (opts.mode === 'input') { finish(input.value); }
@@ -399,11 +484,18 @@
 				else if (e.key === 'ArrowUp') { e.preventDefault(); selected = Math.max(0, selected - 1); markSelected(); }
 				else if (e.key === ' ' && opts.many && !input.value) { e.preventDefault(); choose(selected); }
 			}
-			function onInput() { selected = 0; render(); }
+			function onInput() { selected = 0; render(); markSelected(); }
 			/** Esc closes even when focus is on the card's padding rather than the input. */
 			function onOverlayKey(e) { if (e.key === 'Escape' && e.target !== input) { e.preventDefault(); finish(undefined); } }
-			function onBackdrop(e) { if (e.target === overlay) { finish(undefined); } }
+			function onBackdrop(e) {
+				if (e.target !== overlay) { return; }
+				// A box that waits for something from the browser (a key, a code) is clicked to come back to it, not to leave it.
+				if (opts.sticky) { e.preventDefault(); input.focus(); return; }
+				finish(undefined);
+			}
 
+			const release = trapFocus(overlay);
+			if (opts.commands) { closeCommands = () => finish(undefined); }
 			input.addEventListener('keydown', onKey);
 			input.addEventListener('input', onInput);
 			overlay.addEventListener('mousedown', onBackdrop);
@@ -419,40 +511,89 @@
 		return next;
 	}
 
+	/** Closes the command palette while it is the one on screen (Ctrl+K again). @type {(() => void) | null} */
+	let closeCommands = null;
+
+	/** Ids of the commands used lately, newest first. @type {string[]} */
+	let recentCommands = [];
+	try { const saved = JSON.parse(localStorage.getItem('sc-recent-commands') || '[]'); if (Array.isArray(saved)) { recentCommands = saved.filter(x => typeof x === 'string').slice(0, 12); } } catch (e) { /* storage unavailable */ }
+
+	/** Settings areas as [id, name, other words for it]. */
+	const SETTINGS_AREAS = [
+		['providers', 'Providers', 'api key sign in account model'], ['general', 'General', 'theme system prompt rules notifications voice steps tokens'],
+		['permissions', 'Agent permissions', 'approval full auto always ask'], ['memory', 'Memory', 'notes remember'],
+		['engine', 'Agent engine', 'claude code'], ['auto', 'Auto routing', 'plan review role'], ['remote', 'Remote control', 'phone pair'],
+	];
+
+	/** Commands from the engine that read better under another heading, and those the shell offers itself. */
+	const OWN_COMMANDS = new Set(['stormcoder.newChat', 'stormcoder.newWorktreeChat']);
+
+	/** Everything the palette offers, in the order it is listed before anything is typed. */
 	function commandItems() {
-		const nav = [
-			['Go to Chat', 'chat'], ['Go to History', 'history'], ['Go to Changes', 'changes'], ['Go to Skills', 'skills'],
-			['Go to MCP Servers', 'mcp'], ['Go to Settings', 'settings'],
-		].map(([label, key]) => ({ label, description: 'Navigate', run: () => navigate(key) }));
-		const project = [
-			{ label: 'Open Project Folder…', description: 'Project', run: () => api.command('app.openFolder') },
-			{ label: 'New Scratch Chat', description: 'A chat in an empty folder of its own, no project needed', run: () => api.command('app.newScratch') },
-			{ label: 'Keyboard Shortcuts', description: 'Help', run: () => openShortcuts() },
-			{ label: 'Usage', description: 'Tokens by provider and model', run: () => openUsage() },
-			...(update.status === 'ready' ? [{ label: 'Install Update and Restart', description: 'App', run: () => api.command('app.installUpdate') }] : []),
-			{ label: 'Check for Updates', description: 'App', run: () => api.command('app.checkUpdates') },
-			{ label: 'Toggle Light / Dark Theme', description: 'View', run: () => setTheme(theme === 'light' ? 'dark' : 'light') },
-			...(appState.folder ? [{ label: 'Close Project Folder', description: 'Project', run: () => api.command('app.closeFolder') }] : []),
-			...appState.recent.filter(f => f !== appState.folder).map(f => ({ label: 'Open ' + baseName(f), description: f, run: () => api.command('app.openFolder', f) })),
-			...(appState.userDataDir ? [{ label: 'Edit settings.json', description: 'Settings', run: () => openEditor(appState.userDataDir + sep() + 'settings.json') }] : []),
-		];
-		const known = new Set(nav.map(n => n.label));
-		const host = hostCommands.filter(c => !known.has(c.title)).map(c => ({ label: c.title, description: c.group || 'Command', run: () => api.command(c.id) }));
-		return [...nav, ...project, ...host];
+		const m = MOD();
+		/** @type {any[]} */
+		const items = [];
+		const add = (group, id, label, run, extra) => items.push(Object.assign({ id, label, group, run }, extra));
+		const running = openChats.some(c => c.active && c.streaming);
+		add('Chat', 'newChat', 'New Chat', () => chatTab('newChat'), { keys: [m, 'N'] });
+		add('Chat', 'newWorktreeChat', 'New Chat in a Worktree', () => { navigate('chat'); api.command('stormcoder.newWorktreeChat'); });
+		if (running) { add('Chat', 'stop', 'Stop the Running Chat', () => inChat('stop'), { keywords: 'cancel abort' }); }
+		add('Chat', 'closeChat', 'Close Chat', () => { navigate('chat'); inChat('closeChat'); }, { keys: [m, 'W'], description: 'Saved to History' });
+		if (openChats.length > 1) {
+			add('Chat', 'nextChat', 'Next Chat', () => chatTab('nextChat'), { keys: ['Ctrl', 'Tab'] });
+			add('Chat', 'prevChat', 'Previous Chat', () => chatTab('prevChat'), { keys: ['Ctrl', 'Shift', 'Tab'] });
+		}
+		for (const [mode, label, about] of [['ask', 'Ask Mode', 'Answers, changes nothing'], ['plan', 'Plan Mode', 'Plans first, changes nothing'], ['agent', 'Agent Mode', 'Edits files and runs commands']]) {
+			add('Chat', 'mode.' + mode, label, () => inChat('mode:' + mode), { description: about });
+		}
+		add('Chat', 'model', 'Choose Model…', () => inChat('model'), { keywords: 'switch' });
+		for (const c of openChats.filter(x => !x.active)) {
+			add('Open chats', 'chat:' + c.id, c.title, () => { navigate('chat'); api.sendToView('chat', { type: 'switchSession', sessionId: c.id }); }, { description: c.streaming ? 'Running' : '' });
+		}
+		for (const [label, key, keys] of [['Go to Chat', 'chat', '1'], ['Go to History', 'history', '2'], ['Go to Changes', 'changes', '5'], ['Go to Skills', 'skills', '3'], ['Go to MCP Servers', 'mcp', '4'], ['Go to Settings', 'settings', ',']]) {
+			add('Go to', 'go.' + key, label, () => navigate(key), { keys: [m, keys] });
+		}
+		for (const [id, label, keywords] of SETTINGS_AREAS) { add('Settings', 'settings.' + id, 'Settings: ' + label, () => navigate('settings', undefined, id), { keywords }); }
+		if (appState.userDataDir) { add('Settings', 'settings.json', 'Edit settings.json', openSettingsFile); }
+		add('Project', 'openFolder', 'Open Project Folder…', () => api.command('app.openFolder'), { keys: [m, 'O'] });
+		add('Project', 'newScratch', 'New Scratch Chat', () => api.command('app.newScratch'), { description: 'Opens an empty folder of its own' });
+		if (appState.folder) { add('Project', 'closeFolder', 'Close Project Folder', () => api.command('app.closeFolder')); }
+		for (const f of appState.recent.filter(x => x !== appState.folder)) { add('Project', 'open:' + f, 'Open ' + baseName(f), () => api.command('app.openFolder', f), { description: f }); }
+		add('App', 'theme', theme === 'light' ? 'Dark Theme' : 'Light Theme', () => setTheme(theme === 'light' ? 'dark' : 'light'), { keywords: 'toggle theme appearance' });
+		add('App', 'theme.system', 'Theme Follows the System', () => chooseTheme('system'), { keywords: 'auto appearance' });
+		add('App', 'zoomIn', 'Zoom In', () => api.command('app.zoomIn'), { keys: [m, '+'] });
+		add('App', 'zoomOut', 'Zoom Out', () => api.command('app.zoomOut'), { keys: [m, '−'] });
+		add('App', 'zoomReset', 'Reset Zoom', () => api.command('app.zoomReset'), { keys: [m, '0'] });
+		add('App', 'usage', 'Usage', () => openUsage(), { description: 'Tokens by provider and model' });
+		add('App', 'shortcuts', 'Keyboard Shortcuts', () => openShortcuts(), { keys: ['?'] });
+		if (update.status === 'ready') { add('App', 'installUpdate', 'Install Update and Restart', () => api.command('app.installUpdate')); }
+		add('App', 'checkUpdates', 'Check for Updates', () => api.command('app.checkUpdates'));
+		add('App', 'logs', 'Open Logs Folder', () => api.command('app.openLogs'));
+		add('App', 'quit', 'Quit Stormcoder', () => api.command('app.quit'), { keywords: 'exit close app' });
+		for (const c of hostCommands.filter(x => !OWN_COMMANDS.has(x.id))) { add(c.group && c.group !== 'Command' ? c.group : 'More', c.id, c.title, () => api.command(c.id)); }
+		// Past chats are found by typing; listing them all would bury the commands.
+		for (const c of pastChats.slice(0, 200)) {
+			add('Past chats', 'past:' + c.id, c.title, () => { navigate('chat'); api.sendToView('chat', { type: 'restoreSession', historyId: c.id }); }, { searchOnly: true });
+		}
+		return items;
 	}
 
-	let commandsOpen = false;
 	async function openCommands() {
-		if (commandsOpen) { return; }
-		commandsOpen = true;
-		try { await openCommandsOnce(); } finally { commandsOpen = false; }
+		if (overlayOpen()) { return; }
+		const items = commandItems();
+		// What was used last comes first, once, under its own heading.
+		const lately = recentCommands.map(id => items.find(it => it.id === id && !it.searchOnly)).filter(Boolean).slice(0, 4);
+		const listed = [...lately.map(it => Object.assign({}, it, { group: 'Recent' })), ...items.filter(it => !lately.includes(it))];
+		const choice = await palette({ mode: 'pick', commands: true, placeholder: 'Type a command, a setting or a chat', items: listed, recent: recentCommands });
+		if (typeof choice !== 'number') { return; }
+		const it = listed[choice];
+		recentCommands = [it.id, ...recentCommands.filter(x => x !== it.id)].slice(0, 12);
+		try { localStorage.setItem('sc-recent-commands', JSON.stringify(recentCommands)); } catch (e) { /* storage unavailable */ }
+		it.run();
 	}
 
-	async function openCommandsOnce() {
-		const items = commandItems();
-		const choice = await palette({ mode: 'pick', placeholder: 'Type a command', items });
-		if (typeof choice === 'number') { items[choice].run(); }
-	}
+	/** Opens settings.json in the built-in editor. */
+	function openSettingsFile() { if (appState.userDataDir) { void openEditor(appState.userDataDir + sep() + 'settings.json'); } }
 
 	function baseName(p) { return String(p).split(/[\\/]/).filter(Boolean).pop() || p; }
 	function sep() { return appState.platform === 'win32' ? '\\' : '/'; }
@@ -470,7 +611,7 @@
 		sun: 'M8 5.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6zM8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6',
 		moon: 'M13 9.6A5.4 5.4 0 0 1 6.4 3a5.4 5.4 0 1 0 6.6 6.6z', refresh: 'M13.5 2.5v4h-4M13.2 6.5A5.5 5.5 0 1 0 14 8',
 		logs: 'M3.5 2.5h9v11h-9zM5.5 5.5h5M5.5 8h5M5.5 10.5h3', link: 'M6 3.5H3.5v9h9V10M9 2.5h4.5V7M13.5 2.5L7.5 8.5',
-		zoomIn: 'M7 12a5 5 0 1 0 0-10 5 5 0 0 0 0 10zM11 11l3 3M5 7h4M7 5v4', power: 'M8 2v6M4.8 4.4a5 5 0 1 0 6.4 0', close: 'M4 4l8 8M12 4l-8 8',
+		zoomIn: 'M7 12a5 5 0 1 0 0-10 5 5 0 0 0 0 10zM11 11l3 3M5 7h4M7 5v4', zoomOut: 'M7 12a5 5 0 1 0 0-10 5 5 0 0 0 0 10zM11 11l3 3M5 7h4', power: 'M8 2v6M4.8 4.4a5 5 0 1 0 6.4 0', close: 'M4 4l8 8M12 4l-8 8',
 	};
 	const MOD = () => appState.platform === 'darwin' ? '⌘' : 'Ctrl';
 
@@ -479,7 +620,7 @@
 		const mod = MOD();
 		const recent = appState.recent.filter(f => f !== appState.folder).slice(0, 4);
 		const items = [
-			{ label: 'New chat', icon: IC.plus, shortcut: [mod, 'N'], onSelect: () => api.command('stormcoder.newChat') },
+			{ label: 'New chat', icon: IC.plus, shortcut: [mod, 'N'], onSelect: () => chatTab('newChat') },
 			{ label: 'Open project folder…', icon: IC.folder, shortcut: [mod, 'O'], onSelect: () => api.command('app.openFolder') },
 			{ label: 'New scratch chat', icon: IC.plus, onSelect: () => api.command('app.newScratch') },
 			...(recent.length ? [{ type: 'header', label: 'Recent projects' }, ...recent.map(f => ({ label: baseName(f), detail: f, icon: IC.folder, onSelect: () => api.command('app.openFolder', f) }))] : []),
@@ -495,8 +636,9 @@
 			{ label: 'Usage', icon: IC.usage, onSelect: () => openUsage() },
 			{ label: 'Keyboard shortcuts', icon: IC.keys, shortcut: ['?'], onSelect: () => openShortcuts() },
 			{ label: theme === 'light' ? 'Dark theme' : 'Light theme', icon: theme === 'light' ? IC.moon : IC.sun, onSelect: () => setTheme(theme === 'light' ? 'dark' : 'light') },
-			{ label: 'Zoom in', icon: IC.zoomIn, onSelect: () => api.command('app.zoomIn') },
-			{ label: 'Reset zoom', icon: IC.refresh, onSelect: () => api.command('app.zoomReset') },
+			{ label: 'Zoom in', icon: IC.zoomIn, shortcut: [mod, '+'], onSelect: () => api.command('app.zoomIn') },
+			{ label: 'Zoom out', icon: IC.zoomOut, shortcut: [mod, '−'], onSelect: () => api.command('app.zoomOut') },
+			{ label: 'Reset zoom', icon: IC.refresh, shortcut: [mod, '0'], onSelect: () => api.command('app.zoomReset') },
 			{ type: 'sep' },
 			updateMenuItem(),
 			{ label: 'Open logs folder', icon: IC.logs, onSelect: () => api.command('app.openLogs') },
@@ -529,8 +671,8 @@
 		const m = MOD();
 		return [
 			['Go to', [['Chat', [m, '1']], ['History', [m, '2']], ['Skills', [m, '3']], ['MCP servers', [m, '4']], ['Changes', [m, '5']], ['Settings', [m, ',']], ['Command palette', [m, 'K']]]],
-			['Chat', [['Send', ['Enter']], ['New line', ['Shift', 'Enter']], ['Stash or restore draft', [m, 'Shift', 'S']], ['Slash commands', ['/']], ['New chat', [m, 'N']], ['Open project', [m, 'O']]]],
-			['Menus', [['Move', ['↑', '↓']], ['Choose', ['Enter']], ['Close', ['Esc']], ['Search a list', ['type']]]],
+			['Chat', [['Send', ['Enter']], ['New line', ['Shift', 'Enter']], ['Stash or restore draft', [m, 'Shift', 'S']], ['Slash commands', ['/']], ['New chat', [m, 'N']], ['Close chat', [m, 'W']], ['Next chat', ['Ctrl', 'Tab']], ['Previous chat', ['Ctrl', 'Shift', 'Tab']], ['Open project', [m, 'O']]]],
+			['Menus and window', [['Move', ['↑', '↓']], ['Choose', ['Enter']], ['Close', ['Esc']], ['Search a list', ['type']], ['Zoom', [m, '+', '−']], ['Reset zoom', [m, '0']]]],
 		];
 	}
 
@@ -684,6 +826,13 @@
 		};
 	}
 
+	/** Whether the keyboard is in a text field, here or in one of the frames. */
+	function typingNow() {
+		let el = document.activeElement;
+		try { if (el instanceof HTMLIFrameElement && el.contentDocument) { el = el.contentDocument.activeElement; } } catch (e) { /* not ours to look into */ }
+		return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || /** @type {HTMLElement} */ (el).isContentEditable);
+	}
+
 	/** Cancels the dialog currently on screen, if any, so a newer one never strands its promise. */
 	let cancelPendingDialog = null;
 
@@ -697,6 +846,8 @@
 			detail.classList.toggle('hidden', !req.detail);
 			const box = $('dialogActions');
 			box.textContent = '';
+			// A question that arrives while someone types would take their next Enter or Space as its answer.
+			const deafUntil = typingNow() ? performance.now() + 500 : 0;
 			const release = trapFocus(overlay);
 			const done = value => {
 				if (cancelPendingDialog === cancel_) { cancelPendingDialog = null; }
@@ -708,9 +859,11 @@
 			const cancel_ = () => done(undefined);
 			cancelPendingDialog = cancel_;
 			const actions = req.actions.length ? req.actions : ['OK'];
+			// A warning asks before something that costs work or trust: its answer is red, and Cancel has the focus.
+			const risky = req.level === 'warn' && req.actions.length > 0;
 			actions.forEach((label, n) => {
 				const b = document.createElement('button');
-				b.className = 'btn' + (n === 0 ? ' btn-primary' : '');
+				b.className = 'btn' + (n > 0 ? '' : risky ? ' btn-danger' : ' btn-primary');
 				b.textContent = label;
 				b.addEventListener('click', () => done(req.actions.length ? label : undefined));
 				box.appendChild(b);
@@ -722,18 +875,33 @@
 				cancel.addEventListener('click', () => done(undefined));
 				box.appendChild(cancel);
 			}
-			function onKey(e) { if (e.key === 'Escape') { e.stopPropagation(); done(undefined); } }
+			function onKey(e) {
+				if (e.key === 'Escape') { e.stopPropagation(); done(undefined); }
+				else if ((e.key === 'Enter' || e.key === ' ') && performance.now() < deafUntil) { e.preventDefault(); e.stopPropagation(); }
+			}
 			document.addEventListener('keydown', onKey, true);
 			overlay.classList.remove('hidden');
-			const first = box.querySelector('button');
-			if (first) { first.focus(); }
+			const buttons = box.querySelectorAll('button');
+			const start = risky ? buttons[buttons.length - 1] : buttons[0];
+			if (start) { start.focus(); }
 		});
 	}
 
+	/** Notices on screen, oldest first. @type {{ key: string, level: string, el: HTMLElement, answer: Promise<any>, again: () => void, done: (value?: any) => void }[]} */
+	const toasts = [];
+	const MAX_TOASTS = 3;
+
+	/** Shows a notice at the top right. The same notice again counts up on the one that is there; at most three are shown. */
 	function toast(req) {
-		return new Promise(resolve => {
+		const key = JSON.stringify([req.level, req.text, req.actions]);
+		const same = toasts.find(t => t.key === key);
+		if (same) { same.again(); return same.answer; }
+		while (toasts.length >= MAX_TOASTS) { (toasts.find(t => t.level !== 'error') || toasts[0]).done(undefined); }
+		const entry = /** @type {any} */ ({ key, level: req.level });
+		entry.answer = new Promise(resolve => {
 			const el = document.createElement('div');
 			el.className = 'toast ' + req.level;
+			if (req.level === 'error') { el.setAttribute('role', 'alert'); }
 			const head = document.createElement('div');
 			head.className = 'toast-head';
 			const dot = document.createElement('span');
@@ -745,12 +913,21 @@
 			x.type = 'button';
 			x.setAttribute('aria-label', 'Dismiss');
 			x.textContent = '×';
-			head.append(dot, kind, x);
+			const count = document.createElement('span');
+			count.className = 'toast-count hidden';
+			head.append(dot, kind, count, x);
 			const p = document.createElement('p');
 			p.textContent = req.text;
 			el.append(head, p);
 			let timer;
-			const done = value => { clearTimeout(timer); el.classList.add('leaving'); setTimeout(() => el.remove(), 180); resolve(value); };
+			const done = value => {
+				clearTimeout(timer);
+				const at = toasts.indexOf(entry);
+				if (at >= 0) { toasts.splice(at, 1); }
+				el.classList.add('leaving');
+				setTimeout(() => el.remove(), 180);
+				resolve(value);
+			};
 			if (req.actions.length) {
 				const row = document.createElement('div');
 				row.className = 'toast-actions';
@@ -767,15 +944,24 @@
 			x.addEventListener('click', () => done(undefined));
 			$('toasts').appendChild(el);
 			const ms = req.actions.length ? 45000 : req.level === 'info' ? 6000 : 12000;
-			const arm = () => { clearTimeout(timer); timer = setTimeout(() => done(undefined), ms); };
+			// An error stays until it is dismissed: it is the one a person must not miss.
+			const arm = () => { clearTimeout(timer); if (req.level !== 'error') { timer = setTimeout(() => done(undefined), ms); } };
 			arm();
+			let times = 1;
+			entry.el = el;
+			entry.done = done;
+			entry.again = () => { times++; count.textContent = '×' + times; count.classList.remove('hidden'); arm(); };
 			// Hovering or keyboard focus pauses the countdown; leaving restarts it.
 			el.addEventListener('mouseenter', () => clearTimeout(timer));
 			el.addEventListener('mouseleave', () => { if (!el.contains(document.activeElement)) { arm(); } });
 			el.addEventListener('focusin', () => clearTimeout(timer));
 			el.addEventListener('focusout', e => { if (!el.contains(e.relatedTarget) && !el.matches(':hover')) { arm(); } });
 		});
+		toasts.push(entry);
+		return entry.answer;
 	}
+
+	window.__toast = toast;
 
 	// ------------------------------------------------------------------ editor
 
@@ -813,7 +999,7 @@
 			/** Closes, asking first when there are edits that were not saved. */
 			async function requestClose() {
 				if (!readOnly && !loadFailed && text.value !== original) {
-					const choice = await dialog({ text: 'Discard unsaved changes to ' + baseName(file) + '?', detail: 'Your edits have not been saved.', actions: ['Discard'] });
+					const choice = await dialog({ text: 'Discard unsaved changes to ' + baseName(file) + '?', detail: 'Your edits have not been saved.', level: 'warn', actions: ['Discard'] });
 					if (choice !== 'Discard') { text.focus(); return; }
 				}
 				close();
@@ -851,8 +1037,8 @@
 		try {
 			switch (req.kind) {
 				case 'message': value = req.modal ? await dialog(req) : await toast(req); break;
-				case 'input': value = await palette({ mode: 'input', title: req.title, prompt: req.prompt, placeholder: req.placeholder, value: req.value, password: req.password }); break;
-				case 'pick': value = await palette({ mode: 'pick', title: req.title, placeholder: req.placeholder, many: req.many, items: req.items }); break;
+				case 'input': value = await palette({ mode: 'input', title: req.title, prompt: req.prompt, placeholder: req.placeholder, value: req.value, password: req.password, sticky: req.sticky }); break;
+				case 'pick': value = await palette({ mode: 'pick', title: req.title, placeholder: req.placeholder, many: req.many, items: req.items, sticky: req.sticky }); break;
 				case 'openDialog': value = await api.openDialog(req); break;
 				case 'edit': value = await openEditor(req.path); break;
 				default: value = undefined;
@@ -911,7 +1097,7 @@
 			status.set(ev.id, ev);
 			renderScope();
 		} else if (ev.kind === 'focus') {
-			if (ev.view === 'settings') { if (current === 'chat' || current === 'history') { mark('settings'); } showFrame('settings'); }
+			if (ev.view === 'settings') { if (!SETTINGS_VIEWS.includes(current)) { panelOpen = false; mark('settings'); } showFrame('settings'); }
 			else { mark('chat'); showFrame('chat'); }
 		}
 	});
@@ -919,6 +1105,7 @@
 	api.onState(state => {
 		appState = state;
 		const mac = state.platform === 'darwin';
+		document.documentElement.dataset.platform = state.platform;
 		$('kbdMod').textContent = mac ? '\u2318' : 'Ctrl';
 		if (mac) {
 			// Shortcut hints in tooltips say Command, not Ctrl.

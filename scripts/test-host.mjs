@@ -179,6 +179,12 @@ assert.equal(got, '/auth-callback');
 	assert.equal(got, 'typed');
 	const inputs = requests.filter(r => r.kind === 'input');
 	assert.deepEqual(inputs.map(r => r.value), ['orig', 'typed']);
+	assert.equal(inputs[0].sticky, false, 'an ordinary prompt closes on a click outside it');
+	// "Paste the key you just copied": the shell is told to keep the box when the window is clicked.
+	requests.length = 0;
+	await vs.window.showInputBox({ prompt: 'paste', ignoreFocusOut: true });
+	await vs.window.showQuickPick([{ label: 'a' }, { label: 'b' }], { ignoreFocusOut: true });
+	assert.deepEqual(requests.map(r => [r.kind, r.sticky]), [['input', true], ['pick', true]]);
 }
 
 // Status bar items push text, tooltip and command changes made after show().

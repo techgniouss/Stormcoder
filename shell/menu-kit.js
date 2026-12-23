@@ -20,6 +20,8 @@
 	const SVG_NS = 'http://www.w3.org/2000/svg';
 	const OPEN_MS = 180;
 	const CLOSE_MS = 120;
+	/** The tallest a menu above or below its anchor gets. */
+	const MAX_HEIGHT = 420;
 
 	/**
 	 * @typedef {{
@@ -307,9 +309,13 @@
 		const box = { width: root.offsetWidth, height: root.offsetHeight };
 		const place = opts.placement || (opts.anchor instanceof Element ? 'bottom-start' : 'point');
 		const gap = 6;
+		// What the menu has besides its list: the search row, the padding and the border.
+		const chrome = root.querySelector('.sc-menu-search') ? 60 : 14;
 		let top;
 		let left;
 		let vertical = 'bottom';
+		/** Room for the whole menu; beside its anchor it may use the window's height. */
+		let room = vh - margin * 2;
 		if (place === 'right-start') {
 			left = a.right + gap;
 			top = a.top;
@@ -317,8 +323,13 @@
 			const wantTop = place.startsWith('top');
 			const roomBelow = vh - a.bottom - margin;
 			const roomAbove = a.top - margin;
+			if (place !== 'point') { box.height = Math.min(box.height, MAX_HEIGHT); }
 			vertical = wantTop ? (roomAbove >= box.height || roomAbove > roomBelow ? 'top' : 'bottom') : (roomBelow >= box.height || roomBelow >= roomAbove ? 'bottom' : 'top');
-			top = vertical === 'bottom' ? a.bottom + (place === 'point' ? 0 : gap) : a.top - box.height - (place === 'point' ? 0 : gap);
+			const away = place === 'point' ? 0 : gap;
+			// Never over its own anchor, and never a wall of rows: a long list scrolls.
+			room = Math.max(140, Math.min(place === 'point' ? room : MAX_HEIGHT, (vertical === 'top' ? roomAbove : roomBelow) - away));
+			box.height = Math.min(box.height, room);
+			top = vertical === 'bottom' ? a.bottom + away : a.top - box.height - away;
 			left = place.endsWith('end') ? a.right - box.width : a.left;
 		}
 		if (left + box.width > vw - margin) { left = vw - margin - box.width; }
@@ -327,9 +338,11 @@
 		if (top < margin) { top = margin; }
 		// The list scrolls when the window is shorter than the menu.
 		const list = /** @type {HTMLElement} */ (root.querySelector('.sc-menu-list'));
-		if (list) { list.style.maxHeight = Math.max(120, vh - top - margin - (root.querySelector('.sc-menu-search') ? 48 : 12)) + 'px'; }
+		if (list) { list.style.maxHeight = Math.max(80, Math.min(room, vh - top - margin) - chrome) + 'px'; }
 		root.style.left = Math.round(left) + 'px';
-		root.style.top = Math.round(top) + 'px';
+		// A menu above its anchor hangs from its bottom edge, so filtering shrinks it towards the anchor.
+		if (vertical === 'top') { root.style.bottom = Math.round(vh - top - box.height) + 'px'; }
+		else { root.style.top = Math.round(top) + 'px'; }
 		root.style.setProperty('--origin', (vertical === 'bottom' ? 'top ' : 'bottom ') + (place.endsWith('end') ? 'right' : 'left'));
 		root.dataset.side = vertical;
 	}
