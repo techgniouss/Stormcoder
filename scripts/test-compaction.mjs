@@ -281,6 +281,7 @@ assert.strictEqual(await m.compactMessages(convo(20, 4_000), async () => '   '),
 
 // Turns no longer than a summary may be are left alone, before the model is asked.
 assert.strictEqual(m.canCompact(convo(20, 100)), false);
+assert.strictEqual(m.hasTurnsToCompact(convo(20, 100)), true, 'someone who asks for it still gets a try');
 assert.strictEqual(m.canCompact(convo(20, 2_000)), true);
 
 // A "summary" longer than what it replaces is refused.

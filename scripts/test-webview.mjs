@@ -315,6 +315,7 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 	const declared = new Set([
 		...captures(tools, /^\t*name: '([a-z_]+)',$/gm),
 		...captures(todos, /^\t*name: '([a-z_]+)',$/gm),
+		...captures(fs.readFileSync(url('../src/mcp/deferred.ts'), 'utf8'), /^\t*name: '([a-z_]+)',$/gm),
 	]);
 	const labelled = captures(fs.readFileSync(url('../media/toolGroups.js'), 'utf8'), /case '([a-z]+_[a-z_]+)':/g);
 	assert.ok(labelled.includes('ask_user'), 'the question tool is labelled in the transcript');

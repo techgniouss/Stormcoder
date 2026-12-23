@@ -11,7 +11,7 @@ import { WorkLog } from './agent/workLog';
 import { streamBudgeted } from './agent/budgetedStream';
 import { describeRestore, FileWrite, RunCheckpoint } from './agent/checkpoint';
 import { CommandTracker } from './agent/workspaceSnapshot';
-import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, shouldCompact } from './agent/compaction';
+import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, hasTurnsToCompact, shouldCompact } from './agent/compaction';
 import { contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
 import { contextWindowFor, outputFloorFor, replyHeadroom, requestBudgets } from './agent/contextWindow';
 import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, resolveWorkspacePath, RunOrigin } from './agent/guardrails';
@@ -4943,8 +4943,8 @@ ${context.content}` }
 			signal,
 		};
 		const trimBudget = this.configuredContextTokens(model, params.maxTokens, providerId);
-		if (!canCompact(assembled, 2)) {
-			return 'This conversation is already short, so there is nothing to compact yet.';
+		if (!hasTurnsToCompact(assembled, 2)) {
+			return 'Not enough conversation to compact yet.';
 		}
 		let problem = '';
 		const res = await compactMessages(assembled, async (toSummarize, maxTokens) => {
@@ -4969,7 +4969,9 @@ ${context.content}` }
 			throw new DOMException('Aborted', 'AbortError');
 		}
 		if (!res) {
-			return `Could not compact the conversation${problem ? `: ${problem}` : ' (the summarizer failed)'}. Nothing was changed.`;
+			return problem || canCompact(assembled, 2)
+				? `Could not compact the conversation${problem ? `: ${problem}` : ' (the summarizer failed)'}. Nothing was changed.`
+				: 'This conversation is already short: a summary would not make it shorter. Nothing was changed.';
 		}
 		const summary = res.summary.content;
 		if (!this.sessionStore.applyCompaction(sessionId, summary, res.replaced, basis)) {
