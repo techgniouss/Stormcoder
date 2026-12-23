@@ -445,6 +445,16 @@ export class SessionStore {
 		return session.compactSummary ? [{ role: 'user', content: session.compactSummary }, ...out] : out;
 	}
 
+	/** The run each entry of {@link sendableMessages} belongs to, in the same order; none for a summary and for turns no run made. */
+	sendableRunIds(sessionId: string): (string | undefined)[] {
+		const session = this.getSession(sessionId);
+		if (!session) {
+			return [];
+		}
+		const tail = this.sendable(session).slice(session.compactedUpTo || 0).map(m => m.runId);
+		return session.compactSummary ? [undefined, ...tail] : tail;
+	}
+
 	/** What {@link sendableMessages} returns now, by id: taken before a compaction starts, checked when it is applied. */
 	compactionBasis(sessionId: string): CompactionBasis | undefined {
 		const session = this.getSession(sessionId);

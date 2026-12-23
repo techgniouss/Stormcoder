@@ -22,7 +22,7 @@ export const TRIM_MARKER = '[earlier tool output trimmed to fit the context wind
  * a little every step, and a note whose text changed each time rewrote the request prefix and
  * defeated prompt caching for nothing.
  */
-const REMOVED_NOTE = '[earlier messages removed to fit the context window — ask again if you need details from them]';
+export const REMOVED_NOTE = '[earlier messages removed to fit the context window — ask again if you need details from them]';
 
 /** Leads the synthetic turn that replaces compacted history (see `compaction.ts`). */
 export const COMPACT_MARKER = '[Conversation summary — earlier turns were compacted]';

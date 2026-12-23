@@ -11,8 +11,8 @@ import { WorkLog } from './agent/workLog';
 import { streamBudgeted } from './agent/budgetedStream';
 import { describeRestore, FileWrite, RunCheckpoint } from './agent/checkpoint';
 import { CommandTracker } from './agent/workspaceSnapshot';
-import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, hasTurnsToCompact, shouldCompact } from './agent/compaction';
-import { ATTACHED_SHARE, contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
+import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, compactionThreshold, hasTurnsToCompact, shouldCompact } from './agent/compaction';
+import { ATTACHED_SHARE, contextTurn, estimateMessagesTokens, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
 import { compactionWindowFor, outputFloorFor, replyHeadroom, requestBudgets, summaryThinkingRoom } from './agent/contextWindow';
 import { inEstimate } from './agent/tokenRatio';
 import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, resolveWorkspacePath, RunOrigin } from './agent/guardrails';
@@ -64,6 +64,7 @@ import { adoptLegacyState, LegacyPersistedState, loadState, PERSISTENCE_KEY, res
 import { PromptRegistry } from './session/prompts';
 import { REVIEW_PROMPT, runSlash, SLASH_COMMANDS, SlashEffects, SlashResult, startsRun } from './session/slash';
 import { newTurnId, SessionStore } from './session/store';
+import { ReplayTarget, ToolReplay } from './session/toolReplay';
 import { ChangedFile, HistoryEntry, SessionDeps, SessionMemento, SessionState, SessionSummary, SessionTodo, TranscriptEntry } from './session/types';
 import { SkillRegistry } from './skills';
 import { CHAT_APP_HTML } from './webviewHtml';
@@ -143,6 +144,10 @@ const DEFAULT_MAX_RUN_MINUTES = 30;
  */
 const MAX_SKILL_CHARS = 16_000;
 const MAX_ALL_SKILLS_CHARS = 24_000;
+/** About what the built-in tool definitions take of a request, for deciding how much of earlier runs fits beside them. */
+const TOOL_DEFINITION_TOKENS = 3_000;
+/** Said once results of earlier messages are in a request: they show files as they were then. */
+const OLD_RESULTS_NOTE = 'Tool results further up come from earlier messages. Files may have changed since: read one again before you rely on its exact text.';
 /** Below this an allowance buys only a fragment of a skill, which is worse than omitting it. */
 const MIN_SKILL_CHARS = 2_000;
 
@@ -693,6 +698,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	private readonly editProposals = new Map<string, { target: EditTarget; content: string }>();
 	private readonly router: RoleRouter;
 	private readonly rules = new RulesProvider();
+	/** What the agent did in earlier messages of each chat, call by call; see {@link ToolReplay}. */
+	private readonly toolReplay = new ToolReplay();
 	private readonly skills: SkillRegistry;
 	private static readonly ACTIVE_SKILL_KEY = 'stormcoder.activeSkill';
 	/** Where builds up to 1.4.6 kept a second copy of History; read once, when its chats are moved to files. */
@@ -3709,6 +3716,7 @@ ${context.content}` }
 			}
 			const head = assembled.length;
 			assembled.push(...history);
+			const runIds = this.sessionStore.sendableRunIds(sessionId);
 			// The volatile half of the environment snapshot goes as late as it can: everything
 			// ahead of it is byte-identical to the previous turn and so still a cache hit,
 			// which it would not be if this sat in the system prompt. `history` always has at
@@ -3717,6 +3725,7 @@ ${context.content}` }
 			if (envTurn && history.length) {
 				assembled.splice(assembled.length - 1, 0, envTurn);
 			}
+			const prepared = [...assembled];
 
 			// Compact the assembled request, protecting the system prompt, any attached
 			// context, and the request itself. The workspace-state turn needs no protection
@@ -3732,6 +3741,14 @@ ${context.content}` }
 				sessionId,
 				prompts.compact,
 			);
+			if (mode === 'agent' || readTools) {
+				if (messages.length === prepared.length && messages.every((m, i) => m === prepared[i])) {
+					this.replayTools(provider, model, sessionId, runIds, messages, head, contextBudget);
+				} else {
+					// Summarized: the summary speaks for the runs from here on.
+					this.toolReplay.forget(sessionId);
+				}
+			}
 
 			if (mode === 'agent') {
 				this.reportStop(post, await this.runAgent(provider, messages, { ...params, signal: controller.signal }, post, sessionId, runId, keepHead, prompts.compact, guardrails), sessionId, runId, providerId, model);
@@ -5630,6 +5647,33 @@ ${context.content}` }
 		return { ok: true, delivered: 'queued' };
 	}
 
+	/** What {@link ToolReplay} needs to know about the model a request goes to. */
+	private replayTarget(provider: ChatProvider, model: string, contextBudget: number): ReplayTarget {
+		return { provider: provider.info.id, model, budget: inEstimate(provider.info.id, model, contextBudget), cached: !!provider.info.cachesPrompts };
+	}
+
+	/**
+	 * Puts the calls and results of earlier messages back into an assembled request, in place, as far
+	 * as that leaves the chat clear of being summarized. `head` is where the chat's own turns begin.
+	 */
+	private replayTools(provider: ChatProvider, model: string, sessionId: string, runIds: readonly (string | undefined)[], messages: ChatMessage[], head: number, contextBudget: number): void {
+		const target = this.replayTarget(provider, model, contextBudget);
+		const trigger = provider.info.cachesPrompts ? CACHED_COMPACT_TRIGGER : COMPACT_TRIGGER;
+		const threshold = compactionThreshold(inEstimate(provider.info.id, model, this.windowFor(provider.info.id, model)), target.budget, trigger);
+		// Room for the tool definitions and for the work of this message itself.
+		const room = Math.floor(threshold * 0.75) - estimateMessagesTokens(messages) - TOOL_DEFINITION_TOKENS;
+		const request = messages[messages.length - 1];
+		const state = messages[messages.length - 2];
+		const stated = state && messages.length - 1 - head === runIds.length ? state : undefined;
+		const history = messages.slice(head).filter(m => m !== stated);
+		const woven = this.toolReplay.weave(sessionId, history, runIds, target, room);
+		if (woven.length === history.length) {
+			return;
+		}
+		messages.splice(head, messages.length - head, ...woven.slice(0, -1),
+			...(stated ? [{ ...stated, content: `${stated.content}\n${OLD_RESULTS_NOTE}` }] : []), request);
+	}
+
 	/**
 	 * Runs Ask/Plan with the read-only tool loop: the model can read, list and search
 	 * workspace files to ground its answer or plan, but gets no write/command tools.
@@ -5680,6 +5724,7 @@ ${context.content}` }
 		} finally {
 			// However it ended: "continue" after a Stop starts from what was already read.
 			this.sessionStore.attachWorkNotes(sessionId, workLog.render(), runId);
+			this.toolReplay.record(sessionId, runId, messages, runner.transcript(), this.replayTarget(provider, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id)), params.signal.aborted);
 		}
 	}
 
@@ -5749,6 +5794,7 @@ ${context.content}` }
 			saves.dispose();
 			// The digest the next turn reads (see WorkLog) and the journal the next session reads.
 			this.sessionStore.attachWorkNotes(sessionId, workLog.render(), runId);
+			this.toolReplay.record(sessionId, runId, messages, runner.transcript(), this.replayTarget(provider, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id)), params.signal.aborted);
 			await this.journalRun(messages, workLog);
 			if (!params.signal.aborted) {
 				this.proposeMemory(provider, params, messages, workLog, sessionId, post);

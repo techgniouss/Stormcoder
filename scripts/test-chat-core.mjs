@@ -206,7 +206,7 @@ test('steps, tool calls, errors and corrections are in the transcript, and Stop 
 
 	await app.ask('continue where you left off please', { mode: 'agent' });
 	const next = saidTo(model.seen.at(-1));
-	for (const known of [/postgres/, /wrote f1\.txt/, /Half of an ans/, /stopped this reply/]) { assert.match(next, known); }
+	for (const known of [/postgres/, /Wrote \d+ characters to f1\.txt/, /Half of an ans/, /stopped this reply/]) { assert.match(next, known); }
 	model.close();
 });
 
@@ -224,7 +224,33 @@ test('a run stopped before it said a word leaves its record on itself, not on th
 	await app.ask('go on with the task then', { mode: 'agent' });
 	const said = model.seen.at(-1).messages.filter(m => m.role !== 'system').map(m => String(m.content));
 	assert.ok(!/silent\.txt/.test(said.find(t => t.startsWith('First answer.'))), 'the earlier run keeps its own record');
-	assert.match(said.join('\n'), /wrote silent\.txt/);
+	assert.match(said.join('\n'), /Wrote \d+ characters to silent\.txt[^\n]*\n\[The user stopped this reply here\.\]/);
+	model.close();
+});
+
+test('the next message still has what the tools returned, in place and with every call answered', async () => {
+	const read = { tool: { name: 'read_file', args: { path: 'a.ts' } } };
+	const model = await mock((_r, n) => n === 1 ? read : n === 2 ? 'It exports A.' : 'ok');
+	const app = await start({ port: model.port, git: true, files: { 'a.ts': 'export const A = "kept-between-messages";\n' } });
+	await app.ask('what does a.ts export', { mode: 'agent' });
+	await app.ask('and what is its value', { mode: 'agent' });
+	const turns = model.seen.at(-1).messages.filter(m => m.role !== 'system');
+	const at = turns.findIndex(m => m.role === 'tool');
+	assert.match(String(turns[at]?.content), /kept-between-messages/);
+	assert.equal(turns[at - 1].tool_calls[0].id, turns[at].tool_call_id);
+	assert.deepEqual(turns.slice(at + 1).map(m => m.role), ['assistant', 'user', 'user'], 'the answer, the workspace state, the new question');
+	assert.match(String(turns.at(-2).content), /come from earlier messages/);
+	const before = model.seen[1].messages.filter(m => m.role !== 'system');
+	assert.deepEqual(turns.slice(0, before.length), before, 'the request only grew at its end, so a prompt cache holds');
+	assert.ok(!turns.some(m => /Tool activity during that turn/.test(String(m.content))), 'not told twice');
+	// Without tools in the request, calls would be refused by some providers: the words stand instead.
+	await app.ask('thanks', { mode: 'ask' });
+	assert.ok(!model.seen.at(-1).messages.some(m => m.role === 'tool' || m.tool_calls));
+	// A restart keeps the words, not the calls.
+	await app.controller.shutdown();
+	const again = await start({ port: model.port, dirs: app.work });
+	await again.ask('and now after a restart', { mode: 'agent' });
+	assert.match(saidTo(model.seen.at(-1)), /read a\.ts/);
 	model.close();
 });
 
