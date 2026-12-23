@@ -278,6 +278,11 @@ export class Tunnel {
 		});
 	}
 
+	/** The process id of the running `cloudflared`, if it started. */
+	get pid(): number | undefined {
+		return this.child?.pid;
+	}
+
 	private logHint(): string {
 		const last = this.tail.filter(line => /ERR|error|failed/i.test(line)).slice(-2).join(' / ');
 		return last ? ` cloudflared said: ${last}` : '';
@@ -297,6 +302,140 @@ export class Tunnel {
 			child.kill();
 		}
 	}
+}
+
+/**
+ * Turns what went wrong with a tunnel into something the person at the screen can act on. The raw
+ * text ("Failed to dial a quic connection") stays in the log.
+ */
+export function explainTunnelFailure(raw: string, binary: string): string {
+	if (/429|too many requests|error code: 1015/i.test(raw)) {
+		return 'Cloudflare is limiting new temporary addresses right now. It will be tried again in a moment.';
+	}
+	if (/unauthorized|invalid tunnel secret|provided tunnel token is not valid|tunnel not found/i.test(raw)) {
+		return 'Cloudflare did not accept this tunnel\'s token. Run "Remote: Use My Cloudflare Tunnel" and paste the token again.';
+	}
+	if (/ENOENT/.test(raw)) {
+		return `cloudflared is missing from ${binary}. Run "Remote: Install Cloudflare Tunnel".`;
+	}
+	if (/EPERM|EACCES|spawn UNKNOWN|contains a virus/i.test(raw)) {
+		return `Security software or file permissions blocked cloudflared. Allow it at ${binary}.`;
+	}
+	if (/no such host|network is unreachable|server misbehaving|no route/i.test(raw)) {
+		return 'This computer cannot reach Cloudflare. Check its internet connection.';
+	}
+	if (/quic|7844|dial tcp|i\/o timeout|deadline exceeded|connection refused|handshake/i.test(raw)) {
+		return 'This network blocks Cloudflare Tunnel (port 7844). Try another network, or turn off the VPN.';
+	}
+	if (/didn't come up within/.test(raw)) {
+		return 'Cloudflare Tunnel is taking too long to start. Check the internet connection and any VPN.';
+	}
+	return raw;
+}
+
+// ---- Leftovers of a crash ------------------------------------------------------------------------
+
+/** What is written down about a running `cloudflared`, so a later start can recognise it. */
+export interface TunnelRecord {
+	readonly pid: number;
+	/** When it was started, in milliseconds. */
+	readonly startedAt: number;
+	readonly binary: string;
+	/** The app process it belongs to: while that is alive, the tunnel is not a leftover. */
+	readonly owner: number;
+}
+
+/** What the OS says about a process: its command line (or program path) and when it started. */
+export interface ProcessFacts {
+	readonly command: string;
+	readonly startedAt: number;
+}
+
+/** How far the recorded and the reported start time may be apart. */
+const START_TOLERANCE_MS = 10_000;
+
+/** Whether a process with this id exists. */
+function isAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return (err as NodeJS.ErrnoException).code === 'EPERM';
+	}
+}
+
+/** Asks the OS about `pid`; `undefined` when it is gone or cannot be read. */
+export function processFacts(pid: number, platform: NodeJS.Platform = process.platform): Promise<ProcessFacts | undefined> {
+	const [command, args] = platform === 'win32'
+		? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+			`$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${Math.floor(pid)}'; if ($p) { $p.CreationDate.ToUniversalTime().ToString('o'); $p.ExecutablePath }`]] as const
+		: ['ps', ['-o', 'lstart=', '-o', 'args=', '-ww', '-p', String(Math.floor(pid))]] as const;
+	return new Promise(resolve => {
+		execFile(command, [...args], { timeout: 10_000, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } }, (err, stdout) => {
+			if (err) {
+				resolve(undefined);
+				return;
+			}
+			const text = stdout.trim();
+			// Windows: the time on one line, the path on the next. Elsewhere `lstart` is 24 characters
+			// ("Tue Dec 23 17:55:01 2026", local time), then the command line.
+			const [time, rest] = platform === 'win32' ? [text.split(/\r?\n/)[0], text.split(/\r?\n/).slice(1).join('')] : [text.slice(0, 24), text.slice(24)];
+			const startedAt = Date.parse(time);
+			resolve(Number.isNaN(startedAt) ? undefined : { command: rest.trim(), startedAt });
+		});
+	});
+}
+
+/** Notes a started `cloudflared` in `file`. Best effort. */
+export function recordTunnel(file: string, record: TunnelRecord): void {
+	try {
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, JSON.stringify(record));
+	} catch { /* without the note a crash leaves the process behind, as before */ }
+}
+
+/** Forgets the note, if it is about `pid`. */
+export function forgetTunnel(file: string, pid: number | undefined): void {
+	try {
+		if ((JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<TunnelRecord>).pid === pid) {
+			fs.rmSync(file, { force: true });
+		}
+	} catch { /* no note */ }
+}
+
+/**
+ * Ends a `cloudflared` this app started and then crashed without stopping. It would otherwise keep
+ * publishing a local port that another program may use next. It is ended only if everything matches:
+ * the process id, the program, the start time, and that the app that started it is gone.
+ * Resolves with whether one was ended.
+ */
+export async function endLeftoverTunnel(
+	file: string,
+	facts: (pid: number) => Promise<ProcessFacts | undefined> = processFacts,
+	end: (pid: number) => void = pid => { process.kill(pid); },
+): Promise<boolean> {
+	let record: TunnelRecord;
+	try {
+		record = JSON.parse(fs.readFileSync(file, 'utf8')) as TunnelRecord;
+	} catch {
+		return false;
+	}
+	if (!Number.isInteger(record.pid) || record.pid <= 1 || typeof record.binary !== 'string' || !record.binary) {
+		return false;
+	}
+	if (record.owner !== process.pid && Number.isInteger(record.owner) && isAlive(record.owner)) {
+		return false; // another window's, and in use
+	}
+	const running = isAlive(record.pid) ? await facts(record.pid) : undefined;
+	const same = (text: string) => process.platform === 'win32' ? text.toLowerCase() : text;
+	const ours = !!running && same(running.command).includes(same(record.binary)) && Math.abs(running.startedAt - record.startedAt) <= START_TOLERANCE_MS;
+	if (ours) {
+		try {
+			end(record.pid);
+		} catch { /* it ended by itself */ }
+	}
+	fs.rmSync(file, { force: true });
+	return ours;
 }
 
 /** Public resolvers used to tell "not published yet" apart from "this network blocks it". */

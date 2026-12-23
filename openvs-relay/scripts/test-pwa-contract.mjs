@@ -53,6 +53,8 @@ const hostSends = new Set([
 	// `src/chatViewProvider.ts`'s `runInline`/`handleAttachContext`) — is still real host
 	// traffic this contract has to know about, same as `test-webview.mjs`'s own copy of this line.
 	...captures(host, /post(?:To|Except)\([^,]*,\s*\{\s*type:\s*'([a-zA-Z]+)'/g),
+	// What RemoteService tells one phone about its own messages (`ack`, `remoteState`).
+	...captures(host, /postToDevice\([^,]*,\s*\{\s*type:\s*'([a-zA-Z]+)'/g),
 ]);
 assert.ok(hostSends.size > 20, `expected the host's outbound message set to be found, got ${hostSends.size}`);
 
@@ -119,6 +121,8 @@ assert.ok(pwaHandles.size > 10, `expected pwa/app.js's dispatcher to be found, g
 
 const pwaSends = new Set([
 	...captures(appJs, /sendApp\(\{\s*type:\s*'([a-zA-Z]+)'/g),
+	// The ones that must not get lost, which carry an id and are confirmed.
+	...captures(appJs, /sendTracked\(\{\s*type:\s*'([a-zA-Z]+)'/g),
 	...captures(cardsJs, /deps\.post\(\{\s*type:\s*'([a-zA-Z]+)'/g),
 ]);
 assert.ok(pwaSends.size > 5, `expected pwa/app.js's outbound sends to be found, got ${pwaSends.size}`);
@@ -152,6 +156,22 @@ const hostHandles = new Set(captures(host, /^\s*case '([a-zA-Z]+)':/gm));
 	const appJsList = captures(appJsListMatch[1], /'([a-zA-Z]+)'/g);
 	assert.deepStrictEqual([...appJsList].sort(), [...remoteAllowed].sort(),
 		"pwa/app.js's hand-copied REMOTE_ALLOWED has drifted from src/remote/policy.ts's real list");
+}
+
+// ---- 4. Both sides speak of the same version, and nothing that must not get lost is sent without an id. -----
+
+{
+	const version = src => /APP_PROTOCOL_VERSION = (\d+);/.exec(src)?.[1];
+	const hostVersion = version(fs.readFileSync(url(`${EXT}/src/remote/protocol.ts`), 'utf8'));
+	assert.ok(hostVersion);
+	assert.equal(version(appJs), hostVersion, 'pwa/app.js and src/remote/protocol.ts state different versions');
+	for (const type of ['ack', 'remoteState']) {
+		assert.ok(hostSends.has(type) && pwaHandles.has(type), `"${type}" is sent by the host and handled by the PWA`);
+	}
+	const bare = captures(appJs, /sendApp\(\{\s*type:\s*'([a-zA-Z]+)'/g);
+	for (const type of ['send', 'steer', 'stop', 'slash', 'promptResponse']) {
+		assert.ok(!bare.includes(type), `"${type}" goes out through sendTracked, so a lost one is noticed`);
+	}
 }
 
 console.log('test-pwa-contract: all assertions passed');

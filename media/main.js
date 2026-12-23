@@ -5501,15 +5501,14 @@
 					.filter(s => s && typeof s === 'object' && typeof s.id === 'string')
 					.map(s => {
 						const prev = prevById.get(s.id);
-						if (!prev) {
-							// Follow-ups left over from before a restart wait to be resumed: nothing says they are still wanted.
-							return { ...s, messages: [], queuePaused: !!(s.queue && s.queue.length) && !s.streaming };
-						}
+						if (!prev) { return { ...s, messages: [] }; }
 						return {
 							...s,
 							// Client-only state the host's summary does not carry.
-							messages: prev.messages, queuePaused: prev.queuePaused, queueExtras: prev.queueExtras, lastSent: prev.lastSent,
+							messages: prev.messages, queueExtras: prev.queueExtras, lastSent: prev.lastSent,
 							undo: s.undo || prev.undo,
+							// Stop on any device pauses the queue for all of them, so the host says so.
+							queuePaused: s.queuePaused === true || !!(prev.queuePaused && prev.streaming && s.streaming),
 							// The reply being streamed is this window's own copy: the push only names it.
 							pending: prev.pending,
 							...(prev.streaming ? { streaming: true, runId: prev.runId, runMode: prev.runMode, steerable: prev.steerable } : {}),

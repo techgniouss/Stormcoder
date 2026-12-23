@@ -98,6 +98,37 @@ assert.equal(
 	assert.ok(events.findIndex(e => e.startsWith('send:')) < events.indexOf('dispose'), 'frames precede the close');
 }
 
+// A credential split over the pieces of a streamed reply is masked too, wherever it is cut; ordinary
+// text arrives complete, in order, and before whatever comes after it.
+{
+	const stream = async (text, size) => {
+		const sent = [];
+		const e2e = { sealForAll: async m => { sent.push(m); return []; }, handshakeFor: () => undefined };
+		const sink = new RemoteSink('r', { onRtt() {}, send() {}, sendControl() {}, dispose() {} }, e2e);
+		for (let i = 0; i < text.length; i += size) {
+			sink.post({ type: 'token', sessionId: 's', runId: 'r1', delta: text.slice(i, i + size) });
+			if (i % (size * 7) === 0) { sink.coalescer.flushAll(); } // the timer, at an awkward moment
+		}
+		sink.post({ type: 'toolStart', sessionId: 's', name: 'run_command' });
+		await new Promise(r => setTimeout(r, 5));
+		assert.equal(sent.at(-1).type, 'toolStart', 'nothing held back arrives after what follows it');
+		assert.ok(sent.slice(0, -1).every(m => m.type === 'token' && m.runId === 'r1'));
+		return sent.slice(0, -1).map(m => m.delta).join('');
+	};
+	const block = `-----BEGIN RSA PRIVATE KEY-----\n${'MIIEowIBAAKCAQEA0123456789abcdef\n'.repeat(30)}-----END RSA PRIVATE KEY-----`;
+	const secrets = ['sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz', 'Bearer abcdefghijklmnopqrstuvwxyz0123', 'password = hunter2hunter2xyz', 'postgres://admin:s3cr3tPassw0rd@db/app', block];
+	for (const secret of secrets) {
+		for (const size of [1, 4, 11]) {
+			const out = await stream(`The value is ${secret} and that is all of it.`, size);
+			const tell = secret === block ? 'MIIEowIBAAKC' : secret.replace(/^Bearer |^password = |^postgres:\/\/admin:/, '').slice(0, 12);
+			assert.ok(!out.includes(tell), `pieces of ${size}: ${out.slice(0, 120)}`);
+			assert.match(out, /^The value is .*redacted.* and that is all of it\.$/s);
+		}
+	}
+	const plain = 'The token bucket refills; see `secret_santa.ts`.\n\n- one\n- two\n\nPassword resets are fine.  Done.';
+	for (const size of [1, 3, 500]) { assert.equal(await stream(plain, size), plain); }
+}
+
 // Every message type is scrubbed, not just the ones that carry tool output: a credential must not
 // cross the relay inside a streamed reply, a replayed transcript, an MCP status line or a todo.
 {

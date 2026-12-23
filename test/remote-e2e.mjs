@@ -10,7 +10,8 @@
 // Covers: pairing by typing the code, a streamed Ask reply, an Agent run that writes a file (tool
 // card, approval card allow and deny), ask_user, steer and Stop, new/switch/close chats, allowed
 // and refused slash commands, desktop-only messages refused when a phone sends them, reconnect
-// mid-stream with the transcript intact, secrets redacted on the wire, and revoking the device.
+// mid-stream with the transcript intact, Stop with a queue, secrets redacted on the wire, and revoking
+// the device. A link that dies without saying so is scripts/test-pwa-app.mjs's job.
 import { launchChromium } from './browser.mjs';
 import { startHost, startMock } from './harness.mjs';
 import { execFileSync, spawn } from 'node:child_process';
@@ -230,10 +231,14 @@ try {
 	await settings.locator('.area.active[data-area=remote]').waitFor();
 	await settings.locator('.remote-status-label', { hasText: 'Remote: off' }).waitFor();
 	await settings.locator('.remote-toggle').click();
-	await settings.locator('.remote-status-label', { hasText: 'Remote: connected' }).waitFor({ timeout: 30000 });
+	// "Connected" means a phone can get through, so it waits for the tunnel (whose address is checked in
+	// public DNS, which takes its full 30s here: the address is made up). Until then it says what it is doing.
+	await settings.locator('.remote-status-label', { hasText: 'Remote: getting a public address' }).waitFor({ timeout: 30000 });
+	await settings.locator('.remote-status-label', { hasText: 'Remote: connected' }).waitFor({ timeout: 90000 });
+	assert.match(await settings.locator('.remote-status-note').textContent(), /address is temporary/);
 	assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8'))['stormcoder.remote.enabled'], true, 'the switch is saved');
 
-	step('desktop: Pair a device (waits for the tunnel address, up to ~30s)');
+	step('desktop: Pair a device');
 	await settings.getByRole('button', { name: 'Pair a device' }).click();
 	const card = settings.locator('.remote-pairing-card');
 	await card.waitFor({ timeout: 90000 });
@@ -374,6 +379,14 @@ try {
 	// The run is also visible on the desktop.
 	await desktopShows('Wrote remote-e2e.txt.');
 
+	step('phone: unlocking keeps the tool calls and Undo on screen');
+	await phone.locator('.undo-bar').waitFor({ timeout: 15000 });
+	const wroteRows = await phone.locator('.tool .tool-name[data-tool="write_file"]').count();
+	await phone.evaluate(() => { document.querySelector('.undo-bar').dataset.before = '1'; document.dispatchEvent(new Event('visibilitychange')); });
+	await until('the chat to be redrawn from the desktop', async () => (await phone.locator('.undo-bar[data-before]').count()) === 0, 15000);
+	assert.equal(await phone.locator('.tool .tool-name[data-tool="write_file"]').count(), wroteRows, 'the desktop sends what the run did with the transcript');
+	assert.equal(await phone.locator('.undo-bar').count(), 1);
+
 	// ---- Approval deny -------------------------------------------------------------------------
 	// ---- Changes, Usage, Dictation ------------------------------------------------------------------
 	step('phone: review what the run changed (read-only, protected file withheld)');
@@ -479,6 +492,32 @@ try {
 		return replies.length > repliesBefore && /Hello from the mock model\.|Nothing more to do\./.test(replies.at(-1));
 	}, 20000);
 	await stopGone(20000);
+
+	// ---- Stop with a queue -----------------------------------------------------------------------------
+	step('phone: Stop holds the desktop\'s queue on both, until Resume');
+	await phone.tap('#modeSeg .seg-btn[data-mode=ask]');
+	await send('SCN:slow a long answer');
+	await until('the slow request to arrive', () => gates.slow, 20000);
+	await desktop.click('[data-view=chat]');
+	await desktopChat.locator('#input').fill('SCN:plain queued on the desktop');
+	await desktopChat.locator('#input').press('Enter');
+	await phone.locator('.queue-chip', { hasText: 'queued on the desktop' }).waitFor({ timeout: 15000 });
+	await phone.tap('#stopBtn');
+	await stopGone(15000);
+	release('slow');
+	await phone.locator('.queue-paused', { hasText: 'Paused after Stop, 1 waiting' }).waitFor({ timeout: 15000 });
+	await desktopChat.locator('.queue-paused').waitFor({ timeout: 15000 });
+	await sleep(3000);
+	const askedQueued = () => seen.some(r => JSON.stringify(r.messages).includes('queued on the desktop'));
+	assert.ok(!askedQueued(), 'neither the phone nor the desktop sent it after Stop');
+	await phone.tap('.queue-paused .queue-resume');
+	await until('the queued message to be sent', askedQueued, 20000);
+	await until('the queue to be gone', async () => (await phone.locator('.queue-chip').count()) === 0, 15000);
+	await stopGone(20000);
+	assert.equal(await desktopChat.locator('.queue-paused').count(), 0);
+	await desktop.click('[data-view=settings]');
+	await settings.getByRole('button', { name: 'Remote control' }).click();
+	await phone.tap('#modeSeg .seg-btn[data-mode=agent]');
 
 	// ---- Slash commands --------------------------------------------------------------------------------
 	step('phone: allowed slash commands (/undo, /compact)');

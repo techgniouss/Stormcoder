@@ -274,4 +274,35 @@ function renderOne(content, extra = {}) {
 	assert.notEqual(whole.children[0].className, 'load-earlier', 'nothing earlier, no control');
 }
 
+// ---- What a run did, put back between its messages ------------------------------------------------
+{
+	const { mergeActivity, awaySummary, updateDelivery, removeEntry, render: draw } = await import('../pwa/transcript.js');
+	const page = ['question', 'Looking.', 'Done.'].map((content, i) => ({ role: i ? 'assistant' : 'user', content }));
+	const order = (from, entries, over = page) => mergeActivity(over, from, { entries }).map(m => m.content ?? m.name);
+	const tool = (at, id) => ({ at, kind: 'tool', id, name: id });
+	assert.deepEqual(order(10, [tool(12, 'a'), tool(12, 'b'), tool(13, 'c')]), ['question', 'Looking.', 'a', 'b', 'Done.', 'c']);
+	assert.deepEqual(order(10, [tool(9, 'before the window'), tool(99, 'after it')]), ['question', 'Looking.', 'Done.', 'after it']);
+	assert.equal(mergeActivity(page, 0, undefined), page);
+	assert.deepEqual(order(0, [null, { at: 'x' }, { at: 1, kind: 'something new' }]), ['question', 'Looking.', 'Done.'], 'what it does not know it leaves out');
+	// A desktop that starts keeping these in the transcript itself must not have them shown twice.
+	const kept = [...page, { role: 'assistant', kind: 'error', content: 'Quota' }, { role: 'assistant', content: '', toolCalls: [{ id: 'a', name: 'a' }] }];
+	assert.equal(mergeActivity(kept, 0, { entries: [tool(1, 'a'), { at: 3, kind: 'error', text: 'Quota' }] }).length, kept.length);
+	assert.equal(awaySummary({ runId: 'r', undo: { runId: 'r', files: ['a'] }, entries: [{ kind: 'tool', name: 'run_command' }, { kind: 'tool', name: 'run_command' }] }), 'While you were away: 1 file changed, 2 commands run.');
+	assert.equal(awaySummary({ runId: 'r', undo: { runId: 'older', files: ['a'] }, entries: [] }), '');
+
+	// A message says it is on its way until it is confirmed, and can be taken back.
+	const box = new FakeNode('div');
+	const mine = { role: 'user', content: 'hi', delivery: 'sending' };
+	draw(box, { messages: [mine, { role: 'user', content: 'other', kind: 'from-the-future', extra: { a: 1 } }] });
+	assert.match(box.textContent, /hiSending…/);
+	mine.delivery = 'unsure';
+	updateDelivery(mine);
+	assert.match(box.textContent, /Not confirmed yet/);
+	mine.delivery = undefined;
+	updateDelivery(mine);
+	assert.equal(box.textContent, 'hiother');
+	removeEntry(mine);
+	assert.equal(box.textContent, 'other');
+}
+
 console.log('test-transcript: all assertions passed');

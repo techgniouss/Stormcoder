@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 
-const { Tunnel, findCloudflared, releaseAsset, installCloudflared, checkTunnelDns } = await import(new URL('../out/remote/local/tunnel.js', import.meta.url));
+const { Tunnel, findCloudflared, releaseAsset, installCloudflared, checkTunnelDns, explainTunnelFailure, endLeftoverTunnel, recordTunnel, forgetTunnel, processFacts } = await import(new URL('../out/remote/local/tunnel.js', import.meta.url));
 
 /** A spawner that runs a tiny node script printing `lines` to stderr, recording the args it was given. */
 function fakeCloudflared(lines, { exitAfterMs } = {}) {
@@ -122,6 +122,59 @@ assert.equal(releaseAsset('linux', 'arm64'), 'cloudflared-linux-arm64');
 	assert.deepEqual(blocked, { published: true, blockedLocally: true });
 	const never = await checkTunnelDns('https://a-b.trycloudflare.com', async () => false, async () => false, 50);
 	assert.equal(never.published, false, 'gives up after the wait instead of blocking pairing forever');
+}
+
+// What went wrong is said in words the person can act on; what is not recognised is passed on as it is.
+{
+	const why = raw => explainTunnelFailure(raw, '/opt/cloudflared');
+	assert.match(why("Cloudflare Tunnel didn't come up within 45s. cloudflared said: ERR Failed to dial a quic connection error=\"failed to dial to edge with quic: timeout\""), /network blocks Cloudflare Tunnel \(port 7844\).*VPN/);
+	assert.match(why('ERR lookup region1.v2.argotunnel.com: no such host'), /internet connection/);
+	assert.match(why("Couldn't start cloudflared: spawn EPERM"), /Security software.*\/opt\/cloudflared/);
+	assert.match(why("Couldn't start cloudflared: spawn /opt/cloudflared ENOENT"), /missing.*Install Cloudflare Tunnel/);
+	assert.match(why('ERR Unauthorized: Invalid tunnel secret'), /paste the token again/);
+	assert.match(why('ERR status_code="429 Too Many Requests"'), /tried again/);
+	assert.equal(why('something new'), 'something new');
+}
+
+// A cloudflared left behind by a crash is ended at the next start, and nothing else ever is.
+{
+	const fs = await import('node:fs');
+	const os = await import('node:os');
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stormcoder-leftover-'));
+	const file = path.join(dir, 'running.json');
+	const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+	const startedAt = Date.now();
+	const deadOwner = await new Promise(resolve => { const p = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' }); p.on('exit', () => resolve(p.pid)); });
+	const record = over => recordTunnel(file, { pid: child.pid, startedAt, binary: process.execPath, owner: deadOwner, ...over });
+	const ended = [];
+	const facts = { command: `${process.execPath} -e x`, startedAt };
+	const end = (over, seen = facts) => { record(over); return endLeftoverTunnel(file, async () => seen, pid => ended.push(pid)); };
+
+	assert.equal(await end({ owner: process.ppid }), false, 'one that belongs to an app still running is left alone');
+	assert.equal(await end({}, { ...facts, command: '/usr/bin/other' }), false, 'nor another program that got the same id');
+	assert.equal(await end({}, { ...facts, startedAt: startedAt + 3_600_000 }), false, 'nor the same program started at another time');
+	assert.equal(await end({}, null), false, 'nor a process nothing is known about');
+	assert.deepEqual(ended, []);
+	assert.equal(await end({}), true);
+	assert.deepEqual(ended, [child.pid]);
+	assert.equal(fs.existsSync(file), false, 'the note is gone');
+	assert.equal(await endLeftoverTunnel(file), false, 'no note, nothing to do');
+
+	// The same with what the OS itself reports, where this machine can tell.
+	if (await processFacts(child.pid)) {
+		record({});
+		const gone = new Promise(resolve => child.on('exit', resolve));
+		assert.equal(await endLeftoverTunnel(file), true);
+		await gone;
+	} else {
+		child.kill();
+	}
+	record({ pid: 1234567 });
+	forgetTunnel(file, 7);
+	assert.equal(fs.existsSync(file), true, 'a note about another process stays');
+	forgetTunnel(file, 1234567);
+	assert.equal(fs.existsSync(file), false);
+	fs.rmSync(dir, { recursive: true, force: true });
 }
 
 console.log('test-local-tunnel: all assertions passed');

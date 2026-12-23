@@ -19,7 +19,8 @@
 // the *old* cached app.js and styles.css — markup and script from two different releases, which
 // breaks the moment an element id changes and otherwise just keeps showing the old UI forever.
 // v5: renamed with the product. The old caches are removed on activate (see below).
-const CACHE_NAME = 'stormcoder-remote-shell-v5';
+// v6: an answer that only says the computer is not there (5xx from the tunnel) counts as offline.
+const CACHE_NAME = 'stormcoder-remote-shell-v6';
 const SHELL_ASSETS = [
 	'/', '/index.html', '/app.js', '/e2e.js', '/transcript.js', '/cards.js', '/styles.css', '/manifest.webmanifest',
 	'/public-sans-latin-wght-normal.woff2', '/icon.svg', '/icon-192.png', '/icon-512.png', '/icon-512-maskable.png', '/apple-touch-icon.png',
@@ -59,6 +60,33 @@ self.addEventListener('activate', event => {
  *    every success and falling back to it offline — the same policy as the navigation above, so
  *    the page and its scripts always come from the same release.
  */
+/** How long the network may take before the cached copy is used instead; the app then shows its own "reconnecting". */
+const NETWORK_WAIT_MS = 4000;
+
+/**
+ * Fetches from the network, treating "nobody there" as offline too. With the computer asleep, the
+ * tunnel's own address still answers, with an error page (Cloudflare 5xx) that would otherwise be
+ * shown in place of the app, and its body served as app.js. Rejects in all those cases, so the
+ * caller's fallback to the cache is the same as with no network at all; when there is nothing in the
+ * cache either, the error page is better than nothing (`lastAnswer`).
+ * @param {Request} request
+ * @returns {Promise<Response>}
+ */
+function fromNetwork(request) {
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error('slow')), NETWORK_WAIT_MS);
+		fetch(request).then(response => {
+			clearTimeout(timer);
+			if (response.status >= 500) { reject(Object.assign(new Error('unreachable'), { lastAnswer: response })); } else { resolve(response); }
+		}, err => { clearTimeout(timer); reject(err); });
+	});
+}
+
+/** The cached copy of `key`; without one, `err`'s own answer, or one more try at the network with no time limit. */
+function fromCache(key, request, err) {
+	return caches.match(key).then(cached => cached || (err && err.lastAnswer) || fetch(request).catch(() => Response.error()));
+}
+
 self.addEventListener('fetch', event => {
 	const request = event.request;
 	if (request.method !== 'GET') {
@@ -72,16 +100,16 @@ self.addEventListener('fetch', event => {
 		return;
 	}
 	if (request.mode === 'navigate') {
-		event.respondWith(fetch(request).catch(() => caches.match('/index.html').then(cached => cached || Response.error())));
+		event.respondWith(fromNetwork(request).catch(err => fromCache('/index.html', request, err)));
 		return;
 	}
-	event.respondWith(fetch(request).then(response => {
+	event.respondWith(fromNetwork(request).then(response => {
 		if (response.ok) {
 			const copy = response.clone();
 			event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.put(request, copy)).catch(() => { /* best-effort */ }));
 		}
 		return response;
-	}).catch(() => caches.match(request).then(cached => cached || Response.error())));
+	}).catch(err => fromCache(request, request, err)));
 });
 
 // ---- Auth handoff (Phase 6b: web push triggers) -----------------------------------------------

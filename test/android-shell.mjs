@@ -182,6 +182,10 @@ try {
 	await phone.locator('#historyBtn').tap();
 	assert.equal(await back(), true, 'Back closes History first');
 	assert.equal(await phone.locator('#historyPanel').isVisible(), false);
+	await phone.locator('#historyBtn').tap();
+	await phone.locator('#usageBtn').tap();
+	assert.equal(await back(), true, 'Back closes Usage');
+	assert.equal(await phone.locator('#infoPanel').isVisible(), false);
 
 	// Reopen the app: it goes straight back to the relay it paired with.
 	const before = sockets.length;
@@ -194,6 +198,8 @@ try {
 
 	// Unpair clears the remembered relay.
 	await phone.locator('#unpairBtn').evaluate(b => b.click());
+	assert.notEqual(await phone.evaluate(() => localStorage.getItem('openvsRelay.device.room1')), null, 'it asks first');
+	await phone.locator('.sheet-confirm').tap();
 	await phone.locator('#pairScreen:not([hidden])').waitFor();
 	assert.equal(await phone.evaluate(() => localStorage.getItem('openvsRelay.device.room1')), null);
 	assert.deepEqual(errors, [], 'no script errors or policy violations');

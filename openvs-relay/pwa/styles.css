@@ -1175,6 +1175,48 @@ h5.md-heading, h6.md-heading { font-size: 14px; color: var(--text-2); }
    mistaken for one already queued on the desktop. */
 .outbox-chip { border-style: dashed; }
 
+.outbox-failed { border-color: var(--pill-negative-bg); color: var(--pill-negative-ink); }
+.queue-paused { border-style: solid; padding-right: 6px; }
+/* The words on a chip (Resume, Retry): as tall a target as its close button, as wide as the word. */
+.queue-chip .queue-resume { width: auto; padding: 0 10px; border-radius: var(--radius-control); color: var(--accent-text); font-size: var(--fs-small); font-weight: 600; }
+.queue-chip .queue-resume:active { background: var(--active-bg); }
+
+/* Under a message of this phone's until the desktop confirms it. It fades in late: over a working
+   link the confirmation is there first, and nothing flickers. */
+.msg-delivery { align-self: flex-end; margin-top: 4px; font-size: var(--fs-small); color: var(--muted); animation: appear var(--t-ui) var(--ease-out) 1s backwards; }
+.msg-delivery-unsure { color: var(--pill-warning-ink); animation: none; }
+@keyframes appear { from { opacity: 0; } }
+
+/* What to do when the computer cannot be reached, under the top bar. */
+.link-note {
+	display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+	padding: 10px var(--gutter);
+	font-size: var(--fs-small); line-height: 1.45;
+	color: var(--pill-warning-ink); background: var(--pill-warning-bg);
+}
+.link-note[hidden], .link-note-btn[hidden] { display: none; }
+.link-note-btn { min-height: 40px; padding: 0 16px; font-size: var(--fs-small); font-weight: 600; background: transparent; border-color: var(--border-strong); color: var(--text); }
+
+/* Covers a copy of the app that another one took over from. */
+.standby {
+	position: fixed; inset: 0; z-index: 20;
+	display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 12px;
+	padding: 24px var(--gutter);
+	background: var(--ground);
+}
+.standby[hidden] { display: none; }
+.standby h2 { margin: 0; font-size: 20px; font-weight: 600; }
+.standby p { margin: 0; color: var(--text-2); max-width: 48ch; }
+.standby button { min-height: 48px; padding: 0 20px; font-weight: 600; background: var(--accent-fill); border-color: transparent; color: var(--accent-ink); } /* taste-skill-ignore: the one primary action */
+
+.sheet-text { margin: 0 0 16px; color: var(--text-2); }
+.sheet-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.sheet-confirm { border-color: var(--pill-negative-bg); color: var(--pill-negative-ink); background: var(--pill-negative-bg); font-weight: 600; }
+
+/* A card whose answer is on its way, and what became of one that did not get there. */
+.prompt-state { margin-top: 10px; font-size: var(--fs-small); color: var(--pill-warning-ink); }
+.prompt-sending .prompt-state { color: var(--text-2); }
+
 /* Marks a tab whose chat works in its own git worktree on the desktop. */
 .tab-wt {
 	flex: none;

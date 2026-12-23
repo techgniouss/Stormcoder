@@ -479,17 +479,25 @@ export class HostE2E {
 	async sealForAll(message: unknown): Promise<SealedFrame[]> {
 		const frames: SealedFrame[] = [];
 		for (const deviceId of this.confirmedDevices()) {
-			const entry = await this.device(deviceId);
-			if (!entry) {
-				continue;
+			const frame = await this.sealFor(deviceId, message);
+			if (frame) {
+				frames.push(frame);
 			}
-			if (!entry.out) {
-				await this.newStream(deviceId);
-			}
-			const out = entry.out!;
-			frames.push(await seal(entry.h2c, { deviceId, dir: 'h2c', s: out.s, n: out.n++ }, message));
 		}
 		return frames;
+	}
+
+	/** Seals `message` for one device alone; undefined if the desktop holds no keys for it or it has not confirmed them. */
+	async sealFor(deviceId: string, message: unknown): Promise<SealedFrame | undefined> {
+		const entry = this.confirmedDevices().includes(deviceId) ? await this.device(deviceId) : undefined;
+		if (!entry) {
+			return undefined;
+		}
+		if (!entry.out) {
+			await this.newStream(deviceId);
+		}
+		const out = entry.out!;
+		return seal(entry.h2c, { deviceId, dir: 'h2c', s: out.s, n: out.n++ }, message);
 	}
 
 	/**

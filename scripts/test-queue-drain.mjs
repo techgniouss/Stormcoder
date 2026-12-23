@@ -39,8 +39,8 @@ import { QueueDrainGate } from '../out/session/queueDrain.js';
 		/sendText\(next, [^\n]*fromQueue: !asked/.test(panel),
 		/fromQueue: !!opts\.fromQueue/.test(panel),
 		/dispatchSend\(s, next, s\.runMode, true\)/.test(phone),
-		/fromQueue \? \{ fromQueue: true \}/.test(phone),
-		/if \(!this\.queueDrains\.admit\(sessionId, message\.fromQueue === true\)\)/.test(host),
+		/type: 'send'[\s\S]{0,600}fromQueue \? \{ fromQueue: true \}/.test(phone),
+		/if \(!this\.queueDrains\.admit\(sessionId, message\.fromQueue === true, origin === WEBVIEW_SINK_ID\)\)/.test(host),
 		host.indexOf('this.queueDrains.admit(') < host.indexOf("post({ type: 'runStart'"),
 	], [true, true, true, true, true, true]);
 }
@@ -65,6 +65,35 @@ import { QueueDrainGate } from '../out/session/queueDrain.js';
 	gate.runFinished('s', 'run2');
 	gate.sessionClosed('s');
 	assert.equal(gate.admit('s', true), false, 'closing the tab drops its drain');
+}
+
+// Stop holds the queue for every client: a phone answered the desktop's Stop by sending the next
+// queued message, because the pause was only ever a flag in the desktop's own window.
+{
+	const gate = new QueueDrainGate();
+	gate.runStarted('s', 'run1');
+	gate.pause('s');
+	gate.runFinished('s', 'run1');
+	assert.deepStrictEqual([gate.isPaused('s'), gate.isPaused('other')], [true, false]);
+	assert.equal(gate.admit('s', true), false, 'a drain nobody asked for waits');
+	assert.equal(gate.admit('s', true, true), true, 'Resume goes through');
+	assert.equal(gate.isPaused('s'), false, 'and ends the pause');
+	gate.pause('s');
+	assert.equal(gate.admit('s', false), true, 'so does anything else the user sends');
+	assert.equal(gate.isPaused('s'), false);
+	gate.pause('s');
+	gate.resume('s');
+	assert.equal(gate.isPaused('s'), false, 'an emptied queue has nothing to hold');
+
+	const host = fs.readFileSync(new URL('../src/chatViewProvider.ts', import.meta.url), 'utf8');
+	const stop = host.slice(host.indexOf("case 'stop':"), host.indexOf("case 'createSession':"));
+	assert.ok(stop.indexOf('this.pauseQueue(') < stop.indexOf('.abort()'), 'every client hears of the pause before the run ends');
+	assert.match(host, /isPaused\(session\.id\) \? \{ queuePaused: true \}/, 'and sees it in the chat list');
+	assert.match(fs.readFileSync(new URL('../media/main.js', import.meta.url), 'utf8'), /queuePaused: s\.queuePaused === true/, 'the panel takes it from there');
+	// A correction handed back goes to whoever typed it: broadcast, the desktop queued a phone's words
+	// as its own and later ran them without the phone's approval floor.
+	assert.equal(host.match(/postTo\((?:entry\.origin \?\? WEBVIEW_SINK_ID|origin), \{ type: 'steerRejected'/g)?.length, 3);
+	assert.doesNotMatch(host, /post\(\{ type: 'steerRejected'/);
 }
 
 console.log('test-queue-drain: all assertions passed');

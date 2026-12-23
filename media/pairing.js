@@ -26,7 +26,7 @@
 	/**
 	 * @typedef {{ code: string, expiresAt: number, url: string, hint?: string }} PairingResult
 	 * @typedef {{ id: string, name: string, createdAt: number, lastSeenAt: number|null, revokedAt: number|null }} DeviceInfo
-	 * @typedef {{ enabled: boolean, connected: boolean, idleDisabled?: boolean, pairing?: PairingResult, devices?: DeviceInfo[], error?: string }} RemoteStatusPayload
+	 * @typedef {{ enabled: boolean, connected: boolean, idleDisabled?: boolean, tunnel?: 'starting' | 'up' | 'down', temporaryAddress?: boolean, reason?: string, pairing?: PairingResult, devices?: DeviceInfo[], error?: string }} RemoteStatusPayload
 	 */
 
 	/**
@@ -101,7 +101,11 @@
 		/** Puts text on the clipboard; injected so tests need no browser. */
 		const copyText = deps.copy || (text => navigator.clipboard.writeText(text));
 
-		/** @type {{ enabled: boolean, connected: boolean, idleDisabled?: boolean }} */
+		/**
+		 * `tunnel` is there only when this computer hosts the relay: `connected` then says that the app
+		 * reached its own relay, and `tunnel` whether a phone can reach it.
+		 * @type {{ enabled: boolean, connected: boolean, idleDisabled?: boolean, tunnel?: 'starting' | 'up' | 'down', temporaryAddress?: boolean, reason?: string }}
+		 */
 		let status = { enabled: false, connected: false };
 		/** @type {ReturnType<typeof setInterval> | undefined} */
 		let countdownTimer;
@@ -135,14 +139,32 @@
 		controls.appendChild(statusRow);
 		deps.container.appendChild(controls);
 
+		// Why it is not working and what to do, or that the address will not last. Quiet when all is well.
+		const statusNote = el('div', 'hint remote-status-note hidden');
+		deps.container.appendChild(statusNote);
+
+		/** Whether a phone can get through: the relay is reached, and so is the tunnel to it where there is one. */
+		function reachable() {
+			return status.connected && (!status.tunnel || status.tunnel === 'up');
+		}
+
 		function renderStatus() {
 			statusDot.className = 'remote-status-dot ' + (
-				!status.enabled ? 'remote-status-off' : status.connected ? 'remote-status-connected' : 'remote-status-connecting');
+				!status.enabled ? 'remote-status-off' : reachable() ? 'remote-status-connected' : 'remote-status-connecting');
+			const note = !status.enabled ? ''
+				: status.reason && !reachable() ? status.reason
+				: reachable() && status.temporaryAddress ? 'The address is temporary: it changes when Stormcoder restarts, and phones then have to pair again. The command "Remote: Use My Cloudflare Tunnel" gives you one that stays.'
+				: '';
+			statusNote.textContent = note;
+			statusNote.classList.toggle('hidden', !note);
 			statusLabel.textContent = !status.enabled ? 'Remote: off'
-				: status.connected ? 'Remote: connected'
+				: reachable() ? 'Remote: connected'
+				: status.connected && status.tunnel === 'down' ? 'Remote: not reachable from your phone'
+				: status.connected ? 'Remote: getting a public address…'
 				// Phase 7c: `stormcoder.remote.idleDisableHours` tore the connection down without
 				// touching the `enabled` setting — say so, rather than looking like an ordinary drop.
 				: status.idleDisabled ? 'Remote: paused (idle)'
+				: status.reason ? 'Remote: not connected'
 				: 'Remote: connecting…';
 			toggleInput.checked = status.enabled;
 		}
@@ -354,7 +376,10 @@
 			 */
 			update(payload) {
 				const wasConnected = status.connected;
-				status = { enabled: !!payload.enabled, connected: !!payload.connected, idleDisabled: !!payload.idleDisabled };
+				status = {
+					enabled: !!payload.enabled, connected: !!payload.connected, idleDisabled: !!payload.idleDisabled,
+					tunnel: payload.tunnel, temporaryAddress: !!payload.temporaryAddress, reason: payload.reason,
+				};
 				renderStatus();
 				renderGate();
 				if (!wasConnected && status.connected && !payload.devices) {
