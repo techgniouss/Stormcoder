@@ -1083,7 +1083,7 @@
 	/**
 	 * Draws "Changed 3 files, +86 -12" for every run that changed files, where that run ended: a
 	 * row per file that opens its diff, and, on the latest run while the host can still take it
-	 * back, Undo. The host keeps what to restore in memory only, so Undo goes away on a reload.
+	 * back, Undo. The host keeps what to restore, so Undo is still there after a restart.
 	 * @param {Session} s
 	 */
 	function renderChanges(s) {

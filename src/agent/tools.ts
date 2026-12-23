@@ -548,6 +548,11 @@ export interface ToolApprover {
 	 * The text returned, if any, tells the model which files those were. Optional, like the rest.
 	 */
 	watchCommand?(root: vscode.Uri): Promise<(() => Promise<string | undefined>) | undefined>;
+	/**
+	 * Called just before a step that may rewrite files the run has written (a formatting hook), and the
+	 * function it returns when the step is over, so Undo knows the change for the run's own.
+	 */
+	watchStep?(): Promise<(() => Promise<void>) | undefined>;
 	/** Called when a command goes on in the background, where nothing watches what it changes. */
 	commandUnwatched?(): void;
 }
@@ -1503,6 +1508,18 @@ function staleResult(path: string, when: string): ToolResult {
 	return { result: `${path} changed ${when} (the user, another chat or a command edited it), so nothing was written. Read it again first, then make your change on top of the newer version, with edit_file where you can.`, isError: true };
 }
 
+/** The topmost folder of a new file's path that is not there yet, which writing the file will make. */
+async function firstMissingFolder(uri: vscode.Uri): Promise<string | undefined> {
+	let missing: string | undefined;
+	for (let dir = nodePath.dirname(uri.fsPath); uri.scheme === 'file'; dir = nodePath.dirname(dir)) {
+		if (await fsp.access(dir).then(() => true, () => false) || nodePath.dirname(dir) === dir) {
+			break;
+		}
+		missing = dir;
+	}
+	return missing;
+}
+
 async function writeFile(target: WorkspacePath, content: string, approver: ToolApprover, g: Guardrails, seen?: SeenFiles): Promise<ToolResult> {
 	const path = target.display;
 	const escape = await linkEscape(target, g);
@@ -1560,9 +1577,10 @@ async function writeFile(target: WorkspacePath, content: string, approver: ToolA
 		content = '\uFEFF' + content;
 	}
 	const bytes = new TextEncoder().encode(content);
+	const createdFolder = existing === undefined ? await firstMissingFolder(target.uri) : undefined;
 	await vscode.workspace.fs.writeFile(target.uri, bytes);
 	seen?.note(target.uri, bytes);
-	approver.recordWrite?.({ uri: target.uri, path, before: existing, after: content });
+	approver.recordWrite?.({ uri: target.uri, path, before: existing, after: content, ...(createdFolder ? { createdFolder } : {}) });
 	return { result: `Wrote ${content.length} characters to ${path}.`, isError: false };
 }
 

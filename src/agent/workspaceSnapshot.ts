@@ -67,6 +67,8 @@ export interface CommandChanges {
 	/** Files that changed but cannot be put back, with the reason in {@link note}. */
 	readonly untracked: number;
 	readonly note?: string;
+	/** What changed may not be this command's doing, or is git's to take back: nothing may be put down to it. */
+	readonly unsure?: boolean;
 	/** The folder holds git repositories of its own, which are never looked into. */
 	readonly nested?: boolean;
 }
@@ -480,7 +482,7 @@ export class CommandTracker {
 				const found = await shadow.changes(watch.startedAt);
 				if (watch.shared) {
 					// Said even when nothing is left to see: the other command's look may have taken it in.
-					return none('another chat was running a command in this folder at the same time');
+					return { ...none('another chat was running a command in this folder at the same time'), unsure: true };
 				}
 				if (!found.changes.length && !found.untracked) {
 					return found;
@@ -488,7 +490,7 @@ export class CommandTracker {
 				// A checkout, commit, merge or reset moved the project to another commit. Putting the files
 				// back would leave them out of step with it; git itself is the way to undo that.
 				if (await shadow.head() !== watch.head) {
-					return { changes: [], untracked: found.changes.length + found.untracked, note: 'it moved the repository to another commit, so use git to go back' };
+					return { changes: [], untracked: found.changes.length + found.untracked, unsure: true, note: 'it moved the repository to another commit, so use git to go back' };
 				}
 				return found;
 			});

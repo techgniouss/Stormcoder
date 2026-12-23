@@ -749,6 +749,7 @@ export class AgentRunner {
 			owner: approver.owner,
 			watchCommand: approver.watchCommand ? root => approver.watchCommand!(root) : undefined,
 			commandUnwatched: approver.commandUnwatched ? () => approver.commandUnwatched!() : undefined,
+			watchStep: approver.watchStep ? () => approver.watchStep!() : undefined,
 		};
 		this.guardrails = opts?.guardrails ?? loadGuardrails();
 		this.depth = opts?.depth ?? 0;
@@ -2397,7 +2398,7 @@ export class AgentRunner {
 		if (!hooks?.length) {
 			return undefined;
 		}
-		const out = await runHooks(hooks, 'PreToolUse', { tool: call.name, args: call.args }, resolveWorkspacePath('.')?.uri.fsPath ?? process.cwd(), this.runSignal);
+		const out = await runHooks(hooks, 'PreToolUse', { tool: call.name, args: call.args }, resolveWorkspacePath('.')?.uri.fsPath ?? process.cwd(), this.runSignal, this.approver.watchStep);
 		out.warnings.forEach(w => callbacks.onNote(w));
 		return out.feedback === undefined ? undefined : `Blocked by a PreToolUse hook — do not retry unchanged. ${out.feedback}`;
 	}
@@ -2408,7 +2409,7 @@ export class AgentRunner {
 		if (!hooks?.length) {
 			return '';
 		}
-		const out = await runHooks(hooks, 'PostToolUse', { tool: call.name, args: call.args, result: result.slice(0, 4_000), isError }, resolveWorkspacePath('.')?.uri.fsPath ?? process.cwd(), this.runSignal);
+		const out = await runHooks(hooks, 'PostToolUse', { tool: call.name, args: call.args, result: result.slice(0, 4_000), isError }, resolveWorkspacePath('.')?.uri.fsPath ?? process.cwd(), this.runSignal, this.approver.watchStep);
 		out.warnings.forEach(w => callbacks.onNote(w));
 		return out.feedback === undefined ? '' : `\n\n[PostToolUse hook]\n${out.feedback}`;
 	}

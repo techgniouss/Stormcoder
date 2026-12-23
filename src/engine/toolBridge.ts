@@ -8,7 +8,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { FileWrite } from '../agent/checkpoint';
 import { Guardrails, autoApproves, autoApprovesWrites, checkCommand, checkPath } from '../agent/guardrails';
-import { runHooks } from '../agent/hooks';
+import { StepWatch, runHooks } from '../agent/hooks';
 import { ApprovalRequest, AskOption, MAX_ASK_OPTIONS, ToolApprover, commandSignature, isPrivateHost, linkEscape, normalizeToolCall } from '../agent/tools';
 import { ToolCall } from '../providers/types';
 import { ANTHROPIC_ONLY_TOOLS, UpstreamKind } from './capabilities';
@@ -153,6 +153,11 @@ export async function decideToolUse(toolName: string, input: Record<string, unkn
 	}
 }
 
+/** The run's own step watch, bound to its approver. */
+function watchOf(ctx: BridgeContext): StepWatch | undefined {
+	return ctx.approver.watchStep ? () => ctx.approver.watchStep!() : undefined;
+}
+
 /** Runs `stormcoder.hooks` PreToolUse for a call; a string means a hook vetoed it. */
 async function preHooks(toolName: string, input: Record<string, unknown>, ctx: BridgeContext): Promise<string | undefined> {
 	const hooks = ctx.guardrails.hooks;
@@ -160,7 +165,7 @@ async function preHooks(toolName: string, input: Record<string, unknown>, ctx: B
 		return undefined;
 	}
 	const call = toStormcoderCall('hook', toolName, input);
-	const out = await runHooks(hooks, 'PreToolUse', { tool: call.name, args: call.args }, ctx.root, ctx.signal);
+	const out = await runHooks(hooks, 'PreToolUse', { tool: call.name, args: call.args }, ctx.root, ctx.signal, watchOf(ctx));
 	out.warnings.forEach(w => ctx.note?.(w));
 	return out.feedback === undefined ? undefined : `Blocked by a PreToolUse hook — do not retry unchanged. ${out.feedback}`;
 }
@@ -177,7 +182,7 @@ export async function postHooks(toolName: string, input: Record<string, unknown>
 		}
 		const call = toStormcoderCall('hook', toolName, input);
 		const text = typeof response === 'string' ? response : JSON.stringify(response ?? '');
-		const out = await runHooks(hooks, 'PostToolUse', { tool: call.name, args: call.args, result: text.slice(0, 4_000), isError }, ctx.root, ctx.signal);
+		const out = await runHooks(hooks, 'PostToolUse', { tool: call.name, args: call.args, result: text.slice(0, 4_000), isError }, ctx.root, ctx.signal, watchOf(ctx));
 		out.warnings.forEach(w => ctx.note?.(w));
 		return out.feedback === undefined ? undefined : `[PostToolUse hook]\n${out.feedback}`;
 	} catch {
@@ -480,11 +485,20 @@ export function toStormcoderCall(id: string, name: string, input: Record<string,
  */
 export class FileTracker {
 	private readonly pending = new Map<string, { abs: string; rel: string; before: Buffer | undefined }>();
+	/** Commands under way; one may reformat a file the run wrote before. See `ToolApprover.watchStep`. */
+	private readonly steps = new Map<string, () => Promise<void>>();
 
 	constructor(private readonly root: string | undefined, private readonly approver: ToolApprover) { }
 
 	/** Captures the file's current contents for a write tool call. */
 	async before(toolUseId: string, toolName: string, input: Record<string, unknown>): Promise<void> {
+		if (toolName === 'Bash') {
+			const done = await this.approver.watchStep?.().catch(() => undefined);
+			if (done) {
+				this.steps.set(toolUseId, done);
+			}
+			return;
+		}
 		if (!this.root || !WRITE_TOOLS.has(toolName)) {
 			return;
 		}
@@ -498,6 +512,12 @@ export class FileTracker {
 
 	/** Records the write once the tool has run. A failed call that changed nothing records nothing. */
 	async after(toolUseId: string): Promise<void> {
+		const step = this.steps.get(toolUseId);
+		if (step) {
+			this.steps.delete(toolUseId);
+			await step().catch(() => undefined);
+			return;
+		}
 		const entry = this.pending.get(toolUseId);
 		this.pending.delete(toolUseId);
 		if (!entry) {

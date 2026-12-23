@@ -9,7 +9,8 @@ import { AgentA2A, AgentMessageDelivery, AgentOptions, AgentRunner, AgentSession
 import { MEMORY_TYPES, MemoryScope, MemoryStore, appendMemory, buildPromptBlock, buildProposalPrompt, configureMemory, goalOf, memoryEnabled, parseProposals, projectStore, searchTranscripts, userStore } from './memory/projectMemory';
 import { WorkLog } from './agent/workLog';
 import { streamBudgeted } from './agent/budgetedStream';
-import { describeRestore, FileWrite, RunCheckpoint } from './agent/checkpoint';
+import { describeRestore, FileWrite, RunCheckpoint, undoneForModel } from './agent/checkpoint';
+import { UndoStore } from './agent/undoStore';
 import { CommandTracker } from './agent/workspaceSnapshot';
 import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, hasTurnsToCompact, shouldCompact } from './agent/compaction';
 import { contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
@@ -160,6 +161,10 @@ const RATE_LIMIT_NOTICE_COOLDOWN_MS = 5 * 60_000;
 
 /** Runs per tab whose file changes `/undo` can still take back, newest last. */
 const MAX_CHECKPOINTS_PER_SESSION = 10;
+/** How soon after a change the undo list is written, so a burst of edits is one write. */
+const UNDO_SAVE_DELAY_MS = 500;
+/** When, after the first use, old undo data is tidied away. */
+const UNDO_PRUNE_DELAY_MS = 30_000;
 
 /** A unique id for one send, used to fence out messages from a superseded run. */
 /** The id a client gave a turn it already shows, if it is one we would mint ourselves. */
@@ -539,10 +544,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
 	/**
 	 * Per tab, the file changes of its recent runs, so `/undo` can take the latest back (see
-	 * {@link RunCheckpoint}). In memory only: after a reload the text needed to restore is gone,
-	 * and `/undo` says so rather than guessing.
+	 * {@link RunCheckpoint}). Read through {@link checkpointsOf}: a chat opened again brings its
+	 * list back from {@link undoStore}.
 	 */
 	private readonly checkpoints = new Map<string, RunRecord[]>();
+
+	/** Undos the Claude Code engine has not been told about: it keeps its own copy of the conversation. */
+	private readonly undoNotes = new Map<string, string>();
+
+	/** Keeps what `/undo` needs on disk, so it survives a restart. Created on first use. */
+	private undoStore?: UndoStore;
+
+	/** Chats whose undo list changed and is about to be written. */
+	private readonly undoTimers = new Map<string, NodeJS.Timeout>();
 
 	/** Per run, why some of what its commands changed cannot be undone, for the notice at its end. */
 	private readonly undoGaps = new Map<string, { readonly why: Set<string>; seen: boolean }>();
@@ -1249,7 +1263,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				if (!local) {
 					return { ...this.toSessionSummary(s), pending: null };
 				}
-				const last = s.streaming ? undefined : this.checkpoints.get(s.id)?.find(c => c.runId === s.runId && !c.checkpoint.isEmpty);
+				// After a restart the run is known only from the transcript it left.
+				const runId = s.runId ?? s.messages.findLast(m => m.runId)?.runId;
+				const last = s.streaming ? undefined : this.checkpointsOf(s.id).find(c => c.runId === runId && !c.checkpoint.isEmpty);
 				return { ...this.toSessionSummary(s), ...(last ? { undo: { runId: last.runId, files: last.checkpoint.describe() } } : {}) };
 			}),
 			activeSessionId: this.sessionStore.getActiveId(),
@@ -1667,17 +1683,57 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		this.runRecord(sessionId, runId).checkpoint.record(write);
 	}
 
-	/** The undo record of one run, created the first time the run changes something. */
+	/** The undo record of one run, created the first time the run changes something. Asked for only to add to it, so it is saved soon after. */
 	private runRecord(sessionId: string, runId: string): RunRecord {
-		const list = this.checkpoints.get(sessionId) ?? [];
+		const list = this.checkpointsOf(sessionId);
 		let entry = list.find(c => c.runId === runId);
 		if (!entry) {
-			entry = { runId, checkpoint: new RunCheckpoint() };
+			entry = { runId, at: 0, checkpoint: new RunCheckpoint() };
 			list.push(entry);
 			list.splice(0, Math.max(0, list.length - MAX_CHECKPOINTS_PER_SESSION));
-			this.checkpoints.set(sessionId, list);
+		}
+		entry.at = Date.now();
+		if (!this.undoTimers.has(sessionId)) {
+			this.undoTimers.set(sessionId, setTimeout(() => this.saveUndo(sessionId), UNDO_SAVE_DELAY_MS));
 		}
 		return entry;
+	}
+
+	/** A chat's undo list, brought back from disk the first time it is asked for. */
+	private checkpointsOf(sessionId: string): RunRecord[] {
+		let list = this.checkpoints.get(sessionId);
+		if (!list) {
+			list = this.undoFiles().load(sessionId);
+			this.checkpoints.set(sessionId, list);
+		}
+		return list;
+	}
+
+	/** Writes a chat's undo list now. Best effort; see {@link UndoStore.save}. */
+	private saveUndo(sessionId: string): void {
+		clearTimeout(this.undoTimers.get(sessionId));
+		this.undoTimers.delete(sessionId);
+		this.undoFiles().save(sessionId, this.checkpoints.get(sessionId) ?? [], sensitiveTest(loadGuardrails().protectedPaths));
+	}
+
+	/** Lets go of a chat's undo list in memory; `forget` removes it from disk too. */
+	private dropCheckpoints(sessionId: string, forget: boolean): void {
+		if (this.undoTimers.has(sessionId)) {
+			this.saveUndo(sessionId);
+		}
+		this.checkpoints.delete(sessionId);
+		if (forget) {
+			this.undoFiles().remove(sessionId);
+		}
+	}
+
+	private undoFiles(): UndoStore {
+		if (!this.undoStore) {
+			const store = new UndoStore(path.join(this.context.globalStorageUri.fsPath, 'undo-runs'), this.context.storageUri?.fsPath ?? '', line => this.sessionOutput.appendLine(`[undo] ${line}`));
+			this.undoStore = store;
+			setTimeout(() => store.prune(), UNDO_PRUNE_DELAY_MS).unref();
+		}
+		return this.undoStore;
 	}
 
 	/**
@@ -1687,14 +1743,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * tools only, and its notice says so.
 	 */
 	async watchRunCommand(sessionId: string, runId: string, root: vscode.Uri): Promise<(() => Promise<string | undefined>) | undefined> {
+		const own = await this.watchRunStep(sessionId, runId);
+		const plain = async () => { await own?.(); return undefined; };
 		if (vscode.workspace.getConfiguration('stormcoder').get<boolean>('agent.undoCommands') === false || root.scheme !== 'file') {
-			return undefined;
+			return plain;
 		}
 		const tracker = this.tracker();
 		const watch = await tracker.start(root.fsPath, sessionId);
 		if (!watch) {
 			this.noteUndoGap(runId, 'the folder could not be watched');
-			return undefined;
+			return plain;
 		}
 		return async () => {
 			const found = await tracker.finish(watch);
@@ -1705,6 +1763,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			for (const c of mine) {
 				this.runRecord(sessionId, runId).checkpoint.recordCommand({ uri: vscode.Uri.joinPath(root, c.path), path: c.path, before: c.before, after: c.after, mode: c.mode });
 			}
+			if (!found.unsure) {
+				// The run's own files the look above leaves out: ignored ones, or all when too many changed.
+				await own?.();
+			}
 			if (found.untracked) {
 				this.noteUndoGap(runId, found.note ?? 'some files could not be kept', true);
 			}
@@ -1712,6 +1774,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				this.noteUndoGap(runId, 'folders that are git repositories of their own are not covered');
 			}
 			return mine.length ? `[files this command changed: ${mine.slice(0, 12).map(c => c.after === undefined ? `${c.path} (deleted)` : c.path).join(', ')}${mine.length > 12 ? `, and ${mine.length - 12} more` : ''}]` : undefined;
+		};
+	}
+
+	/**
+	 * Notes which files the run changed are still as it left them, just before a step that may change
+	 * them without saying so: a hook that formats what was written, or a command in a folder that
+	 * cannot be watched as a whole. The function returned puts such changes down to the run, so Undo
+	 * does not take them for the user's own later work.
+	 */
+	async watchRunStep(sessionId: string, runId: string): Promise<(() => Promise<void>) | undefined> {
+		const checkpoint = this.checkpointsOf(sessionId).find(c => c.runId === runId)?.checkpoint;
+		if (!checkpoint || checkpoint.isEmpty) {
+			return undefined;
+		}
+		const startedAt = Date.now();
+		const untouched = await checkpoint.untouched();
+		return async () => {
+			const foreign = (uri: vscode.Uri) => this.recentWrites.some(w => w.sessionId !== sessionId && w.file === uri.fsPath && w.at >= startedAt);
+			if (await checkpoint.absorb(untouched, foreign)) {
+				this.runRecord(sessionId, runId);
+			}
 		};
 	}
 
@@ -1741,17 +1824,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * but the files the earlier runs changed are still changed, and `/undo` must still reach them.
 	 */
 	private carryCheckpoints(oldId: string, newId: string): void {
-		const list = this.checkpoints.get(oldId);
-		if (list) {
-			this.checkpoints.delete(oldId);
-			this.checkpoints.set(newId, list);
-		}
+		const list = this.checkpointsOf(oldId);
+		this.dropCheckpoints(oldId, true);
+		this.checkpoints.set(newId, list);
+		this.saveUndo(newId);
 		renameCommandOwner(oldId, newId);
 	}
 
 	/** Names the files a finished run changed and how to take them back. Silent when it changed none. */
 	private announceCheckpoint(sessionId: string, runId: string, post: SessionPost, commandsTracked = true): void {
-		const entry = this.checkpoints.get(sessionId)?.find(c => c.runId === runId);
+		const entry = this.checkpointsOf(sessionId).find(c => c.runId === runId);
 		const gap = this.undoGaps.get(runId);
 		const gaps = [...gap?.why ?? []];
 		this.undoGaps.delete(runId);
@@ -1849,14 +1931,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			reply('Undo: stop the running request first — it may still be changing files.');
 			return;
 		}
-		const list = this.checkpoints.get(sessionId) ?? [];
+		const list = this.checkpointsOf(sessionId);
 		const latest = [...list].reverse().find(c => !c.checkpoint.isEmpty);
 		const index = runId ? list.findIndex(c => c.runId === runId) : latest ? list.indexOf(latest) : -1;
 		// Not spliced out up front: an entry whose restore threw, or left files behind, must stay
 		// so the user can try again instead of losing the only way back.
 		const entry = index >= 0 ? list[index] : undefined;
 		if (!entry) {
-			reply('Undo: no file changes from this tab\'s runs are left to undo (they are kept in memory only, so a reload clears them).');
+			reply('Undo: no file changes from this tab\'s runs are left to undo (they are kept for 30 days).');
 			return;
 		}
 		let report: Awaited<ReturnType<RunCheckpoint['restore']>>;
@@ -1867,6 +1949,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			return;
 		}
 		reply(describeRestore(report));
+		const told = undoneForModel(report);
+		if (told) {
+			// Otherwise the next run builds on code that is no longer there.
+			this.sessionStore.noteForModel(sessionId, told);
+			this.undoNotes.set(sessionId, told);
+			this.saveSoon(sessionId);
+		}
 		const remaining = [...report.skipped, ...report.failed];
 		if (remaining.length === 0) {
 			const at = list.indexOf(entry);
@@ -1874,6 +1963,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				list.splice(at, 1);
 			}
 		}
+		this.saveUndo(sessionId);
 		if (remaining.length === 0) {
 			this.sessionStore.markUndone(sessionId, entry.runId);
 			this.saveSoon(sessionId);
@@ -2004,6 +2094,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				// so a deleted conversation came back with the next archive save.
 				if (message.historyId && this.sessionStore.deleteHistory(message.historyId)) {
 					this.forgetEngineChat(message.historyId);
+					this.dropCheckpoints(message.historyId, true);
 					this.persistSessionState();
 					this.cleanPages();
 					this.postHistory();
@@ -2120,7 +2211,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 						this.removeSessionWorktree(worktreePath);
 					}
 				});
-				this.checkpoints.delete(message.sessionId);
+				// A chat reopened from History can still undo, unless its files went with the worktree.
+				this.dropCheckpoints(message.sessionId, release === 'remove');
 				this.queueDrains.sessionClosed(message.sessionId);
 				this.forgetEngineNotes(message.sessionId);
 				this.persistSessionState();
@@ -3895,7 +3987,10 @@ ${context.content}` }
 			// What the reviewer found last turn goes in front of the engine once, with the user's follow-up.
 			const review = this.pendingReviews.get(sessionId);
 			this.pendingReviews.delete(sessionId);
-			const request = review ? `A second reviewer examined your last changes and reported:\n\n${review}\n\nMy message now:\n${last.content}` : last.content;
+			const undone = this.undoNotes.get(sessionId);
+			this.undoNotes.delete(sessionId);
+			const asked = undone ? `${undone}\n\n${last.content}` : last.content;
+			const request = review ? `A second reviewer examined your last changes and reported:\n\n${review}\n\nMy message now:\n${asked}` : asked;
 			const memory = cfg.get<boolean>('engine.appendProjectMemory') === true ? (await this.memoryBlock(sessionId)) || undefined : undefined;
 			// MCP servers and skills are loaded by the harness alone: Stormcoder's own MCP clients are never started
 			// for this turn, and no skill text is pasted into the prompt.
@@ -5930,6 +6025,7 @@ ${context.content}` }
 	/** Saves everything one last time, with any run that is going marked as such: the next start offers to continue it. */
 	private saveForExit(): void {
 		this.persistSessionState();
+		[...this.undoTimers.keys()].forEach(id => this.saveUndo(id));
 		this.disposed = true;
 		for (const timer of this.saveTimers.values()) {
 			clearTimeout(timer);
@@ -6598,6 +6694,8 @@ ${CHAT_APP_HTML}
 /** What `/undo` knows about one run. */
 interface RunRecord {
 	readonly runId: string;
+	/** When it last changed something. */
+	at: number;
 	readonly checkpoint: RunCheckpoint;
 }
 
@@ -6651,6 +6749,10 @@ class SessionApprover implements ToolApprover {
 
 	watchCommand(root: vscode.Uri): Promise<(() => Promise<string | undefined>) | undefined> {
 		return this.view.watchRunCommand(this.sessionId, this.runId, root);
+	}
+
+	watchStep(): Promise<(() => Promise<void>) | undefined> {
+		return this.view.watchRunStep(this.sessionId, this.runId);
 	}
 
 	commandUnwatched(): void {

@@ -680,6 +680,23 @@ export class SessionStore {
 		}
 	}
 
+	/**
+	 * Tells the model, with the chat's next message, about something the user did after its last
+	 * answer (pressed Undo). Kept with that answer, so it is saved with the chat.
+	 */
+	noteForModel(sessionId: string, text: string): void {
+		const session = this.getSession(sessionId);
+		if (!session) {
+			return;
+		}
+		const last = session.messages.findLast(m => !m.kind);
+		if (last?.role === 'assistant') {
+			last.workNotes = last.workNotes ? `${last.workNotes}\n${text}` : text;
+		} else {
+			session.messages.push({ id: newTurnId(), role: 'assistant', content: '', workNotes: text });
+		}
+	}
+
 	/** Adds streamed text to the reply in progress. */
 	appendPending(sessionId: string, delta: string): void {
 		const session = this.getSession(sessionId);

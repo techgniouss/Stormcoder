@@ -152,6 +152,31 @@ const spoken = list => list.filter(m => !m.kind).map(m => `${m.role}: ${m.conten
 const cases = [];
 const test = (name, run) => cases.push({ name, run });
 
+test('Undo still works after a restart, brings back the user\'s own edit, and the model is told', async () => {
+	const model = await mock((r, n) => n === 1 ? { tool: { name: 'write_file', args: { path: 'src/deep/new.ts', content: 'made by the run' } } }
+		: n === 2 ? { tool: { name: 'edit_file', args: { path: 'a.txt', oldText: 'one', newText: 'ONE' } } } : 'done');
+	const app = await start({ port: model.port, files: { 'a.txt': 'one\r\ntwo\r\n' } });
+	const chat = app.id();
+	const { runId } = await app.ask('change things', { mode: 'agent' });
+	assert.equal(fs.readFileSync(path.join(app.project, 'a.txt'), 'utf8'), 'ONE\r\ntwo\r\n');
+	const disk = path.join(app.data, 'storage', 'undo-runs');
+	await app.controller.shutdown();
+	const again = await start({ port: model.port, dirs: app.work });
+	const listed = again.last('sessions').sessions.find(s => s.id === chat);
+	assert.deepEqual(listed.undo, { runId, files: ['src/deep/new.ts (new)', 'a.txt'] }, 'the restored chat offers Undo');
+	assert.ok(fs.readdirSync(disk).length, 'from the app\'s own folder');
+	again.post({ type: 'undoRun', sessionId: chat, runId });
+	await again.wait(m => m.type === 'checkpoint');
+	assert.equal(fs.readFileSync(path.join(app.project, 'a.txt'), 'utf8'), 'one\r\ntwo\r\n');
+	assert.ok(!fs.existsSync(path.join(app.project, 'src')), 'the folders made for a new file go with it');
+	const shown = await again.transcript(chat);
+	assert.equal(shown.find(m => m.event?.type === 'changes').event.undone, true);
+	assert.deepEqual(fs.readdirSync(disk).filter(n => n.endsWith('.json')), [], 'nothing is left to undo');
+	await again.ask('try a different way', { mode: 'agent' });
+	assert.match(saidTo(model.seen.at(-1)), /the user pressed Undo[^]*back to their earlier text: a\.txt[^]*removed: src\/deep\/new\.ts[^]*try a different way/);
+	model.close();
+});
+
 test('the run id is the window\'s, through every push made during the run', async () => {
 	let go;
 	const held = new Promise(r => { go = r; });
