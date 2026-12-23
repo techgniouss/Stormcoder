@@ -161,6 +161,29 @@ try {
 	await chat.locator('.chat-tab.active .tab-close').click();
 	for (let i = 0; i < 80 && fs.existsSync(merging); i++) { await new Promise(r => setTimeout(r, 100)); }
 	await chat.locator('.chat-tab').first().click();
+	// 5d. A conflict can be finished in the view: one side is taken after a question, then committed.
+	await changes.locator('.ch-row', { hasText: 'outside.txt' }).waitFor({ timeout: 10000 });
+	git(project, 'checkout', '-q', '-b', 'side');
+	fs.writeFileSync(path.join(project, 'README.md'), 'side\n');
+	git(project, 'commit', '-q', '-am', 'side');
+	git(project, 'checkout', '-q', 'main');
+	fs.writeFileSync(path.join(project, 'README.md'), 'main\n');
+	git(project, 'commit', '-q', '-am', 'main');
+	try { git(project, 'merge', 'side'); } catch { /* the conflict is the point */ }
+	await page.evaluate(() => window.StormChanges.refresh());
+	await changes.locator('.ch-row', { hasText: 'README.md' }).click();
+	await changes.locator('.ch-t', { hasText: 'side' }).waitFor({ timeout: 10000 });
+	await changes.getByRole('button', { name: 'Mark resolved' }).click();
+	await changes.getByText('Conflict markers are still in this file').waitFor({ timeout: 10000 });
+	await changes.getByRole('button', { name: 'Cancel' }).click();
+	await changes.getByRole('button', { name: 'Use incoming' }).click();
+	assert.match(fs.readFileSync(path.join(project, 'README.md'), 'utf8'), /<<<<<<</, 'nothing changes before the answer');
+	await changes.locator('.ch-confirm').getByRole('button', { name: 'Use incoming' }).click();
+	await changes.getByText('Commit to finish the merge.').waitFor({ timeout: 10000 });
+	assert.equal(fs.readFileSync(path.join(project, 'README.md'), 'utf8'), 'side\n');
+	await changes.getByRole('button', { name: /^Commit/ }).click();
+	await changes.getByText('Committed', { exact: false }).waitFor({ timeout: 15000 });
+	assert.equal(git(project, 'log', '-1', '--format=%s').trim(), "Merge branch 'side'", 'with the message git prepared');
 	await changes.getByRole('button', { name: 'Undock' }).click();
 	await page.click('[data-view=chat]');
 
