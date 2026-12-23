@@ -66,7 +66,8 @@ import { REVIEW_PROMPT, runSlash, SLASH_COMMANDS, SlashEffects, SlashResult, sta
 import { newTurnId, SessionStore } from './session/store';
 import { ReplayTarget, ToolReplay } from './session/toolReplay';
 import { ChangedFile, HistoryEntry, SessionDeps, SessionMemento, SessionState, SessionSummary, SessionTodo, TranscriptEntry } from './session/types';
-import { SkillRegistry } from './skills';
+import { offeredSkills, skillList, skillText } from './agent/skillTool';
+import { Skill, SkillRegistry } from './skills';
 import { CHAT_APP_HTML } from './webviewHtml';
 
 /**
@@ -859,13 +860,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * {@link COMPACT_RULES_CHARS} and leaves the active skills out: on a budget that small a
 	 * skill (up to 16k characters) cannot fit whole, and half a skill is worse than none.
 	 */
-	private async basePrompts(sessionId?: string, budgetTokens?: number): Promise<{ full: string; compact: string }> {
+	private async basePrompts(sessionId?: string, budgetTokens?: number, tools = false): Promise<{ full: string; compact: string }> {
 		const env = this.environmentEnabled() ? (await buildEnvContext()).stable : '';
 		const userBase = this.registry.getSystemPrompt();
 		const rules = await this.rules.getRules(rulesLimit(budgetTokens));
 		const memory = await this.memoryBlock(sessionId);
 		return {
-			full: await this.withSkills(appendMemory(appendRules(personaBase(env, userBase), rules), memory)),
+			full: await this.withSkills(appendMemory(appendRules(personaBase(env, userBase), rules), memory), tools, budgetTokens),
 			compact: appendMemory(appendRules(personaBase(env, userBase, true), rules, COMPACT_RULES_CHARS), memory, COMPACT_MEMORY_CHARS),
 		};
 	}
@@ -1083,8 +1084,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	/** `base` followed by every active skill, within the combined skills budget. */
-	private async withSkills(prompt: string): Promise<string> {
-		let base = prompt;
+	private async withSkills(prompt: string, tools: boolean, budgetTokens?: number): Promise<string> {
+		const list = tools ? skillList(await this.runSkills(), this.activeSkillIds(), budgetTokens) : '';
+		let base = list ? `${prompt}\n\n${list}` : prompt;
 		// Skills go in the system prompt, which every request and every agent step carries,
 		// so their combined size is a per-step cost paid for the whole run. The per-skill cap
 		// bounded one skill; nothing bounded the set, and the bundled skills are large enough
@@ -1106,12 +1108,37 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				continue;
 			}
 			const instructions = skill.instructions.length > allowance
-				? `${skill.instructions.slice(0, allowance)}\n\n…[skill truncated to fit the prompt budget]`
+				? `${skill.instructions.slice(0, allowance)}\n\n…[skill truncated to fit the prompt budget${tools ? `; use_skill {id:"${skill.id}"} has all of it` : ''}]`
 				: skill.instructions;
 			remaining -= instructions.length;
 			base = `${base}\n\n## Active skill: ${skill.name}\n${instructions}`;
 		}
 		return base;
+	}
+
+	/** The skills a run with tools may open by itself: the offered ones, and those switched on, whose text the prompt may only carry in part. */
+	private async runSkills(): Promise<Skill[]> {
+		const all = await this.skills.list();
+		const active = this.activeSkillIds();
+		const offered = offeredSkills(all, vscode.workspace.isTrusted);
+		return all.filter(s => offered.includes(s) || active.includes(s.id));
+	}
+
+	/**
+	 * `/<skill id> text` as a message: the skill goes along as an attachment and the text stands as
+	 * the request. Undefined when the line names no skill.
+	 */
+	private async skillMessage(line: string): Promise<{ text: string; context: AttachedContext } | undefined> {
+		const typed = /^\/([\w.-]+)(?:\s+([\s\S]*))?$/.exec(line.trim());
+		const skill = typed && (await this.skills.list()).find(s => s.id.toLowerCase() === typed[1].toLowerCase() && s.instructions.trim() && (s.source !== 'file' || vscode.workspace.isTrusted));
+		if (!typed || !skill) {
+			return undefined;
+		}
+		const rest = (typed[2] ?? '').trim();
+		return {
+			text: `Use the skill "${skill.name}"${rest ? `: ${rest}` : '.'}`,
+			context: { label: `Skill: ${skill.name}`, content: `The user asked for this skill to be followed.\n\n${skillText(skill)}`.replace(/\$ARGUMENTS/g, () => rest) },
+		};
 	}
 
 	/** Currently active skill ids, migrating the legacy single-string value to an array. */
@@ -4085,7 +4112,9 @@ ${context.content}` }
 			this.sessionOutput.appendLine(`[engine] MCP servers not loaded: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		try {
-			const offered = selectEngineSkills(await this.skills.list(), trusted, this.activeSkillIds());
+			// The harness finds a project's `.claude/skills` by itself when it loads the project's settings.
+			const own = vscode.workspace.getConfiguration('stormcoder').get<boolean>('engine.claudeCode.loadProjectSettings') !== false;
+			const offered = selectEngineSkills((await this.skills.list()).filter(s => !(own && s.claude)), trusted, this.activeSkillIds());
 			const root = path.join(path.dirname(this.engineHost.installDir()), 'skills-plugin');
 			out.skillsPlugin = await writeSkillsPlugin(root, offered);
 			if (out.skillsPlugin) {
@@ -4866,7 +4895,11 @@ ${context.content}` }
 			}
 			message.context = changes;
 		}
-		await this.sendFollowUp(sessionId, message.runId, result.sendRest ?? command, origin, message, result.once);
+		const skill = result.handled ? undefined : await this.skillMessage(command);
+		if (skill) {
+			message.context = message.context ? { label: `${skill.context.label} + ${message.context.label}`, content: `${skill.context.content}\n\n${message.context.content}` } : skill.context;
+		}
+		await this.sendFollowUp(sessionId, message.runId, result.sendRest ?? skill?.text ?? command, origin, message, result.once);
 	}
 
 	/** The chat's uncommitted changes as an attachment for `/review`, or why there is nothing to attach. */
@@ -5185,7 +5218,7 @@ ${context.content}` }
 				// same mid-run steering box. Stragglers from a previous run in this tab go;
 				// what was typed into this one is kept for the implementer to drain.
 				this.dropForeignSteering(sessionId, runId);
-				const base = await this.basePrompts(sessionId);
+				const base = await this.basePrompts(sessionId, undefined, true);
 				// `stormcoder.persona.compactPrompt`, as `systemPrompts` applies it everywhere else.
 				const compactSetting = this.compactPromptSetting();
 				history = await this.compactForAuto(history, base, contextText, post, sessionId, controller.signal);
@@ -5196,6 +5229,7 @@ ${context.content}` }
 						compactBaseSystemPrompt: compactSetting === 'never' ? undefined : base.compact,
 						forceCompactPrompt: compactSetting === 'always',
 						thinking: vscode.workspace.getConfiguration('stormcoder').get<boolean>('persona.thinking') !== false,
+						skills: await this.runSkills(),
 						steering: () => this.drainSteering(sessionId, runId),
 					},
 					{
@@ -5693,6 +5727,7 @@ ${context.content}` }
 		const approver = this.approverFor(sessionId, runId, params.signal);
 		const runner = new AgentRunner(provider, approver, Math.min(configured, MAX_READ_ONLY_STEPS), {
 			readOnly: true,
+			skills: await this.runSkills(),
 			guardrails,
 			maxContextTokens: this.configuredContextTokens(params.model, params.maxTokens, provider.info.id),
 			contextWindow: this.windowFor(provider.info.id, params.model),
@@ -5749,6 +5784,7 @@ ${context.content}` }
 		this.dropForeignSteering(sessionId, runId);
 		const runner = new AgentRunner(provider, this.approverFor(sessionId, runId, params.signal), maxSteps, {
 			mcp: this.mcp,
+			skills: await this.runSkills(),
 			guardrails,
 			maxContextTokens: this.configuredContextTokens(params.model, params.maxTokens, provider.info.id),
 			contextWindow: this.windowFor(provider.info.id, params.model),
@@ -6195,7 +6231,7 @@ ${context.content}` }
 	 * condenses the tool schemas), `never` offers no compact one to fall back to.
 	 */
 	private async systemPrompts(mode: ChatMode, inline = false, readTools = false, sessionId?: string, budgetTokens?: number): Promise<{ full: string; compact: string | undefined; force: boolean }> {
-		const base = await this.basePrompts(sessionId, budgetTokens);
+		const base = await this.basePrompts(sessionId, budgetTokens, mode === 'agent' || readTools);
 		const compact = this.buildSystemPrompt(mode, base.compact, inline, readTools, true);
 		const setting = this.compactPromptSetting();
 		if (setting === 'always') {

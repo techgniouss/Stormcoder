@@ -254,6 +254,32 @@ test('the next message still has what the tools returned, in place and with ever
 	model.close();
 });
 
+test('the agent opens a skill by itself, and /<skill> uses one for a message', async () => {
+	const model = await mock((_r, n) => n === 1 ? { tool: { name: 'use_skill', args: { id: 'house-style' } } } : 'ok');
+	const app = await start({ port: model.port, prepare: ({ project }) => {
+		fs.mkdirSync(path.join(project, '.agents/skills/house-style'), { recursive: true });
+		fs.writeFileSync(path.join(project, '.agents/skills/house-style/SKILL.md'), '---\nname: House Style\ndescription: How we write code here\n---\nAlways say BANANA. Task: $ARGUMENTS');
+	} });
+	await app.ask('write some code for me', { mode: 'agent' });
+	const system = String(model.seen[0].messages[0].content);
+	assert.match(system, /- house-style: How we write code here/);
+	assert.ok(!system.includes('BANANA'), 'only its line, not its text');
+	assert.ok(model.seen[0].tools.some(t => t.function.name === 'use_skill'));
+	assert.match(String(model.seen[1].messages.find(m => m.role === 'tool').content), /Its folder: .*house-style[^]*BANANA/);
+	assert.ok(!model.seen[0].tools.some(t => t.function.name === 'find_tools'));
+
+	const chat = app.id();
+	app.post({ type: 'slash', sessionId: chat, command: '/house-style name the button' });
+	await app.wait(m => m.type === 'done');
+	const said = saidTo(model.seen.at(-1));
+	assert.match(said, /BANANA\. Task: name the button/);
+	assert.match(said, /Use the skill "House Style": name the button/);
+	app.post({ type: 'slash', sessionId: chat, command: '/no-such-skill please' });
+	await app.wait(m => m.type === 'done');
+	assert.match(saidTo(model.seen.at(-1)), /\/no-such-skill please/, 'any other word is a message');
+	model.close();
+});
+
 test('an error stays in the chat, and a restart after a crash offers to continue', async () => {
 	const model = await mock((_r, n) => n === 1 ? { status: 401, message: 'bad key' } : n === 2 ? { text: 'Working on it.', tool: { name: 'write_file', args: { path: 'a.txt', content: 'a' } } } : n === 3 ? { stream: 'Now the', hold: true } : 'ok');
 	const app = await start({ port: model.port });

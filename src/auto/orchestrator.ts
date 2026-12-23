@@ -13,6 +13,7 @@ import { ToolApprover, asString, commandTextOf, normalizeToolCall } from '../age
 import { McpToolset } from '../mcp/manager';
 import { modeDoctrine } from '../persona/prompts';
 import { TodoItem } from '../persona/todos';
+import type { Skill } from '../skills';
 import { ProviderRegistry } from '../providers/registry';
 import { isKeyFailure, withProviderResilience } from '../providers/resilience';
 import { ChatMessage, ChatProvider, ModelEntry, ToolCall, isAbortError, isTransientProviderError, modelSupportsTools } from '../providers/types';
@@ -51,6 +52,8 @@ export interface AutoRunParams {
 	readonly thinking?: boolean;
 	/** `stormcoder.persona.compactPrompt` is `always`: the implementer starts on the compact prompt and condensed schemas. */
 	readonly forceCompactPrompt?: boolean;
+	/** The skills the base prompt lists, for the planner and the implementer to open. */
+	readonly skills?: readonly Skill[];
 	readonly signal: AbortSignal;
 	/**
 	 * Drains course corrections the user typed while the run was in flight, so the
@@ -271,6 +274,9 @@ export class AutoOrchestrator {
 	/** When this Auto run started, so each phase gets what is left rather than a fresh budget. */
 	private startedAt = Date.now();
 
+	/** See {@link AutoRunParams.skills}; set when the run starts. */
+	private skills: readonly Skill[] = [];
+
 	/** Whether this run already said it uses the compact prompt; once covers every phase. */
 	private compactNoted = false;
 
@@ -299,9 +305,9 @@ export class AutoOrchestrator {
 		return typeof pinned === 'number' && pinned > 0 ? pinned : undefined;
 	}
 
-	/** The run-length options every runner in this pipeline shares. */
-	private runLimits(): { maxRunMs: number; traceTiming: boolean } {
-		return { maxRunMs: this.remainingRunMs(), traceTiming: this.traceTiming };
+	/** The options every runner in this pipeline shares. */
+	private runLimits(): Pick<AgentOptions, 'maxRunMs' | 'traceTiming' | 'skills'> {
+		return { maxRunMs: this.remainingRunMs(), traceTiming: this.traceTiming, skills: this.skills };
 	}
 
 	/**
@@ -345,6 +351,7 @@ export class AutoOrchestrator {
 	async run(params: AutoRunParams, cb: AutoCallbacks): Promise<void> {
 		this.startedAt = Date.now();
 		this.forceCompactPrompt = !!params.forceCompactPrompt;
+		this.skills = params.skills ?? [];
 		// One credential sweep for all three roles rather than one per role.
 		const memo: CredentialMemo = new Map();
 		// The planner and the implementer are both handed the conversation, so if it carries

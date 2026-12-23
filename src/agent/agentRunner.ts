@@ -13,11 +13,13 @@ import { isKeyFailure } from '../providers/resilience';
 import { ArgTypes, MALFORMED_ARGS, extractTextToolCalls } from '../providers/toolCalls';
 import { MAX_WORTHWHILE_WAIT_MS } from '../providers/errors';
 import { AgentRequest, AgentStep, CONTINUE_PROMPT, ChatImage, ChatProvider, ChatMessage, ToolCall, ToolSpec, endsInRepeatLoop, isAbortError, isFirstByteTimeout, isTransientProviderError, ProviderError, ReasoningEffort, retryAfterMsOf, modelSupportsVision } from '../providers/types';
+import type { Skill } from '../skills';
 import { promptTokens, withUsage } from '../usage/usageLog';
 import { budgetsForCeiling, summaryThinkingRoom } from './contextWindow';
 import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, compactionThreshold, shouldCompact } from './compaction';
 import { capToolOutput, compactToolSpecs, elidedToolCallIds, estimateMessagesTokens, estimateTokens, estimateToolsTokens, isContextLengthError, needsCompactPrompt, parseTokenLimit, pruneToolOutput, replayedReasoningTokens, trimMessages, withSystemPrompt } from './context';
 import { runHooks } from './hooks';
+import { USE_SKILL_TOOL, openSkill } from './skillTool';
 import { inEstimate, noteTokens } from './tokenRatio';
 import { NestedRules } from './nestedRules';
 import { OutputStore } from './outputStore';
@@ -537,6 +539,8 @@ export interface AgentOptions {
 	 * small-budget model makes the same switch on every run. Absent, the run notes it itself.
 	 */
 	onCompactPrompt?: (notice: string) => void;
+	/** The skills this run may open with `use_skill`. The system prompt lists them. */
+	skills?: readonly Skill[];
 	/** Send {@link compactSystemPrompt} and the condensed schemas from the first request, whatever the budget. */
 	forceCompactPrompt?: boolean;
 }
@@ -665,6 +669,9 @@ export class AgentRunner {
 	/** Consecutive compactions that ran but left the request still over the threshold. */
 	private compactionsWithoutRelief = 0;
 	private contextBudget: number;
+	private readonly skills: readonly Skill[];
+	/** Ids of the skills opened so far, to be named again after a summary. */
+	private readonly openedSkills = new Set<string>();
 	/** The run's own conversation, for {@link transcript}. */
 	private conversation: ChatMessage[] = [];
 	/** Turns the loop wrote to keep the model going; they say nothing to a later message. */
@@ -810,6 +817,7 @@ export class AgentRunner {
 		this.fastFailRateLimit = !!opts?.fastFailRateLimit;
 		this.onStepSuccess = opts?.onStepSuccess;
 		this.a2a = opts?.a2a;
+		this.skills = this.depth ? [] : opts?.skills ?? [];
 		this.compactSystem = opts?.compactSystemPrompt;
 		this.onCompactPrompt = opts?.onCompactPrompt;
 		// The user chose it, so there is nothing to announce.
@@ -841,9 +849,12 @@ export class AgentRunner {
 			// The top-level read-only loop is Ask/Plan, where the user is present and a
 			// clarifying question is often the right move. Research sub-agents are not
 			// (nobody is watching them), so they never get it.
-			return this.depth === 0 ? [...readTools, ASK_USER_TOOL] : readTools;
+			return this.depth === 0 ? [...readTools, ASK_USER_TOOL, ...(this.skills.length ? [USE_SKILL_TOOL] : [])] : readTools;
 		}
 		const base = [...AGENT_TOOLS];
+		if (this.skills.length) {
+			base.push(USE_SKILL_TOOL);
+		}
 		if (this.depth === 0) {
 			base.push(UPDATE_TODOS_TOOL, ASK_USER_TOOL);
 			// Belt-and-suspenders on top of `runSubagent` simply never forwarding `a2a` to a
@@ -1451,6 +1462,9 @@ export class AgentRunner {
 			const more = files.length > MAX_LISTED_CHANGES ? `\n- … and ${files.length - MAX_LISTED_CHANGES} more` : '';
 			content += `\n\n## Files changed so far in this run\n${files.slice(0, MAX_LISTED_CHANGES).map(f => `- ${f}`).join('\n')}${more}`;
 		}
+		if (this.openedSkills.size) {
+			content += `\n\nSkills you were following: ${[...this.openedSkills].join(', ')}. Open them again with use_skill if you still need them.`;
+		}
 		if (this.todos.some(t => t.status !== 'completed')) {
 			content += `\n\n## Your checklist (current)\n${this.todos.map(t => `- [${t.status}] ${t.content}`).join('\n')}`;
 		}
@@ -1935,7 +1949,7 @@ export class AgentRunner {
 			readTools: READ_ONLY_TOOL_NAMES,
 			// Only a wholesale replacement kills an earlier read. See `pruneToolOutput`.
 			wholeFileWriteTool: 'write_file',
-			keepTools: [UPDATE_TODOS_TOOL.name, ASK_USER_TOOL.name],
+			keepTools: [UPDATE_TODOS_TOOL.name, ASK_USER_TOOL.name, USE_SKILL_TOOL.name],
 			keepOutput: (callId, text) => this.outputs.forCall(callId, text),
 		});
 	}
@@ -2401,6 +2415,17 @@ export class AgentRunner {
 				const outcome = this.findMcpTools(call);
 				callbacks.onToolEnd(call, outcome.result, outcome.isError);
 				outcomes.push({ call, ...outcome });
+				continue;
+			}
+			if (call.name === USE_SKILL_TOOL.name && this.skills.length) {
+				callbacks.onToolStart(call);
+				const id = asString(call.args.id ?? call.args.skill ?? call.args.name);
+				const outcome = this.fitOutput(call, openSkill(this.skills, id, asString(call.args.file)));
+				if (!outcome.isError) {
+					this.openedSkills.add(id);
+				}
+				callbacks.onToolEnd(call, outcome.result, outcome.isError);
+				outcomes.push({ call, result: outcome.result, isError: outcome.isError });
 				continue;
 			}
 			if (call.name === SEND_AGENT_MESSAGE_TOOL.name) {

@@ -179,7 +179,7 @@ export const SLASH_HELP_TEXT = [
 	'`/effort` — how hard the model thinks in this chat (`/effort auto|low|medium|high|xhigh|max`)',
 	'`/explain` `/fix` `/doc` `/optimize` `/tests` — act on a file (`/tests @src/app.ts`) or on code pasted after the command',
 	'`/enhance` — rewrite your draft into a sharper prompt',
-	'`/skills` — list skills   ·   `/skill <id>` — activate (stackable; `/skill off` clears all, `/skill new` creates)',
+	'`/skills` — list skills   ·   `/<skill id> your request` — use one for that message   ·   `/skill <id>` — keep it on (stackable; `/skill off` clears all, `/skill new` creates)',
 	'`/mcp` — MCP server status   ·   `/mcp add` — register a server   ·   `/mcp reconnect`',
 	'`/history` — reopen a previous conversation (also the 🕘 button; closed tabs are saved there)',
 	'`/undo` — restore the files the last run in this tab changed',
@@ -192,7 +192,7 @@ export const SLASH_HELP_TEXT = [
 
 /** Renders `/skills`' listing, ported verbatim from `showSkills()` at `media/main.js`. */
 export function buildSkillsText(snapshot: SlashSkillsSnapshot): string {
-	const lines = ['**Skills** — activate with `/skill <id>`; several can be active at once (`/skill off` clears all)'];
+	const lines = ['**Skills** — `/<id> your request` uses one for that message; `/skill <id>` keeps it on for every message (`/skill off` clears all). The agent opens your own skills by itself when one fits.'];
 	for (const s of snapshot.skills) {
 		const mark = snapshot.active.includes(s.id) ? ' ✓ active' : '';
 		lines.push(`\`${s.id}\` — ${s.name}${s.description ? ': ' + s.description : ''}${mark}`);

@@ -5006,6 +5006,15 @@
 		}
 	}
 
+	/**
+	 * The skills as commands: `/<id> text` runs the text with that skill. A command of the same name wins.
+	 * @returns {{ cmd: string, desc: string, run: 'always' }[]}
+	 */
+	function skillCommands() {
+		return skillsList.filter(s => !slashCommands.some(c => c.cmd === s.id.toLowerCase()))
+			.map(s => ({ cmd: s.id, desc: `Skill: ${s.description || s.name}`, run: /** @type {'always'} */ ('always') }));
+	}
+
 	/** Filtered matches currently shown in the slash menu, and which one is highlighted. */
 	let slashMatches = [];
 	let slashIndex = 0;
@@ -5054,10 +5063,10 @@
 	 */
 	function updateSlashMenu() {
 		if (!els.slashMenu) { return; }
-		const m = /^\/(\w*)$/.exec(els.input.value);
+		const m = /^\/([\w.-]*)$/.exec(els.input.value);
 		if (!m) { hideSlashMenu(); return; }
 		const partial = m[1].toLowerCase();
-		slashMatches = slashCommands.filter(c => c.cmd.startsWith(partial));
+		slashMatches = [...slashCommands, ...skillCommands()].filter(c => c.cmd.toLowerCase().startsWith(partial));
 		if (!slashMatches.length) { hideSlashMenu(); return; }
 		slashIndex = 0;
 		els.slashMenu.classList.remove('hidden');
@@ -5089,9 +5098,9 @@
 	 * @returns {{ cmd: string, rest: string, run?: 'always' | 'text' } | null}
 	 */
 	function slashCommand(text) {
-		const m = /^\/(\w+)(?:\s+([\s\S]*))?$/.exec(text);
+		const m = /^\/([\w.-]+)(?:\s+([\s\S]*))?$/.exec(text);
 		const cmd = m ? m[1].toLowerCase() : '';
-		const known = slashCommands.find(c => c.cmd === cmd) || (cmd === 'edit' ? { run: 'text' } : undefined);
+		const known = slashCommands.find(c => c.cmd === cmd) || (cmd === 'edit' ? { run: 'text' } : skillCommands().find(c => c.cmd.toLowerCase() === cmd));
 		return m && known ? { cmd, rest: (m[2] || '').trim(), run: known.run } : null;
 	}
 
