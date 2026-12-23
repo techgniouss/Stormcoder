@@ -65,6 +65,13 @@ export interface HostEnvironment {
 	/** Encrypts/decrypts secrets at rest. */
 	encrypt(plain: string): Buffer | Promise<Buffer>;
 	decrypt(data: Buffer): string | Promise<string>;
+	/**
+	 * How the engine reaches the network. When given it replaces the global `fetch`, so every
+	 * provider, sign-in and MCP call goes through it. The app supplies Chromium's network
+	 * stack, which knows the system proxy and the operating system's certificates; Node's own
+	 * `fetch` knows neither.
+	 */
+	fetch?: typeof globalThis.fetch;
 }
 
 let current: HostEnvironment | undefined;
@@ -72,6 +79,9 @@ let current: HostEnvironment | undefined;
 /** Installs the environment. Must be called before the shim is first used. */
 export function configureHost(env: HostEnvironment): void {
 	current = env;
+	if (env.fetch) {
+		globalThis.fetch = env.fetch;
+	}
 }
 
 /** The installed environment. */
@@ -112,6 +122,11 @@ export interface JsonReadResult<T> {
 	error?: string;
 }
 
+/** `text` without a leading UTF-8 byte order mark. */
+export function stripBom(text: string): string {
+	return text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
+}
+
 /** Reads JSON, telling a missing file (fine, `fallback`) apart from a corrupt one (`error` set). */
 export function readJsonFileChecked<T>(file: string, fallback: T): JsonReadResult<T> {
 	let text: string;
@@ -121,7 +136,8 @@ export function readJsonFileChecked<T>(file: string, fallback: T): JsonReadResul
 		return (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? { value: fallback } : { value: fallback, error: String(err) };
 	}
 	try {
-		return { value: JSON.parse(text) as T };
+		// A byte order mark, which PowerShell 5 and some editors write, is not part of the JSON.
+		return { value: JSON.parse(stripBom(text)) as T };
 	} catch (err) {
 		return { value: fallback, error: err instanceof Error ? err.message : String(err) };
 	}
