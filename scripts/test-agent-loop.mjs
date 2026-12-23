@@ -301,7 +301,7 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 	cb.onToolStart = c => calls.push(c.name);
 	const result = await runner.run([{ role: 'user', content: 'go' }], params, cb);
 	assert.strictEqual(result.reason, 'done');
-	assert.deepStrictEqual(calls, ['list_files'], 'the split tool call ran once');
+	assert.deepStrictEqual(calls, ['list_dir'], 'the split tool call ran once, under the name of the tool it means');
 	// The conversation keeps ONE assistant turn for the rejoined answer, not a fragment
 	// per round plus the continuation prompts that carried them.
 	const sent = provider.seen.at(-1);

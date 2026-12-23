@@ -14,13 +14,15 @@ import { ArgTypes, MALFORMED_ARGS, extractTextToolCalls } from '../providers/too
 import { MAX_WORTHWHILE_WAIT_MS } from '../providers/errors';
 import { AgentStep, CONTINUE_PROMPT, ChatImage, ChatProvider, ChatMessage, ToolCall, ToolSpec, endsInRepeatLoop, isAbortError, isFirstByteTimeout, isTransientProviderError, ProviderError, ReasoningEffort, retryAfterMsOf, modelSupportsVision } from '../providers/types';
 import { budgetsForCeiling } from './contextWindow';
+import { expandPatch } from './applyPatch';
 import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, compactionThreshold, shouldCompact } from './compaction';
 import { capToolOutput, compactToolSpecs, elidedToolCallIds, estimateMessagesTokens, estimateTokens, estimateToolsTokens, isContextLengthError, needsCompactPrompt, parseTokenLimit, pruneToolOutput, replayedReasoningTokens, trimMessages, withSystemPrompt } from './context';
 import { runHooks } from './hooks';
 import { NestedRules } from './nestedRules';
+import { subagentContext } from './subagentContext';
 import { OutputStore } from './outputStore';
 import { Guardrails, autoApproves, loadGuardrails, resolveWorkspacePath } from './guardrails';
-import { AGENT_TOOLS, ASK_USER_TOOL, AskOption, LIST_AGENT_SESSIONS_TOOL, MAX_ASK_OPTIONS, READ_ONLY_TOOL_NAMES, SEND_AGENT_MESSAGE_TOOL, SPAWN_SUBAGENT_TOOL, ToolApprover, SeenFiles, ToolLimits, ToolResult, VerifyCommand, asBoolean, asString, commandTextOf, detectVerificationCommands, executeTool, isVerificationCommand, stopCommands, takeFinishedCommands } from './tools';
+import { AGENT_TOOLS, ASK_USER_TOOL, AskOption, LIST_AGENT_SESSIONS_TOOL, MAX_ASK_OPTIONS, READ_ONLY_TOOL_NAMES, SEND_AGENT_MESSAGE_TOOL, SPAWN_SUBAGENT_TOOL, ToolApprover, SeenFiles, ToolLimits, ToolResult, VerifyCommand, asBoolean, asString, commandTextOf, PIPED_CHECK_PREFIX, detectVerificationCommands, executeTool, isDocument, isVerificationCommand, normalizeToolCall, stopCommands, takeFinishedCommands, toolNames } from './tools';
 
 const MCP_PREFIX = 'mcp__';
 
@@ -279,9 +281,23 @@ const COMPLETION_CHECK_PROMPT =
  *
  * Broad, but every alternative names a subject that is doing the intending. "going to" on
  * its own matched "this is going to be tricky", which is an observation about the work,
- * not a promise to do it — and it appears in plenty of finished answers.
+ * not a promise to do it — and it appears in plenty of finished answers. What a finished run
+ * says to the user is left out for the same reason: "let me know if…", "now I have fixed it",
+ * "I can run the tests if you want".
  */
-const STATED_INTENT = /\b(?:I(?:'|’)?ll\b|I will\b|we(?:'|’)?ll\b|we will\b|(?:I(?:'|’)?m|I am|we(?:'|’)?re|we are) (?:going to|about to)\b|let me\b|let(?:'|’)?s\b|now I\b|next,? I\b|I(?:'|’)?m about to\b|proceed to\b|(?:I|we) (?:should|need to|can) (?:now )?(?:start|begin|update|add|fix|run|check)\b|start(?:ing)? (?:by|with)\b|begin(?:ning)? (?:by|with)\b)/i;
+const STATED_INTENT = /\b(?:I(?:'|’)?ll\b|I will\b|we(?:'|’)?ll\b|we will\b|(?:I(?:'|’)?m|I am|we(?:'|’)?re|we are) (?:going to|about to)\b|let me\b|let(?:'|’)?s\b|now I(?!(?:'|’)ve| have\b| had\b| can\b)\b|next,? I\b|proceed to\b|(?:I|we) (?:should|need to) (?:now )?(?:start|begin|update|add|fix|run|check)\b)/i;
+/** An offer, a question or an explanation: nothing in the sentence is left for the model to do. */
+const NOT_WORK = /\b(?:if|when|once|whenever|unless|until) (?:you|needed|anything|that|this)\b|\b(?:want|like) me to\b|\blet me know\b|\b(?:explain|summari[sz]e|recap|walk you through)\b|\?\s*$/i;
+
+/**
+ * Whether a reply ends by announcing something it has not done. Judged on its last two sentences,
+ * and on any that ends in a colon ("I'll change it as follows:"), since what follows one of those
+ * is the plan or the code itself.
+ */
+function announcesAction(reply: string): boolean {
+	const sentences = reply.replace(/```[\s\S]*?(?:```|$)/g, '\n').split(/(?<=[.!?:])\s+|\n+/).map(s => s.trim()).filter(s => /\w/.test(s));
+	return sentences.some((sentence, i) => (i >= sentences.length - 2 || /:\W*$/.test(sentence)) && STATED_INTENT.test(sentence) && !NOT_WORK.test(sentence));
+}
 
 /**
  * How many times each reason may push the model back to work within one quiet stretch.
@@ -539,6 +555,8 @@ export interface AgentOptions {
 	 * small-budget model makes the same switch on every run. Absent, the run notes it itself.
 	 */
 	onCompactPrompt?: (notice: string) => void;
+	/** The checklist an earlier run of this chat left unfinished, when this one carries on with it. */
+	todos?: readonly TodoItem[];
 	/** Send {@link compactSystemPrompt} and the condensed schemas from the first request, whatever the budget. */
 	forceCompactPrompt?: boolean;
 }
@@ -780,6 +798,7 @@ export class AgentRunner {
 		this.fastFailRateLimit = !!opts?.fastFailRateLimit;
 		this.onStepSuccess = opts?.onStepSuccess;
 		this.a2a = opts?.a2a;
+		this.todos = [...opts?.todos ?? []];
 		this.compactSystem = opts?.compactSystemPrompt;
 		this.onCompactPrompt = opts?.onCompactPrompt;
 		// The user chose it, so there is nothing to announce.
@@ -951,6 +970,8 @@ export class AgentRunner {
 			if (steered.length) {
 				messages.splice(messages.length - carryTurns, 0,
 					...steered.map(note => ({ role: 'user' as const, content: note })));
+				// "I changed it, look again": a file's own time stamp tells, but a search or a listing has none.
+				[...this.answeredReads].filter(key => !this.readStamps.has(key)).forEach(key => this.answeredReads.delete(key));
 			}
 
 			// A background command that has ended says so once, here, rather than being polled for.
@@ -1144,7 +1165,7 @@ export class AgentRunner {
 			const result = carry
 				? (raw.toolCalls.length
 					? this.recoverTextToolCalls({ ...raw, content: carry + raw.content })
-					: this.withUniqueCallIds(this.recoverTextToolCalls({ ...raw, content: carry + raw.content })))
+					: this.accepted(this.recoverTextToolCalls({ ...raw, content: carry + raw.content })))
 				: raw;
 
 			// A provider-side block ends the run, but must never be mistaken for success.
@@ -1300,38 +1321,39 @@ export class AgentRunner {
 			this.didToolWork = true;
 			step++;
 
-			// Cut off by the output limit mid tool call: the arguments were repaired from partial
-			// JSON, so running them would write half a file or run half a command. Refuse every
-			// call instead and tell the model to retry smaller.
-			if (result.truncated) {
-				truncatedCallRounds++;
+			// Cut off by the output limit mid tool call: only the last one can be incomplete, and running
+			// it would write half a file or run half a command. It is refused and the model told to retry
+			// smaller; the calls before it arrived whole and run as usual.
+			const cut = result.truncated ? result.toolCalls[result.toolCalls.length - 1] : undefined;
+			if (cut) {
 				// The giant arguments are what the output limit cut off; keeping them in the history
 				// re-sends them every step and invites the model to write them again.
 				const recorded = messages[messages.length - 1];
 				if (recorded.role === 'assistant' && recorded.toolCalls) {
-					messages[messages.length - 1] = { ...recorded, toolCalls: recorded.toolCalls.map(c => ({ ...c, args: { __truncated: true } })) };
+					messages[messages.length - 1] = { ...recorded, toolCalls: recorded.toolCalls.map(c => c.id === cut.id ? { ...c, args: { __truncated: true } } : c) };
 				}
-				const brake = truncatedCallRounds >= TRUNCATED_CALL_BRAKE_ROUNDS ? TRUNCATION_BRAKE_PROMPT : '';
-				for (const call of result.toolCalls) {
-					callbacks.onToolStart(call);
-					const refusal = TRUNCATED_CALL_RESULT + brake;
-					callbacks.onToolEnd(call, refusal, true);
-					// Fed to the same bookkeeping as any failed call, so the identical-failure
-					// breaker sees a model that keeps writing the same oversized call.
-					this.recordToolOutcome(call, `${call.name}(truncated)`, READ_ONLY_TOOL_NAMES.includes(call.name), true);
-					messages.push({ role: 'tool', content: refusal, toolCallId: call.id });
-				}
+			}
+			const outcomes = await this.runTools(cut ? result.toolCalls.slice(0, -1) : result.toolCalls, params, callbacks);
+			if (cut) {
+				// A reply whose other calls worked did move the task on, so it alone never ends the run.
+				truncatedCallRounds = outcomes.some(o => !o.isError) ? Math.min(truncatedCallRounds + 1, MAX_TRUNCATED_CALL_ROUNDS - 1) : truncatedCallRounds + 1;
+				const refusal = TRUNCATED_CALL_RESULT + (outcomes.length ? ' The other calls of that reply did run.' : '')
+					+ (truncatedCallRounds >= TRUNCATED_CALL_BRAKE_ROUNDS ? TRUNCATION_BRAKE_PROMPT : '');
+				callbacks.onToolStart(cut);
+				callbacks.onToolEnd(cut, refusal, true);
+				// Fed to the same bookkeeping as any failed call, so the identical-failure
+				// breaker sees a model that keeps writing the same oversized call.
+				this.recordToolOutcome(cut, `${cut.name}(truncated)`, READ_ONLY_TOOL_NAMES.includes(cut.name), true);
+				outcomes.push({ call: cut, result: refusal, isError: true });
 				if (truncatedCallRounds >= MAX_TRUNCATED_CALL_ROUNDS) {
 					return {
 						reason: 'stalled',
-						detail: `The model's tool calls were cut off by its output limit ${truncatedCallRounds} times in a row, so none of them ran. Raise "stormcoder.maxTokens", ask for a smaller piece of work, or switch models.`,
+						detail: `The model's tool calls were cut off by its output limit ${truncatedCallRounds} times in a row. Raise "stormcoder.maxTokens", ask for a smaller piece of work, or switch models.`,
 					};
 				}
-				continue;
+			} else {
+				truncatedCallRounds = 0;
 			}
-			truncatedCallRounds = 0;
-
-			const outcomes = await this.runTools(result.toolCalls, params, callbacks);
 			for (const { call, result: toolResult } of outcomes) {
 				// A tool result must never be empty or whitespace-only: Anthropic rejects such
 				// a `tool_result` block outright (HTTP 400), which killed the whole run over a
@@ -1477,7 +1499,7 @@ export class AgentRunner {
 		// tool use (and from step one for delegates), so every finished run summarised twice and
 		// the duplicate was stored in history. Open todos and unverified writes have their own,
 		// more specific nudges above, so this one needs a real signal of its own.
-		if (!STATED_INTENT.test(stripThinkingTags(lastText))) {
+		if (!announcesAction(stripThinkingTags(lastText))) {
 			return undefined;
 		}
 		return this.takeNudge('generic') ? COMPLETION_CHECK_PROMPT : undefined;
@@ -1532,6 +1554,9 @@ export class AgentRunner {
 			return;
 		}
 		if (call.name === 'write_file' || call.name === 'edit_file' || call.name === 'edit_notebook') {
+			if (isDocument(asString(call.args.path))) {
+				return; // no build or test looks at it
+			}
 			this.unverifiedWrites = true;
 			this.writes++;
 			// Commands that ran *before* this write prove nothing about it.
@@ -1539,7 +1564,7 @@ export class AgentRunner {
 		} else if (call.name === 'run_command') {
 			const command = commandTextOf(call.args);
 			// A command left running in the background has not finished, so it checked nothing yet.
-			if (asBoolean(call.args.background) || outcome?.backgroundId) {
+			if (asBoolean(call.args.background) || outcome?.backgroundId || outcome?.result.includes(PIPED_CHECK_PREFIX)) {
 				return;
 			}
 			this.ranCommands.push(command);
@@ -1739,7 +1764,7 @@ export class AgentRunner {
 		this.enforceToolBudget();
 		this.enforcePromptBudget(messages, callbacks);
 		try {
-			return this.withUniqueCallIds(this.recoverTextToolCalls(await ask(this.contextBudget)));
+			return this.accepted(this.recoverTextToolCalls(await ask(this.contextBudget)));
 		} catch (err) {
 			if (!(err instanceof Error) || !isContextLengthError(err.message)) {
 				throw err;
@@ -1770,7 +1795,7 @@ export class AgentRunner {
 			// The smaller budget may no longer carry the full prompt, and trimming cannot
 			// shrink it — without this the retry resends the same fixed part and fails alike.
 			this.enforcePromptBudget(messages, callbacks);
-			return this.withUniqueCallIds(this.recoverTextToolCalls(await ask(this.contextBudget)));
+			return this.accepted(this.recoverTextToolCalls(await ask(this.contextBudget)));
 		}
 	}
 
@@ -1858,6 +1883,16 @@ export class AgentRunner {
 	/** Tokens of earlier reasoning this provider sends back with every step; none for most of them. */
 	private reasoningOverhead(messages: ChatMessage[]): number {
 		return this.runModel !== undefined && this.provider.replaysReasoning?.(this.runModel) ? replayedReasoningTokens(messages) : 0;
+	}
+
+	/**
+	 * `step` in this toolset's own vocabulary: another product's name for a tool becomes ours, and an
+	 * `apply_patch` becomes the file edits it stands for. Done once, here, so that the check on which
+	 * tools are offered, the bookkeeping and the history all see the call that really runs. An alias
+	 * is no way around a read-only run: `bash` becomes `run_command`, which is not offered there.
+	 */
+	private accepted(step: AgentStep): AgentStep {
+		return this.withUniqueCallIds({ ...step, toolCalls: step.toolCalls.flatMap(expandPatch).map(normalizeToolCall) });
 	}
 
 	/**
@@ -2142,9 +2177,9 @@ export class AgentRunner {
 			return step;
 		}
 		const tools = this.toolSet();
-		const known = new Set(tools.map(t => t.name));
+		const known = toolNames(new Set(tools.map(t => t.name)));
 		const argTypes = (name: string): ArgTypes | undefined => {
-			const properties = tools.find(t => t.name === name)?.parameters.properties as Record<string, { type?: unknown }> | undefined;
+			const properties = tools.find(t => t.name === normalizeToolCall({ id: '', name, args: {} }).name)?.parameters.properties as Record<string, { type?: unknown }> | undefined;
 			return properties && Object.fromEntries(Object.entries(properties).map(([key, p]) => [key, typeof p?.type === 'string' ? p.type : undefined]));
 		};
 		// The raw content, not the thinking-stripped version: whatever is left becomes the
@@ -2643,6 +2678,7 @@ export class AgentRunner {
 		// Each child gets its own copy: key rotation mutates `apiKey` in place, and a shared
 		// object let one delegate's rotation (or a parallel sibling's) change another's mid-step.
 		const childParams: AgentParams = { ...params };
+		const system = subagentSystem(readOnly) + await subagentContext(readOnly);
 		const child = new AgentRunner(this.provider, this.approver, Math.max(3, Math.floor(this.maxSteps / 2)), {
 			guardrails: this.guardrails,
 			// The chat's, so a server the delegate starts is one the parent can read and stop.
@@ -2685,7 +2721,7 @@ export class AgentRunner {
 			onStepSuccess: this.onStepSuccess,
 			// Its prompt is already minimal, so this is the same text: offering it lets the
 			// delegate condense its tool schemas on the same budget the parent needed to.
-			compactSystemPrompt: subagentSystem(readOnly),
+			compactSystemPrompt: system,
 			onCompactPrompt: () => { /* the parent has already said so, or the budget was never short */ },
 		});
 
@@ -2695,7 +2731,7 @@ export class AgentRunner {
 		try {
 			outcome = await child.run(
 				[
-					{ role: 'system', content: subagentSystem(readOnly) },
+					{ role: 'system', content: system },
 					{ role: 'user', content: goal },
 				],
 				childParams,
