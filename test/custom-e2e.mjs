@@ -35,6 +35,9 @@ try {
 	const settings = page.frameLocator('#view-settings');
 	const card = settings.locator('.provider-card').filter({ hasText: 'Custom (Local' });
 	await card.waitFor();
+	// A provider that is not set up is one row; it opens to its card.
+	assert.equal(await card.locator('.base-url-input').isVisible(), false);
+	await card.locator('.provider-head').click();
 	// The address is a visible field, there is no browser sign-in, and the key says it is optional.
 	await card.locator('.base-url-input').waitFor({ state: 'visible' });
 	assert.equal(await card.locator('.sign-in').count(), 0);
