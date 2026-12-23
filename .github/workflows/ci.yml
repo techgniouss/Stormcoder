@@ -30,6 +30,25 @@ jobs:
       - run: xvfb-run -a node test/bench-appkeys.mjs
       - name: Relay worker tests
         run: cd openvs-relay && npm ci && node scripts/run-tests.mjs
+  # The rest of the browser tests `npm test` runs, side by side with the job above.
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright-core install --with-deps chromium
+      - run: npm run build
+      - name: Worktree, engine and progress tests
+        run: |
+          failed=0
+          for t in worktree-e2e engine-e2e engine-commands-e2e engine-panel-e2e engine-switchback-e2e progress-cancel-e2e working-strip-e2e; do
+            node "test/$t.mjs" || { echo "::error::$t failed"; failed=1; }
+          done
+          exit $failed
   # Shells, process trees, line endings and file locks behave differently on Windows, where most
   # people run the app. These suites need no browser.
   windows:

@@ -58,7 +58,7 @@ Three parts of the built-in agent follow the approach of [DeepSeek Harness](http
 
 **Output store** (`src/agent/outputStore.ts`). Whatever `capToolOutput` or pruning removes from a result stays in memory for the run (4M characters each, 24M together), and the shortened text names an id for `read_output`. The tool only reads from this store, so it is allowed in Ask and Plan.
 
-**Commands** (`src/agent/tools.ts`, `src/agent/shell.ts`). stdin is closed. A command ends when its process exits plus a short drain, even if a child still holds the pipes. At the timeout it becomes a background command owned by its chat: the agent waits with `command_output`, gets a notice when it finishes, and it is stopped with the run or the chat that owns it. A check that is still in the background does not count as a verification.
+**Commands** (`src/agent/tools.ts`, `src/agent/shell.ts`). stdin is closed. A command ends when its process exits plus a short drain, even if a child still holds the pipes. At the timeout it becomes a background command owned by its chat: the agent waits with `command_output`, gets a notice when it finishes, and it is stopped with the run or the chat that owns it. A check that is still in the background does not count as a verification. `src/agent/killTree.ts` ends a command with everything it started; under Git Bash, where Windows loses track of a program that replaces itself, the processes are found by a marker in their environment.
 
 **MCP pictures.** `readCallResult` in `src/mcp/client.ts` accepts PNG, JPEG, WebP and GIF by their bytes, up to 5 MB of base64. They go in as a user turn after the tool results; only the newest few stay in the conversation, and a provider that refuses them makes the run go on without pictures.
 
