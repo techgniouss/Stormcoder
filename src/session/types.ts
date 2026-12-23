@@ -48,6 +48,33 @@ export interface TranscriptToolCall {
 	readonly args: Record<string, unknown>;
 }
 
+/** Text the user attached to a turn (a pasted log, a file, the files named with `@`). */
+export interface TranscriptAttachment {
+	readonly label: string;
+	/** Absent in what is sent to a client, which only shows that something was attached. */
+	readonly content?: string;
+}
+
+/**
+ * Something that happened during a run and is shown in the transcript without being part of the
+ * conversation: a tool call (with a bounded copy of its result), an Auto phase starting, or how
+ * an approval or question was settled. Carried by entries of `kind: 'event'`.
+ */
+export type TranscriptEvent =
+	| {
+		readonly type: 'tool';
+		readonly id: string;
+		readonly name: string;
+		readonly args?: Record<string, unknown>;
+		readonly parentCallId?: string;
+		result?: string;
+		isError?: boolean;
+		running?: boolean;
+		stopped?: boolean;
+	}
+	| { readonly type: 'phase'; readonly label?: string; readonly provider?: string; readonly model?: string; readonly source?: string }
+	| { readonly type: 'prompt'; readonly id: string; readonly summary: string; readonly subject: string; readonly detail: string };
+
 /**
  * One turn in a session's conversation. Mirrors the webview's `Msg` typedef (see the JSDoc
  * near the top of `media/main.js`) plus the tool-call fields `ChatMessage` carries in
@@ -59,10 +86,27 @@ export interface TranscriptToolCall {
  * entries with a `kind` are never sent to a model — see {@link SessionStore.sendableMessages}.
  */
 export interface TranscriptEntry {
+	/**
+	 * Names this entry for as long as the chat exists. Editing, retrying and taking back a turn
+	 * all go by this id: a position means something different to each side, since either may
+	 * hold entries the other has not seen yet. The store gives one to every entry.
+	 */
+	readonly id?: string;
+	/** The run that wrote this entry (its user turn, replies, notices and tool calls). */
+	readonly runId?: string;
 	readonly role: 'user' | 'assistant' | 'tool';
 	content: string;
 	readonly images?: TranscriptImage[];
-	readonly kind?: 'info' | 'error' | 'auto';
+	readonly attachments?: TranscriptAttachment[];
+	readonly kind?: 'info' | 'error' | 'auto' | 'event';
+	/** What happened, on an entry of `kind: 'event'`. */
+	readonly event?: TranscriptEvent;
+	/** A user turn typed into a run that was already going. The model sees it like any other. */
+	readonly steering?: boolean;
+	/** Why this reply ends where it does: the user stopped it, it failed, or the app closed. */
+	readonly interrupted?: 'stopped' | 'error' | 'closed';
+	/** On a notice: offer to carry on with the run that ended there. */
+	readonly action?: 'continue';
 	readonly phases?: TranscriptPhase[];
 	readonly toolCalls?: TranscriptToolCall[];
 	readonly toolCallId?: string;
@@ -140,6 +184,10 @@ export interface SessionState {
 	runId?: string;
 	runMode?: ChatMode;
 	steerable?: boolean;
+	/** When the current run started. */
+	runStartedAt?: number;
+	/** What the current run has read, changed and run so far, kept for a run that never gets to its end. */
+	runNotes?: string;
 	compactSummary?: string;
 	compactedUpTo?: number;
 	mode: ChatMode;
@@ -176,7 +224,15 @@ export interface SessionWorktree {
  * wire to a remote client (or renders in a tab strip) — typing it separately means a
  * transcript can never be included in that payload by accident.
  */
-export type SessionSummary = Omit<SessionState, 'messages'>;
+export type SessionSummary = Omit<SessionState, 'messages'> & {
+	/**
+	 * Id of the first turn that is not folded into the compaction summary: turns before it can no
+	 * longer be edited. Absent when nothing was compacted, empty when everything was.
+	 */
+	compactedBefore?: string;
+	/** The files the chat's last run changed, while that can still be undone. */
+	undo?: { readonly runId: string; readonly files: string[] };
+};
 
 /**
  * One archived conversation, newest first. Mirrors the shape `archiveSession` builds at
@@ -186,9 +242,25 @@ export type SessionSummary = Omit<SessionState, 'messages'>;
  */
 export interface HistoryEntry {
 	readonly id: string;
-	readonly title: string;
-	messages: TranscriptEntry[];
+	title: string;
+	/**
+	 * The conversation. Absent once it is stored in its own file: hundreds of chats are kept, and
+	 * only the list has to be in memory. {@link SessionStore.restoreSession} loads it again.
+	 */
+	messages?: TranscriptEntry[];
 	readonly savedAt: number;
+	/** How many turns it holds, for the list. */
+	count?: number;
+	/** Kept at the top of the list and never dropped to make room. */
+	pinned?: boolean;
+	/** Stored pages it shows, so they are not cleaned up. */
+	pages?: string[];
+	// What the chat needs to carry on exactly as it was when it is reopened.
+	readonly compactSummary?: string;
+	readonly compactedUpTo?: number;
+	readonly provider?: string;
+	readonly model?: string;
+	readonly worktree?: SessionWorktree;
 }
 
 /**

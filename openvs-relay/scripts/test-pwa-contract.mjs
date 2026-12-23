@@ -92,8 +92,10 @@ assert.ok(hostSends.size > 20, `expected the host's outbound message set to be f
  *  - `mentionResults` — the reply to the desktop composer's `@` file search (`mentionSearch`), which is
  *                    `REMOTE_DENIED`: the project's file names and contents stay on the desktop, and
  *                    the reply goes to the desktop window alone.
+ *  - `turnRejected` / `historyResults` — answers to the desktop window's own "Edit and resend" and
+ *                    History search, neither of which a phone has; sent to that window alone.
  */
-const EXCLUDED_FROM_PWA = new Set(['selectProvider', 'newChat', 'inline', 'editProposal', 'context', 'pickedImages', 'memoryState', 'page', 'dictation', 'testKeyResult', 'mentionResults']);
+const EXCLUDED_FROM_PWA = new Set(['selectProvider', 'newChat', 'inline', 'editProposal', 'context', 'pickedImages', 'memoryState', 'page', 'dictation', 'testKeyResult', 'mentionResults', 'turnRejected', 'historyResults']);
 
 for (const excluded of EXCLUDED_FROM_PWA) {
 	assert.ok(hostSends.has(excluded), `"${excluded}" is in the exclusion list but the host no longer sends it — remove it from EXCLUDED_FROM_PWA`);

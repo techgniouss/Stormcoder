@@ -11,17 +11,31 @@
 // test-tools.mjs this needs no Module._load stub: the compiled modules are imported directly,
 // and a plain in-memory object stands in for vscode.Memento.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { SessionStore } from '../out/session/store.js';
 import { HISTORY_LIMIT, archiveSession, mergeHistory } from '../out/session/history.js';
 import {
 	MAX_PERSISTED_IMAGE_BYTES,
 	adoptLegacyState,
-	buildPersistedState,
 	loadState,
 	messagesForState,
-	restoredSessions,
-	saveState,
+	persistedSession,
+	restoredSession,
 } from '../out/session/persistence.js';
+import { ChatFiles } from '../out/session/chatFiles.js';
+import { boundEvents, clipArgs, clipResult } from '../out/session/events.js';
+
+/** Entries without the ids the store gives them (random, and only ever compared with each other). */
+const bare = messages => messages.map(({ id, ...rest }) => { assert.ok(id, 'every stored entry has an id'); return rest; });
+
+/** A chat folder that is removed at the end. */
+const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-chats-'));
+process.on('exit', () => fs.rmSync(folder, { recursive: true, force: true }));
+let folders = 0;
+const newFolder = () => path.join(folder, String(folders++));
+const chatsOf = store => ({ sessions: store.getSessions(), activeSessionId: store.getActiveId(), history: store.getHistory() });
 
 /** A deterministic {@link SessionDeps}: ids count up from 'id0', the clock only moves when told. */
 function makeDeps() {
@@ -81,7 +95,7 @@ function fakeImage(bytes) {
 		{
 			closeResult,
 			sessionIds: store.getSessions().map(s => s.id),
-			history: store.getHistory(),
+			history: store.getHistory().map(h => ({ ...h, messages: bare(h.messages) })),
 		},
 		{
 			closeResult: { abortSessionId: undefined, activeChanged: false },
@@ -102,7 +116,7 @@ function fakeImage(bytes) {
 	// restoreSession reopens the archived conversation as a live tab and activates it.
 	const restored = store.restoreSession('id1', 'plan');
 	assert.deepStrictEqual(
-		{ restored, historyIds: store.getHistory().map(h => h.id), activeId: store.getActiveId() },
+		{ restored: { ...restored, messages: bare(restored.messages) }, historyIds: store.getHistory().map(h => h.id), activeId: store.getActiveId() },
 		{
 			restored: { id: 'id1', title: 'hello world', messages: [{ role: 'user', content: 'hello world' }], streaming: false, pending: null, queue: [], todos: [], mode: 'plan' },
 			historyIds: [],
@@ -177,11 +191,13 @@ function fakeImage(bytes) {
 		{ id: 'c', title: 'C', messages: [], savedAt: 10 },
 	]);
 
-	const many = Array.from({ length: 60 }, (_, i) => ({ id: `h${i}`, title: `H${i}`, messages: [], savedAt: i }));
+	const many = Array.from({ length: HISTORY_LIMIT + 10 }, (_, i) => ({ id: `h${i}`, title: `H${i}`, messages: [], savedAt: i }));
 	const trimmed = mergeHistory([], many);
 	assert.strictEqual(trimmed.length, HISTORY_LIMIT);
-	assert.deepStrictEqual(trimmed.map(h => h.id), Array.from({ length: HISTORY_LIMIT }, (_, i) => `h${59 - i}`),
-		'the 50 newest (by savedAt) survive the trim, newest first');
+	assert.deepStrictEqual(trimmed.map(h => h.id), Array.from({ length: HISTORY_LIMIT }, (_, i) => `h${HISTORY_LIMIT + 9 - i}`),
+		'the newest (by savedAt) survive the trim, newest first');
+	const pinned = mergeHistory([], many.map(h => h.id === 'h0' ? { ...h, pinned: true } : h));
+	assert.deepStrictEqual([pinned.length, pinned.at(-1).id], [HISTORY_LIMIT + 1, 'h0'], 'a pinned one is kept however old, and takes no room');
 }
 
 // 6/7. sendableMessages filters notices and empty assistant turns, slices at compactedUpTo,
@@ -218,20 +234,109 @@ function fakeImage(bytes) {
 	);
 }
 
-// 8. Persistence round-trip: what buildPersistedState produces is exactly what saveState /
-// loadState carries through the memento.
+// 8. Persistence round-trip through the chat files: one file per chat, only what changed is
+// written, and a closed chat's messages leave memory once they are on disk.
 {
+	const dir = newFolder();
+	const files = new ChatFiles(dir, line => assert.fail(line));
 	const store = new SessionStore(makeDeps());
 	const s = store.getActive();
 	store.appendMessage(s.id, { role: 'user', content: 'hi' });
 	store.enqueue(s.id, 'queued follow-up');
 	store.applyCompaction(s.id, 'a summary', 0);
+	const other = store.createSession(false, 'agent');
+	store.appendMessage(other.id, { role: 'user', content: 'other chat', attachments: [{ label: 'log', content: 'text' }] });
+	files.save(chatsOf(store));
+	const stamp = id => fs.statSync(path.join(dir, `chat-${id}.json`)).mtimeMs;
+	const before = stamp(s.id);
+	await new Promise(r => setTimeout(r, 20));
+	store.appendMessage(other.id, { role: 'assistant', content: 'answer' });
+	files.save(chatsOf(store));
+	assert.equal(stamp(s.id), before, 'a chat that did not change is not written again');
 
-	const payload = buildPersistedState(store.getSessions(), store.getActiveId(), store.getHistory());
-	const memento = makeMemento();
-	assert.strictEqual(loadState(memento), undefined, 'nothing persisted yet');
-	await saveState(memento, payload);
-	assert.deepStrictEqual(loadState(memento), payload);
+	const back = new ChatFiles(dir, line => assert.fail(line)).load();
+	assert.deepStrictEqual(back.sessions.map(x => [x.id, x.title, x.queue, x.compactSummary, x.compactedUpTo, x.mode]), [
+		[s.id, 'hi', ['queued follow-up'], 'a summary', 1, 'ask'], [other.id, 'other chat', [], undefined, undefined, 'agent'],
+	]);
+	assert.deepStrictEqual(back.sessions[1].messages, store.getSession(other.id).messages);
+	assert.equal(back.activeSessionId, s.id);
+
+	// Closing: History holds the list entry; the conversation is read back when it is reopened.
+	store.setHistoryLoader(id => files.readClosed(id));
+	store.setSessionConfig(other.id, 'agent', 'anthropic', 'claude');
+	store.setWorktree(other.id, { path: '/w/t', branch: 'b' });
+	store.closeSession(other.id);
+	files.save(chatsOf(store));
+	assert.deepStrictEqual([store.getHistory()[0].messages, store.getHistory()[0].count], [undefined, 2]);
+	const reopened = store.restoreSession(other.id, 'agent');
+	assert.deepStrictEqual(reopened.messages.map(m => m.content), ['other chat', 'answer']);
+	assert.deepStrictEqual([reopened.worktree, reopened.provider, reopened.model], [{ path: '/w/t', branch: 'b' }, 'anthropic', 'claude'], 'with what it needs to go on as it was');
+	files.save(chatsOf(store));
+	store.closeSession(other.id);
+	files.save(chatsOf(store));
+	store.deleteHistory(other.id);
+	files.save(chatsOf(store));
+	assert.ok(!fs.existsSync(path.join(dir, `chat-${other.id}.json`)), 'deleting a chat deletes its file');
+}
+
+// 8b. A chat file another program holds is listed and left alone; a damaged one is set aside; an id
+// from a client cannot name a file of its choosing; a failed save leaves the list as it was.
+{
+	const dir = newFolder();
+	const store = new SessionStore(makeDeps());
+	const one = store.getActive();
+	store.appendMessage(one.id, { role: 'user', content: 'keep me' });
+	const odd = store.seedSession('../../evil/ID', 'ask');
+	store.appendMessage(odd.id, { role: 'user', content: 'odd id' });
+	new ChatFiles(dir, line => assert.fail(line)).save(chatsOf(store));
+	assert.equal(fs.readdirSync(dir).length, 3, 'both chats and the index are in the folder');
+	const file = path.join(dir, `chat-${one.id}.json`);
+	const onDisk = fs.readFileSync(file, 'utf8');
+	let locked = true;
+	const ops = { renameSync: fs.renameSync, readFileSync: (f, enc) => { if (locked && f === file) { throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); } return fs.readFileSync(f, enc); } };
+	const lines = [];
+	const files = new ChatFiles(dir, line => lines.push(line), ops);
+	const found = files.load();
+	assert.deepStrictEqual([found.sessions.map(s => s.id), found.history.map(h => [h.id, h.title])], [['../../evil/ID'], [[one.id, 'keep me']]]);
+	const after = new SessionStore(makeDeps());
+	after.setHistoryLoader(id => files.readClosed(id));
+	after.hydrate({ sessions: found.sessions, activeSessionId: found.activeSessionId });
+	after.mergeHistory(found.history);
+	files.save(chatsOf(after));
+	assert.equal(fs.readFileSync(file, 'utf8'), onDisk, 'the file that could not be read is untouched');
+	assert.equal(after.restoreSession(one.id), undefined, 'and it stays in the list until it can be');
+	locked = false;
+	assert.deepStrictEqual(after.restoreSession(one.id).messages.map(m => m.content), ['keep me']);
+
+	files.save(chatsOf(after));
+	fs.writeFileSync(file, '{ half a fi');
+	new ChatFiles(dir, line => lines.push(line)).load();
+	assert.ok(fs.existsSync(`${file}.corrupt`));
+}
+
+// 8c. A run that was going when the app went away: what it had said and done is in the chat.
+{
+	const store = new SessionStore(makeDeps());
+	const s = store.getActive();
+	store.beginRun(s.id, 'agent', 'R');
+	store.appendMessage(s.id, { role: 'user', content: 'do it', runId: 'R' });
+	store.appendEvent(s.id, 'R', { type: 'tool', id: 'c1', name: 'run_command', args: { command: 'npm test' }, running: true });
+	store.appendPending(s.id, 'So f');
+	store.appendPending(s.id, 'ar');
+	s.runNotes = '- wrote a.txt';
+	const saved = JSON.parse(JSON.stringify(persistedSession(s)));
+	assert.deepStrictEqual(saved.running, { runId: 'R', startedAt: 1_000_000, partial: 'So far', notes: '- wrote a.txt' });
+	const back = restoredSession(saved);
+	assert.deepStrictEqual(back.messages.map(m => [m.role, m.kind, m.content, m.interrupted, m.action]).filter(m => m[1] !== 'event'), [
+		['user', undefined, 'do it', undefined, undefined],
+		['assistant', undefined, 'So far', 'closed', undefined],
+		['assistant', 'info', back.messages.at(-1).content, undefined, 'continue'],
+	]);
+	assert.deepStrictEqual([back.streaming, back.messages[1].event.running, back.messages[1].event.stopped], [false, undefined, true]);
+	const again = new SessionStore(makeDeps());
+	again.hydrate({ sessions: [back], activeSessionId: back.id });
+	assert.match(again.sendableMessages(back.id).at(-1).content, /^So far\n\n\[This reply was cut off[^\n]*\n\n\[Tool activity during that turn\]\n- wrote a\.txt$/);
+	assert.equal(persistedSession(back).running, undefined, 'and it is reported once');
 }
 
 // 9. The persisted image budget drops an older attachment to a text marker while keeping a
@@ -254,21 +359,6 @@ function fakeImage(bytes) {
 	assert.deepStrictEqual(
 		archiveSession([], { id: 'a', title: 't', messages: [{ role: 'user', content: 'x', images: [fakeImage(4)], fromEditor: true }] }, makeDeps())[0].messages,
 		[{ role: 'user', content: '[image not kept in history]\nx', fromEditor: true }]);
-
-	const store = new SessionStore(makeDeps());
-	const background = store.getActive(); // id0 — stays inactive
-	const active = store.createSession(true, 'ask'); // id1 — the active tab
-	// Background tab listed first in tab-strip order, active tab second — the budget
-	// preference must come from `activeSessionId`, not array position.
-	store.appendMessage(background.id, { role: 'user', content: 'bg', images: [fakeImage(1_500_000)] });
-	store.appendMessage(active.id, { role: 'user', content: 'active', images: [fakeImage(1_500_000)] });
-
-	const payload = buildPersistedState(store.getSessions(), store.getActiveId(), store.getHistory());
-	assert.deepStrictEqual(
-		payload.sessions.map(s => ({ id: s.id, hasImage: !!s.messages[0].images })),
-		[{ id: background.id, hasImage: false }, { id: active.id, hasImage: true }],
-	);
-	assert.match(payload.sessions[0].messages[0].content, /not kept after reload/);
 }
 
 // 10. adoptLegacyState imports the webview's pre-refactor `vscode.getState()` payload — both
@@ -311,81 +401,118 @@ function fakeImage(bytes) {
 	assert.deepStrictEqual(adoptLegacyState({}, deps), { sessions: [], activeSessionId: '', history: [], provider: undefined });
 }
 
-// A restart. The payload was saved on every change but never read back, so the store began
-// empty on each activation: open tabs vanished unarchived, History could not be reopened, and
-// the first tab closed afterwards rewrote the archive as just itself — every earlier
-// conversation gone. Restoring means tabs come back idle, and closing one keeps the archive.
-{
-	const before = new SessionStore(makeDeps());
-	const tab = before.getActive();
-	tab.title = 'live tab';
-	tab.messages.push({ role: 'user', content: 'hello' }, { role: 'assistant', content: 'hi' });
-	tab.queue.push('follow-up');
-	tab.streaming = true; // mid-run when the host went down
-	const oldArchive = [{ id: 'old', title: 'older chat', messages: [{ role: 'user', content: 'x' }], savedAt: 5 }];
-	const memento = new Map();
-	await saveState({ get: (k, d) => memento.get(k) ?? d, update: async (k, v) => { memento.set(k, v); } },
-		buildPersistedState(before.getSessions(), before.getActiveId(), oldArchive));
-	const saved = loadState({ get: (k, d) => memento.get(k) ?? d, update: async () => { } });
-
-	const after = new SessionStore(makeDeps());
-	after.hydrate({ sessions: restoredSessions(saved), activeSessionId: saved.activeSessionId });
-	after.mergeHistory(saved.history);
-	const back = after.getActive();
-	assert.deepStrictEqual(
-		[back.id, back.title, back.messages.length, back.queue, back.streaming, back.pending],
-		[tab.id, 'live tab', 2, ['follow-up'], false, null],
-	);
-	assert.ok(after.restoreSession('old'), 'a History entry can be reopened after the restart');
-	after.createSession();
-	after.closeSession(back.id);
-	assert.deepStrictEqual(after.getHistory().map(h => h.id), [tab.id], 'the closed tab is archived');
-	// Deleting from History removes it from the store — the copy every later save comes from.
-	assert.deepStrictEqual([after.deleteHistory(tab.id), after.deleteHistory(tab.id), after.getHistory()], [true, false, []]);
-}
-
 // Editing an earlier prompt: the transcript is cut back to just before that prompt, and only
-// when doing so cannot corrupt the session.
+// when doing so cannot corrupt the session. The prompt is named by its id: by position, a notice
+// or a correction that only one side had made this cut somewhere else.
 {
 	const store = new SessionStore(makeDeps());
 	const id = store.getActiveId();
-	const say = (role, content, extra) => store.appendMessage(id, { role, content, ...extra });
-	say('user', 'one'); say('assistant', 'reply one');
-	say('user', 'two'); say('assistant', 'reply two'); say('assistant', 'a notice', { kind: 'info' });
-	say('user', 'three'); say('assistant', 'reply three');
+	const say = (role, content, extra) => store.appendMessage(id, { role, content, ...extra }).id;
+	const one = say('user', 'one'); const reply = say('assistant', 'reply one');
+	const two = say('user', 'two'); say('assistant', 'reply two'); const notice = say('assistant', 'a notice', { kind: 'info' });
+	const three = say('user', 'three'); say('assistant', 'reply three');
+	const steered = say('user', 'and this', { steering: true });
 	store.setTodos(id, [{ content: 'x', status: 'pending' }]);
 
-	assert.strictEqual(store.truncateForEdit('nope', 0), 'missing');
-	for (const bad of [-1, 7, 1.5, NaN, '2', undefined]) {
-		assert.strictEqual(store.truncateForEdit(id, bad), 'not-a-prompt', `index ${String(bad)}`);
+	assert.strictEqual(store.truncateForEdit('nope', one), 'missing');
+	for (const bad of ['', 'tnope', undefined, 0]) {
+		assert.strictEqual(store.truncateForEdit(id, bad), 'not-a-prompt', `id ${String(bad)}`);
 	}
-	assert.strictEqual(store.truncateForEdit(id, 1), 'not-a-prompt', 'an assistant turn');
-	assert.strictEqual(store.truncateForEdit(id, 4), 'not-a-prompt', 'a notice');
-	assert.strictEqual(store.getSession(id).messages.length, 7, 'a refusal changes nothing');
+	assert.strictEqual(store.truncateForEdit(id, reply), 'not-a-prompt', 'an assistant turn');
+	assert.strictEqual(store.truncateForEdit(id, notice), 'not-a-prompt', 'a notice');
+	assert.strictEqual(store.truncateForEdit(id, steered), 'not-a-prompt', 'a correction typed mid-run');
+	assert.strictEqual(store.getSession(id).messages.length, 8, 'a refusal changes nothing');
 
 	// A running chat is never cut.
 	store.getSession(id).streaming = true;
-	assert.strictEqual(store.truncateForEdit(id, 5), 'busy');
+	assert.strictEqual(store.truncateForEdit(id, three), 'busy');
 	store.getSession(id).streaming = false;
 
-	assert.strictEqual(store.truncateForEdit(id, 5), 'ok');
+	store.archiveCopy(id, ' (before edit)');
+	assert.strictEqual(store.truncateForEdit(id, three), 'ok');
 	assert.deepStrictEqual(store.getSession(id).messages.map(m => m.content), ['one', 'reply one', 'two', 'reply two', 'a notice']);
 	assert.deepStrictEqual(store.getSession(id).todos, [], 'the cut run\'s checklist goes with it');
+	assert.deepStrictEqual(store.getHistory().map(h => [h.title, h.messages.length, h.id !== id]), [['one (before edit)', 8, true]], 'the version before it is kept');
 
 	// Turns already folded into a compaction summary cannot be edited: the summary still
-	// describes them. Two real turns are compacted here, so index 0 is behind the line and
-	// index 2 (the third real turn) is not.
+	// describes them. Two real turns are compacted here, so the first prompt is behind the line
+	// and the second is not.
 	store.applyCompaction(id, 'summary of one', 1);
 	assert.strictEqual(store.getSession(id).compactedUpTo, 2);
-	assert.strictEqual(store.truncateForEdit(id, 0), 'compacted');
-	assert.strictEqual(store.truncateForEdit(id, 2), 'ok');
+	assert.strictEqual(store.compactedBefore(id), two);
+	assert.strictEqual(store.truncateForEdit(id, one), 'compacted');
+	assert.strictEqual(store.truncateForEdit(id, two), 'ok');
 	assert.deepStrictEqual(store.getSession(id).messages.map(m => m.content), ['one', 'reply one']);
 
 	// A turn another chat's agent delivered, or an editor action wrote, is not the user's to edit.
-	say('user', 'from an agent', { fromAgentSession: { id: 'x', title: 'X' } });
-	say('user', 'from the editor', { fromEditor: true });
-	assert.strictEqual(store.truncateForEdit(id, 2), 'not-a-prompt');
-	assert.strictEqual(store.truncateForEdit(id, 3), 'not-a-prompt');
+	const fromAgent = say('user', 'from an agent', { fromAgentSession: { id: 'x', title: 'X' } });
+	const fromEditor = say('user', 'from the editor', { fromEditor: true });
+	assert.strictEqual(store.truncateForEdit(id, fromAgent), 'not-a-prompt');
+	assert.strictEqual(store.truncateForEdit(id, fromEditor), 'not-a-prompt');
+}
+
+// What is counted is what is sent: steps that were only reasoning, and wordless ones, are neither.
+// Counted by one and dropped by the other, they left a compacted chat as long as before, so it was
+// summarised (and paid for) again on every send.
+{
+	const store = new SessionStore(makeDeps());
+	const id = store.getActiveId();
+	const thinking = '🤔 *Thinking…*\n\nhm\n\n---\n\n';
+	for (let i = 0; i < 6; i++) {
+		store.appendMessage(id, { role: 'user', content: `ask ${i}` });
+		for (let k = 0; k < 5; k++) { store.appendMessage(id, { role: 'assistant', content: thinking }); }
+		store.appendMessage(id, { role: 'assistant', content: `${thinking}answer ${i}` });
+	}
+	assert.strictEqual(store.sendableMessages(id).length, 12);
+	const basis = store.compactionBasis(id);
+	assert.strictEqual(store.applyCompaction(id, 'sum', 5, basis), true);
+	assert.deepStrictEqual(store.sendableMessages(id).map(m => m.content), ['sum', 'ask 3', 'answer 3', 'ask 4', 'answer 4', 'ask 5', 'answer 5']);
+	// A summary of turns that are gone by now is not applied.
+	const stale = store.compactionBasis(id);
+	const last = store.getSession(id).messages.findLast(m => m.role === 'user');
+	store.truncateForEdit(id, last.id);
+	store.appendMessage(id, { role: 'user', content: 'BRAND NEW QUESTION' });
+	assert.strictEqual(store.applyCompaction(id, 'sum 2', 6, stale), false);
+	assert.strictEqual(store.sendableMessages(id).at(-1).content, 'BRAND NEW QUESTION');
+	store.applyCompaction(id, 'sum 3', 500);
+	store.appendMessage(id, { role: 'user', content: 'and after that' });
+	assert.deepStrictEqual(store.sendableMessages(id).map(m => m.content), ['sum 3', 'and after that'], 'nor can a count reach past the end');
+}
+
+// A run's record goes on that run's own entry, also when it never said a word.
+{
+	const store = new SessionStore(makeDeps());
+	const id = store.getActiveId();
+	store.appendMessage(id, { role: 'user', content: 'a', runId: 'r1' });
+	store.appendMessage(id, { role: 'assistant', content: 'did a', runId: 'r1' });
+	store.attachWorkNotes(id, 'notes one', 'r1');
+	store.appendMessage(id, { role: 'user', content: 'b', runId: 'r2' });
+	store.appendMessage(id, { role: 'user', content: 'c', runId: 'r3' });
+	store.attachWorkNotes(id, 'notes two', 'r2');
+	assert.deepStrictEqual(store.sendableMessages(id).map(m => m.content), [
+		'a', 'did a\n\n[Tool activity during that turn]\nnotes one', 'b', '[Tool activity during that turn]\nnotes two', 'c',
+	]);
+	assert.deepStrictEqual(store.windowedMessages(id).messages.map(m => m.content), ['a', 'did a', 'b', 'c'], 'and no client draws it');
+	assert.ok(!store.windowedMessages(id).messages.some(m => 'workNotes' in m));
+}
+
+// What is kept of tool calls is bounded; a phone's view has the conversation alone.
+{
+	assert.ok(clipResult('x'.repeat(50_000)).length < 6_200);
+	assert.strictEqual(clipResult('short'), 'short');
+	const args = clipArgs({ path: 'a.ts', content: 'y'.repeat(50_000), edits: [{ old: 'z'.repeat(50_000) }] });
+	assert.ok(args.path === 'a.ts' && args.content.length < 6_100 && args.edits[0].old.length < 6_100);
+	const store = new SessionStore(makeDeps());
+	const id = store.getActiveId();
+	store.appendMessage(id, { role: 'user', content: 'go' });
+	for (let i = 0; i < 400; i++) {
+		store.appendEvent(id, 'r', { type: 'tool', id: `c${i}`, name: 'read_file', args: { path: `f${i}` }, running: true });
+		store.finishTool(id, `c${i}`, 'r'.repeat(6_000), false);
+	}
+	const kept = boundEvents(store.getSession(id).messages);
+	assert.ok(JSON.stringify(kept).length < 1_800_000);
+	assert.deepStrictEqual([kept.at(-1).event.result.length, kept[1].event.args.path, kept[1].event.result.length < 100], [6_000, 'f0', true], 'the newest keep their output, the oldest their name');
+	assert.deepStrictEqual([store.windowedMessages(id).total, store.windowedMessages(id, { events: true, tailTurns: Infinity, tailBytes: Infinity }).total], [1, 401]);
 }
 
 console.log('test-session-store: all assertions passed');

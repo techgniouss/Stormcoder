@@ -30,7 +30,7 @@ assert.match(undo, /remaining\.length === 0/);
 
 // A failed save is logged and reported once per streak, never an unhandled rejection.
 const persist = provider.slice(provider.indexOf('private persistSessionState'), provider.indexOf('private saveFailing'));
-assert.match(persist, /\.then\(/);
+assert.match(persist, /catch \(err\) \{/);
 assert.match(persist, /if \(!this\.saveFailing\)/);
 
 // The cloud relay's suite.

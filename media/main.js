@@ -33,9 +33,11 @@
 
 	/**
 	 * @typedef {{ role: string, label?: string, provider?: string, model?: string, source?: string }} AutoPhase
-	 * @typedef {{ role: 'user'|'assistant', content: string, images?: {mimeType:string,data:string}[], kind?: 'info'|'error'|'auto', phases?: AutoPhase[], fromAgentSession?: {id:string,title:string}, steering?: boolean, fromEditor?: boolean, page?: {id:string,title:string} }} Msg
+	 * @typedef {{ id?: string, role: 'user'|'assistant'|'tool', content: string, images?: {mimeType:string,data:string}[], attachments?: {label:string}[], kind?: 'info'|'error'|'auto'|'event', event?: any, phases?: AutoPhase[], fromAgentSession?: {id:string,title:string}, steering?: boolean, fromEditor?: boolean, page?: {id:string,title:string}, interrupted?: 'stopped'|'error'|'closed', action?: 'continue', unconfirmed?: boolean }} Msg
+	 * @typedef {{ label: string, content: string, keep?: boolean }} Attached text attached to the composer; `keep` marks what an edited prompt already had, whose text only the host holds
+	 * @typedef {{ mentions?: string[], images?: {mimeType:string,data:string}[], context?: Attached }} Extras what a queued message carries besides its text
 	 * @typedef {{ content: string, status: 'pending'|'in_progress'|'completed' }} Todo
-	 * @typedef {{ id: string, title: string, messages: Msg[], streaming: boolean, pending: string|null, queue: string[], queueMentions?: string[][], queuePaused?: boolean, todos?: Todo[], runId?: string, runMode?: string, steerable?: boolean, compactSummary?: string, compactedUpTo?: number, mode?: string, undo?: { runId: string, files: string[] }, worktree?: { path: string, branch: string } }} Session
+	 * @typedef {{ id: string, title: string, messages: Msg[], streaming: boolean, pending: string|null, queue: string[], queueExtras?: Extras[], queuePaused?: boolean, todos?: Todo[], runId?: string, runMode?: string, steerable?: boolean, compactSummary?: string, compactedBefore?: string, mode?: string, provider?: string, model?: string, lastSent?: { turnId: string, extras: Extras }, undo?: { runId: string, files: string[] }, worktree?: { path: string, branch: string } }} Session
 	 */
 	/**
 	 * All chat tabs — the RENDERING CACHE, not the source of truth. Session ownership lives
@@ -58,14 +60,15 @@
 	let activeSessionId = '';
 	/** @type {{mimeType:string,data:string}[]} pending image attachments for the next send */
 	let pendingImages = [];
-	/** Attachments staged in other tabs' composers, swapped in when their tab is shown. @type {Map<string, {mimeType:string,data:string}[]>} */
-	const imagesBySession = new Map();
 	const MAX_IMAGE_DIM = 1568; // Claude's own internal long-edge cap; a sane default everywhere.
 	const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 	const MAX_IMAGES_PER_MESSAGE = 5;
 	/** @type {any[]} */
 	let providers = [];
+	/** The provider the picker shows: the one this chat runs on. */
 	let selectedProvider = '';
+	/** The provider last picked anywhere: what a chat that has not picked one starts with. */
+	let defaultProvider = '';
 	/** The slash-command catalog, pushed by the host's `commands` message (single source of
 	 * truth — this used to be a hardcoded local list; see `SLASH_COMMANDS` in `src/session/slash.ts`). */
 	let slashCommands = [];
@@ -75,7 +78,7 @@
 	let approval = 'auto-edits';
 	/** Mirrors `stormcoder.systemPrompt` / `maxTokens` / `rules` / `agent.max*`, synced on every 'config'. */
 	let generalConfig = { systemPrompt: '', maxTokens: 8192, rules: '', maxSteps: 100, maxRunMinutes: 30, memoryEnabled: true, memoryRecentRuns: 5, notifications: 'attention', toolCalls: 'grouped', voiceProvider: 'off', voiceModel: '' };
-	/** @type {{ label: string, content: string } | null} */
+	/** @type {Attached | null} */
 	let currentContext = null;
 	/** The DOM bubble of the active session's in-flight assistant turn (model of record is `session.pending`). */
 	/** @type {HTMLElement | null} */
@@ -87,7 +90,8 @@
 	 * Per-session record of everything that is drawn in the transcript but is not a message:
 	 * tool cards (with their result), resolved approval cards, edit-proposal bars, Auto phase
 	 * headers. `at` is how many messages the session had when it happened, so `renderAll` can
-	 * put each back in its place. In memory only; a reload restores messages from the host.
+	 * put each back in its place. The host keeps the same record in its transcript, and every
+	 * transcript it sends rebuilds this one (see `adoptTranscript`).
 	 * @type {Map<string, any[]>}
 	 */
 	const sessionEvents = new Map();
@@ -102,7 +106,6 @@
 		if (!list) { list = []; sessionEvents.set(s.id, list); }
 		list.push(ev);
 		if (list.length > EVENT_CAP) { list.splice(0, list.length - EVENT_CAP); }
-		schedulePersistEvents();
 		return ev;
 	}
 	/** How many trailing messages a transcript draws; "Show earlier" widens it per session. */
@@ -125,6 +128,8 @@
 	function toolKey(sessionId, callId) { return sessionId + SEP + callId; }
 
 	function newSessionId() { return 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+	/** Names a turn sent from here; the host keeps the name, so both sides mean the same turn by it. */
+	function newTurnId() { return 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
 	function newRunId() { return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8); }
 	/**
 	 * The active session, or `undefined` during the brief bootstrap window before the host's
@@ -252,6 +257,7 @@
 		historyPanel: $('historyPanel'),
 		closeHistory: $('closeHistory'),
 		historyList: $('historyList'),
+		historySearch: /** @type {HTMLInputElement} */ ($('historySearch')),
 		remotePanel: $('remotePanel'),
 	};
 	/** @type {{id:string,name:string,description:string}[]} */
@@ -261,11 +267,10 @@
 	let enhancing = false;
 
 	/**
-	 * Closed conversations, newest first: `{ id, title, messages, savedAt }`. No longer
-	 * persisted client-side — the host owns the archive (`workspaceState`) now. This is a
-	 * read-only mirror of its `history` push, shown in the History panel and the empty-state
-	 * "Recent chats" list.
-	 * @type {{id:string,title:string,messages:Msg[],savedAt:number}[]}
+	 * Closed conversations, newest first: a read-only mirror of the list the host pushes, shown in
+	 * the History panel and the empty-state "Recent chats" list. The host reads a conversation
+	 * itself when it is reopened.
+	 * @type {{id:string,title:string,count:number,savedAt:number,pinned:boolean}[]}
 	 */
 	let history = [];
 
@@ -293,91 +298,28 @@
 	/** @type {Record<string, string>} */
 	const stashes = Object.create(null);
 
+	/** Unsent text of each chat's box, kept across restarts. @type {Record<string, string>} */
+	const drafts = Object.create(null);
+
 	function saveState() {
-		vscode.setState({
-			uiStateVersion: UI_STATE_VERSION,
-			selectedProvider,
-			stashes,
-			events: persistedEvents,
-			steered: steeredTexts,
-		});
-	}
-
-	/** Most events kept per session across a webview reload, and the sessions they are kept for. */
-	const PERSIST_EVENTS = 200;
-	const PERSIST_SESSIONS = 20;
-	/** Longest tool result / args / card html written to the saved state. */
-	const PERSIST_FIELD_CHARS = 6000;
-	/** Serialized form of `sessionEvents`, as last written by `persistEvents`. @type {Record<string, any[]>} */
-	let persistedEvents = Object.create(null);
-	/** Texts of steering messages per session, so the badge survives a host-sent transcript. @type {Record<string, string[]>} */
-	let steeredTexts = Object.create(null);
-	const MAX_STEERED = 50;
-	/** @type {ReturnType<typeof setTimeout> | undefined} */
-	let persistTimer;
-
-	/**
-	 * Turns one recorded event into plain data, or null when it cannot be restored (an open
-	 * approval card, an edit-proposal bar whose host proposal is gone, an oversize card).
-	 * @param {any} ev
-	 */
-	function serializeEvent(ev) {
-		if (ev.kind === 'phase') {
-			return { kind: 'phase', at: ev.at, label: ev.label, provider: ev.provider, model: ev.model, source: ev.source };
-		}
-		if (ev.kind === 'tool') {
-			let args = ev.args;
-			try { if (JSON.stringify(args ?? null).length > PERSIST_FIELD_CHARS) { args = undefined; } } catch { args = undefined; }
-			return {
-				kind: 'tool', at: ev.at, id: ev.id, name: ev.name, args, parentCallId: ev.parentCallId,
-				running: false, stopped: !!(ev.running || ev.stopped), isError: !!ev.isError,
-				result: ev.result === undefined ? undefined : String(ev.result).slice(0, PERSIST_FIELD_CHARS),
-			};
-		}
-		if (ev.kind === 'node' && ev.node) {
-			const cls = ev.node.classList;
-			if (cls.contains('prompt-open') || cls.contains('edit-proposal')) { return null; }
-			const html = ev.node.outerHTML;
-			return html.length > PERSIST_FIELD_CHARS ? null : { kind: 'node', at: ev.at, html };
-		}
-		return null;
-	}
-
-	/** Rebuilds a live event from its saved form. @param {any} d */
-	function reviveEvent(d) {
-		if (!d || typeof d !== 'object' || typeof d.at !== 'number') { return null; }
-		if (d.kind === 'node') {
-			if (typeof d.html !== 'string') { return null; }
-			const tpl = document.createElement('template');
-			tpl.innerHTML = d.html;
-			const node = tpl.content.firstElementChild;
-			return node ? { kind: 'node', at: d.at, node } : null;
-		}
-		if (d.kind === 'phase' || (d.kind === 'tool' && typeof d.id === 'string')) { return d; }
-		return null;
-	}
-
-	/** Snapshots `sessionEvents` (bounded) into the saved state. */
-	function persistEvents() {
-		persistTimer = undefined;
-		/** @type {Record<string, any[]>} */
-		const out = Object.create(null);
-		const ids = [...sessionEvents.keys()].slice(-PERSIST_SESSIONS);
-		for (const id of ids) {
-			const list = [];
-			for (const ev of (sessionEvents.get(id) || []).slice(-PERSIST_EVENTS)) {
-				const d = serializeEvent(ev);
-				if (d) { list.push(d); }
+		if (activeSessionId) {
+			const text = els.input.value;
+			delete drafts[activeSessionId];
+			if (text.trim() && text.length <= LARGE_PASTE_CHARS) {
+				const ids = Object.keys(drafts);
+				if (ids.length >= MAX_STASHES) { delete drafts[ids[0]]; }
+				drafts[activeSessionId] = text;
 			}
-			if (list.length) { out[id] = list; }
 		}
-		persistedEvents = out;
-		saveState();
+		vscode.setState({ uiStateVersion: UI_STATE_VERSION, selectedProvider: defaultProvider, stashes, drafts });
 	}
 
-	/** Coalesces bursts of tool traffic into one write. */
-	function schedulePersistEvents() {
-		if (persistTimer === undefined) { persistTimer = setTimeout(persistEvents, 800); }
+	/** @type {ReturnType<typeof setTimeout> | undefined} */
+	let draftTimer;
+	/** Saves the draft shortly after the last keystroke. */
+	function saveDraftSoon() {
+		clearTimeout(draftTimer);
+		draftTimer = setTimeout(saveState, 500);
 	}
 
 	/**
@@ -394,24 +336,10 @@
 	 */
 	const persisted = vscode.getState();
 	if (persisted) {
-		selectedProvider = persisted.selectedProvider || '';
-		if (persisted.stashes && typeof persisted.stashes === 'object') {
-			for (const [id, text] of Object.entries(persisted.stashes).slice(-MAX_STASHES)) {
-				if (typeof text === 'string' && text) { stashes[id] = text; }
-			}
-		}
-		// Tool cards, approvals and phase headers: replayed by renderAll once the host's transcript lands.
-		if (persisted.events && typeof persisted.events === 'object') {
-			for (const [id, list] of Object.entries(persisted.events).slice(-PERSIST_SESSIONS)) {
-				if (!Array.isArray(list)) { continue; }
-				const revived = list.slice(-PERSIST_EVENTS).map(reviveEvent).filter(Boolean);
-				if (revived.length) { sessionEvents.set(id, revived); }
-			}
-			persistedEvents = persisted.events;
-		}
-		if (persisted.steered && typeof persisted.steered === 'object') {
-			for (const [id, list] of Object.entries(persisted.steered).slice(-PERSIST_SESSIONS)) {
-				if (Array.isArray(list)) { steeredTexts[id] = list.filter(t => typeof t === 'string').slice(-MAX_STEERED); }
+		selectedProvider = defaultProvider = persisted.selectedProvider || '';
+		for (const [from, to] of [[persisted.stashes, stashes], [persisted.drafts, drafts]]) {
+			for (const [id, text] of Object.entries(from && typeof from === 'object' ? from : {}).slice(-MAX_STASHES)) {
+				if (typeof text === 'string' && text) { to[id] = text; }
 			}
 		}
 		if (!persisted.uiStateVersion &&
@@ -597,6 +525,7 @@
 		plug: { stroke: 'M6 1.5v3 M10 1.5v3 M4 4.5h8v2.5a4 4 0 0 1-8 0z M8 11v3.5' },
 		bulb: { stroke: 'M6 12.5h4 M6.5 14.5h3 M8 1.5a4.5 4.5 0 0 0-2.6 8.2c.4.3.6.7.6 1.1v.2h4v-.2c0-.4.2-.8.6-1.1A4.5 4.5 0 0 0 8 1.5z' },
 		slash: { stroke: 'M1.5 3.5a1 1 0 0 1 1-1h11a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z M9.5 5l-3 6' },
+		pin: { stroke: 'M5.5 1.5h5 M6.3 1.5v5L4 9h8L9.7 6.5v-5 M8 9v5.5' },
 		book: { stroke: 'M1.5 3h4.2A2.3 2.3 0 0 1 8 5.3v8.2a1.7 1.7 0 0 0-1.7-1.7H1.5z M14.5 3h-4.2A2.3 2.3 0 0 0 8 5.3v8.2a1.7 1.7 0 0 1 1.7-1.7h4.8z' },
 		trash: { stroke: 'M2.5 4h11 M6 4V2.5h4V4 M3.8 4l.7 9.5h7l.7-9.5 M6.5 6.5v4.5 M9.5 6.5v4.5' },
 	};
@@ -805,6 +734,7 @@
 			if (m.kind) { body.parentElement?.classList.add(m.kind === 'auto' ? 'info' : m.kind); }
 			// Which transcript entry this bubble is, for "Edit and resend" (see beginPromptEdit).
 			if (body.parentElement) { body.parentElement.dataset.index = String(at); }
+			annotate(body, s, m, at);
 			// A message delivered by another chat tab's agent (send_agent_message) — carries
 			// no `kind` (it's a real, sendable turn, unlike an 'info'/'error' notice), so it
 			// is marked distinctly here instead, mirroring the `.steering` class below.
@@ -835,6 +765,97 @@
 		if (s.streaming) { startWorking(); } else { stopWorking(); }
 		renderOpenPrompts();
 		if (!keepScroll) { scrollToBottom(true); }
+	}
+
+	/** Why a reply ends where it does. */
+	const CUT_TEXT = { stopped: 'Stopped here', error: 'Cut off by an error', closed: 'Cut off when the app closed' };
+
+	/**
+	 * Adds what goes with a message besides its text: what was attached to it, why it ends early,
+	 * and the offer to continue the run that a notice says has ended.
+	 * @param {HTMLElement} body
+	 * @param {Session} s
+	 * @param {Msg} m
+	 * @param {number} at
+	 */
+	function annotate(body, s, m, at) {
+		if (m.attachments && m.attachments.length) {
+			const row = document.createElement('div');
+			row.className = 'message-attachments';
+			for (const a of m.attachments) {
+				const chip = document.createElement('span');
+				chip.className = 'context-chip';
+				chip.innerHTML = `${icon('paperclip', 12)}<span class="chip-text">${escapeHtml(a.label || 'Attachment')}</span>`;
+				row.appendChild(chip);
+			}
+			body.appendChild(row);
+		}
+		if (m.interrupted) {
+			const note = document.createElement('div');
+			note.className = 'message-cut';
+			note.textContent = CUT_TEXT[m.interrupted] || CUT_TEXT.stopped;
+			body.appendChild(note);
+		}
+		if (m.kind && body.parentElement) {
+			body.parentElement.dataset.turn = m.id || '';
+			if (at === offerAt(s)) { addNoticeActions(body.parentElement, s, m); }
+		}
+	}
+
+	/**
+	 * The notice that may offer Retry and Continue: the latest that reports how the last run ended
+	 * badly, with nothing said since. -1 while a run is going.
+	 * @param {Session} s
+	 */
+	function offerAt(s) {
+		for (let i = s.streaming ? -1 : s.messages.length - 1; i >= 0 && s.messages[i].kind; i--) {
+			if (s.messages[i].kind === 'error' || s.messages[i].action === 'continue') { return i; }
+		}
+		return -1;
+	}
+
+	/**
+	 * @param {HTMLElement} wrap
+	 * @param {Session} s
+	 * @param {Msg} m
+	 */
+	function addNoticeActions(wrap, s, m) {
+		let actions = /** @type {HTMLElement | null} */ (wrap.querySelector(':scope > .notice-actions'));
+		if (!actions) {
+			actions = document.createElement('div');
+			actions.className = 'notice-actions';
+			wrap.appendChild(actions);
+		}
+		const add = (/** @type {string} */ cls, /** @type {string} */ label, /** @type {string} */ title, /** @type {() => void} */ run) => {
+			if (actions?.querySelector('.' + cls)) { return; }
+			const button = document.createElement('button');
+			button.type = 'button';
+			button.className = cls;
+			button.textContent = label;
+			button.title = title;
+			button.addEventListener('click', run);
+			actions?.prepend(button);
+		};
+		if (m.kind === 'error' && lastUserTurn(s) >= 0) {
+			add('notice-retry', 'Retry', 'Send the last message again', () => retryLastTurn(s));
+		}
+		if (m.action === 'continue') {
+			add('notice-continue', 'Continue', 'Carry on from where the run ended', () => continueRun(s));
+		}
+	}
+
+	/** Shows the offers of a run that has just ended, on the notice it left. @param {Session} s */
+	function offerAfterRun(s) {
+		const at = offerAt(s);
+		const m = at >= 0 ? s.messages[at] : undefined;
+		const wrap = m && m.id ? /** @type {HTMLElement | null} */ (els.messages.querySelector(`[data-turn="${CSS.escape(m.id)}"]`)) : null;
+		if (m && wrap) { addNoticeActions(wrap, s, m); keepWorkingLast(); }
+	}
+
+	/** Carries on with the task whose run was cut short. @param {Session} s */
+	function continueRun(s) {
+		if (s.streaming) { return; }
+		sendText('Continue where you left off.', { mode: s.mode, detached: true }, s);
 	}
 
 	/**
@@ -1109,22 +1130,15 @@
 		roleEl.textContent = 'Assistant';
 		const body = document.createElement('div');
 		body.className = 'body';
-		body.textContent = m.content;
+		body.textContent = 'Warning: ' + m.content;
 		body.dataset.raw = m.content;
 		wrap.append(roleEl, body);
-		const retryAt = lastUserTurn(s);
+		wrap.dataset.turn = m.id || '';
 		const wantsKey = /api key|sign in|signed in|credential|no key|provider key|unauthori[sz]ed|40[13]/i.test(m.content);
-		if ((at === s.messages.length - 1 && retryAt >= 0 && !s.streaming) || wantsKey) {
-			const actions = document.createElement('div');
+		if (at === offerAt(s)) { addNoticeActions(wrap, s, m); }
+		if (wantsKey) {
+			const actions = wrap.querySelector(':scope > .notice-actions') || document.createElement('div');
 			actions.className = 'notice-actions';
-			if (at === s.messages.length - 1 && retryAt >= 0 && !s.streaming) {
-				const retry = document.createElement('button');
-				retry.type = 'button';
-				retry.className = 'notice-retry';
-				retry.textContent = 'Retry';
-				retry.addEventListener('click', () => retryLastTurn(s));
-				actions.appendChild(retry);
-			}
 			if (wantsKey) {
 				const settings = document.createElement('button');
 				settings.type = 'button';
@@ -1147,23 +1161,25 @@
 	function lastUserTurn(s) {
 		for (let i = s.messages.length - 1; i >= 0; i--) {
 			const m = s.messages[i];
-			if (m.role === 'user' && !m.kind && !m.fromAgentSession) { return i; }
+			if (m.role === 'user' && !m.kind && !m.fromAgentSession && !m.steering) { return i; }
 		}
 		return -1;
 	}
 
 	/**
-	 * Sends the last user turn again (an error ended the run). Goes through `sendText`, cutting
-	 * the failed attempt out of the transcript first when the host allows editing that turn.
-	 * Attached images are not re-sent.
+	 * Sends the last user turn again (an error ended the run), with what was attached to it. The
+	 * failed attempt is cut out of the transcript first when the host allows editing that turn.
 	 * @param {Session} s
 	 */
 	function retryLastTurn(s) {
 		const at = lastUserTurn(s);
 		if (at < 0 || s.streaming) { return; }
-		const text = s.messages[at].content;
+		const m = s.messages[at];
 		els.messages.querySelectorAll('.notice-actions').forEach(n => n.remove());
-		sendText(text, s.id === activeSessionId && canEditPrompt(at) ? { editIndex: at } : undefined, s);
+		sendText(m.content, {
+			detached: true, images: m.images, keptLabels: m.attachments,
+			editTurnId: s.id === activeSessionId && canEditPrompt(at) ? m.id : undefined,
+		}, s);
 	}
 
 	/**
@@ -1472,23 +1488,28 @@
 
 	/**
 	 * Records an info/error notice in a session's transcript (marked `kind` so it is
-	 * never sent back to the model) and renders it when that session is on screen.
+	 * never sent back to the model) and renders it when that session is on screen. `from` is the
+	 * host's message when the notice came from there: its transcript holds the same entry.
+	 * @param {Session | null | undefined} s
+	 * @param {string} text
+	 * @param {boolean} isError
+	 * @param {{ turnId?: string, action?: 'continue' }} [from]
 	 */
-	function addNotice(s, text, isError) {
+	function addNotice(s, text, isError, from = {}) {
 		if (!s) { return; }
 		// A turn still streaming is part of the transcript before the notice, or the two swap
 		// places the next time the transcript is rebuilt.
 		if (s.pending !== null) { commitPending(s); }
-		const content = (isError ? 'Warning: ' : '') + text;
 		/** @type {Msg} */
-		const note = { role: 'assistant', content, kind: isError ? 'error' : 'info' };
+		const note = { id: from.turnId || newTurnId(), role: 'assistant', content: text, kind: isError ? 'error' : 'info', action: from.action };
 		s.messages.push(note);
 		if (s.id === activeSessionId) {
 			if (isError) {
 				appendNoticeEl(s, note, s.messages.length - 1);
 			} else {
-				const body = appendMessageEl('assistant', content);
+				const body = appendMessageEl('assistant', text);
 				body.parentElement?.classList.add('info');
+				annotate(body, s, note, s.messages.length - 1);
 			}
 			scrollToBottom();
 		}
@@ -1836,6 +1857,23 @@
 		updateModeAvailability();
 	}
 
+	/** Shows the provider and model of the visible chat: its own, or for a new chat what was picked last. */
+	function applyPicker() {
+		const known = id => id === AUTO_PROVIDER || providers.some(p => p.id === id);
+		const own = cur()?.provider;
+		selectedProvider = own && known(own) ? own : known(defaultProvider) ? defaultProvider : (providers[0] && providers[0].id) || '';
+		renderProviderSelect();
+	}
+
+	/** Records what the picker shows as this chat's own choice, so coming back to it finds the same model. */
+	function setChatModel() {
+		const s = cur();
+		if (!s) { return; }
+		s.provider = selectedProvider;
+		s.model = isAuto() ? '' : els.modelSelect.value;
+		vscode.postMessage({ type: 'setSessionModel', sessionId: s.id, provider: s.provider, model: s.model });
+	}
+
 	/** Short, readable model name for the toolbar summary (drops any path prefix). */
 	function shortModel(model) {
 		if (!model) { return '—'; }
@@ -1889,6 +1927,9 @@
 	function renderModelSelect() {
 		const p = currentProvider();
 		if (!p) { return; }
+		const chat = cur();
+		// The model this chat runs on, or for one that has not picked any, the provider's own setting.
+		const model = (chat && chat.provider === p.id && chat.model) || p.model;
 		const live = fetchedModels[p.id] || [];
 		// Once a live list has been fetched it is authoritative: show it (plus the
 		// configured model) instead of mixing in possibly-stale suggested ids. The
@@ -1897,10 +1938,10 @@
 		const seen = new Set();
 		const add = e => { if (e && e.id && !seen.has(e.id)) { seen.add(e.id); entries.push(e); } };
 		if (live.length) {
-			if (p.model) { add(live.find(e => e.id === p.model) || { id: p.model }); }
+			if (model) { add(live.find(e => e.id === model) || { id: model }); }
 			for (const e of live) { add(e); }
 		} else {
-			if (p.model) { add({ id: p.model }); }
+			if (model) { add({ id: model }); }
 			for (const m of p.suggestedModels || []) { add({ id: m }); }
 		}
 		clearOptions(els.modelSelect);
@@ -1913,7 +1954,7 @@
 				+ (e.free ? '  · free' : '');
 			els.modelSelect.appendChild(opt);
 		}
-		els.modelSelect.value = p.model;
+		els.modelSelect.value = model;
 		els.modelSelect.title = modelErrors[p.id]
 			? `Couldn't load ${p.label}'s models (${modelErrors[p.id]}) — showing suggested models`
 			: live.length
@@ -1953,6 +1994,7 @@
 		if (alt) {
 			els.modelSelect.value = alt;
 			vscode.postMessage({ type: 'setModel', provider: selectedProvider, model: alt });
+			setChatModel();
 			showNotice(`"${model}" can't run Agent mode (no tool calling) — switched the model to "${alt}".`, false);
 		} else {
 			showNotice(`No listed ${p.label} model reports tool-calling support, so Agent runs may fail. Try another provider (e.g. NVIDIA or OpenRouter) or type a tool-capable model id.`, true);
@@ -2914,37 +2956,126 @@
 
 	function openHistoryPanel() {
 		els.settingsPanel.classList.add('hidden');
+		els.historySearch.value = '';
+		historyMatches = new Map();
+		renamingHistory = '';
 		els.historyPanel.classList.remove('hidden');
 		renderHistoryPanel();
-		els.closeHistory?.focus();
+		(history.length ? els.historySearch : els.closeHistory)?.focus();
+	}
+
+	/** Chats whose text mentions the search, by id, with the words around it. @type {Map<string, string>} */
+	let historyMatches = new Map();
+	let historySearchTimer = 0;
+	/** The chat whose title is being edited. */
+	let renamingHistory = '';
+
+	/** Narrows the list as the search is typed: titles at once, what was said once the host has looked. */
+	function searchHistory() {
+		historyMatches = new Map();
+		renderHistoryPanel();
+		clearTimeout(historySearchTimer);
+		const query = els.historySearch.value.trim();
+		if (query.length < 2) { return; }
+		historySearchTimer = window.setTimeout(() => vscode.postMessage({ type: 'searchHistory', query }), 200);
 	}
 
 	function renderHistoryPanel() {
 		els.historyList.innerHTML = '';
+		els.historySearch.classList.toggle('hidden', !history.length);
 		if (!history.length) {
 			els.historyList.appendChild(emptyCard('history', 'No saved chats yet', 'Close a chat tab and its conversation lands here, ready to reopen.'));
 			return;
 		}
-		for (const h of history) {
-			const count = h.messages.filter(m => !m.kind).length;
-			const row = document.createElement('div');
-			row.className = 'history-row';
-			row.title = 'Reopen this conversation';
-			row.innerHTML = `
-				<div class="history-info">
-					<strong>${escapeHtml(h.title || 'Untitled chat')}</strong>
-					<div class="history-meta">${escapeHtml(relTime(h.savedAt))} · ${count} message${count === 1 ? '' : 's'}</div>
-				</div>
-				<button class="history-delete" title="Delete this conversation permanently" aria-label="Delete conversation">${icon('trash')}</button>`;
-			row.addEventListener('click', () => restoreChat(h.id));
-			row.querySelector('.history-delete')?.addEventListener('click', (e) => {
-				e.stopPropagation();
-				history = history.filter(x => x.id !== h.id);
-				deleteHistory(h.id);
-				renderHistoryPanel();
-			});
-			els.historyList.appendChild(row);
+		const query = els.historySearch.value.trim().toLowerCase();
+		const shown = history.filter(h => !query || (h.title || '').toLowerCase().includes(query) || historyMatches.has(h.id));
+		if (!shown.length) {
+			const none = document.createElement('p');
+			none.className = 'hint';
+			none.textContent = 'No chat matches that.';
+			els.historyList.appendChild(none);
+			return;
 		}
+		for (const h of [...shown.filter(x => x.pinned), ...shown.filter(x => !x.pinned)]) {
+			els.historyList.appendChild(historyRow(h, query));
+		}
+	}
+
+	/**
+	 * One closed chat: a click opens it; pin, rename and delete show on hover or focus.
+	 * @param {{id:string,title:string,count:number,savedAt:number,pinned:boolean}} h
+	 * @param {string} query
+	 */
+	function historyRow(h, query) {
+		const title = h.title || 'Untitled chat';
+		const row = document.createElement('div');
+		row.className = 'history-row' + (h.pinned ? ' pinned' : '');
+		if (renamingHistory === h.id) {
+			const input = document.createElement('input');
+			input.className = 'history-rename';
+			input.value = title;
+			input.maxLength = 120;
+			input.setAttribute('aria-label', 'Chat title');
+			const finish = (/** @type {boolean} */ save) => {
+				if (renamingHistory !== h.id) { return; }
+				renamingHistory = '';
+				const next = input.value.trim();
+				if (save && next && next !== title) {
+					h.title = next;
+					vscode.postMessage({ type: 'renameHistory', historyId: h.id, title: next });
+				}
+				renderHistoryPanel();
+			};
+			input.addEventListener('keydown', e => {
+				if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+				else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
+			});
+			input.addEventListener('blur', () => finish(true));
+			row.appendChild(input);
+			setTimeout(() => { input.focus(); input.select(); });
+			return row;
+		}
+		const open = document.createElement('button');
+		open.type = 'button';
+		open.className = 'history-info';
+		open.title = 'Reopen this conversation';
+		const name = document.createElement('strong');
+		name.textContent = title;
+		const meta = document.createElement('span');
+		meta.className = 'history-meta';
+		meta.textContent = `${h.pinned ? 'Pinned · ' : ''}${relTime(h.savedAt)} · ${h.count} message${h.count === 1 ? '' : 's'}`;
+		open.append(name, meta);
+		const snippet = query && historyMatches.get(h.id);
+		if (snippet) {
+			const words = document.createElement('span');
+			words.className = 'history-snippet';
+			words.textContent = snippet;
+			open.appendChild(words);
+		}
+		open.addEventListener('click', () => restoreChat(h.id));
+		row.appendChild(open);
+		const act = (/** @type {string} */ cls, /** @type {string} */ label, /** @type {string} */ svg, /** @type {() => void} */ run) => {
+			const button = document.createElement('button');
+			button.type = 'button';
+			button.className = 'history-action ' + cls;
+			button.title = label;
+			button.setAttribute('aria-label', `${label}: ${title}`);
+			button.innerHTML = svg;
+			button.addEventListener('click', run);
+			row.appendChild(button);
+		};
+		act('history-pin', h.pinned ? 'Unpin' : 'Pin', icon('pin'), () => {
+			h.pinned = !h.pinned;
+			vscode.postMessage({ type: 'pinHistory', historyId: h.id, pinned: h.pinned });
+			renderHistoryPanel();
+		});
+		act('history-edit', 'Rename', icon('pencil'), () => { renamingHistory = h.id; renderHistoryPanel(); });
+		act('history-delete', 'Delete permanently', icon('trash'), () => {
+			history = history.filter(x => x.id !== h.id);
+			deleteHistory(h.id);
+			renderHistoryPanel();
+		});
+		return row;
 	}
 
 	// ---- Modes ------------------------------------------------------------------
@@ -3120,33 +3251,51 @@
 	}
 
 	/**
-	 * Adds a follow-up to a session's queue, with the files it mentions that it should carry
+	 * Adds a follow-up to a session's queue, with the files, images and text it should carry
 	 * (kept in step with `queue`; the host only stores the text, so they are local).
 	 * @param {Session} s
 	 * @param {string} text
-	 * @param {string[]} mentions
+	 * @param {Extras} extras
 	 */
-	function pushQueue(s, text, mentions) {
-		const marks = s.queueMentions || (s.queueMentions = []);
-		while (marks.length < s.queue.length) { marks.push([]); }
-		marks.length = s.queue.length;
+	function pushQueue(s, text, extras) {
+		const carried = s.queueExtras || (s.queueExtras = []);
+		while (carried.length < s.queue.length) { carried.push({}); }
+		carried.length = s.queue.length;
 		s.queue.push(text);
-		marks.push(mentions);
+		carried.push(extras);
 		persistQueue(s);
 	}
 
 	/**
 	 * Sends the next queued follow-up if the tab is idle and Stop has not paused the queue.
 	 * @param {Session} s
+	 * @param {boolean} [asked] the user asked for it, so it is an ordinary send and not the drain
+	 *   that every connected device tries when a run ends
 	 */
-	function drainQueue(s) {
+	function drainQueue(s, asked = false) {
 		if (!s.queue.length || s.queuePaused || s.streaming) { return; }
 		const next = /** @type {string} */ (s.queue.shift());
-		const marks = s.queueMentions && s.queueMentions.length === s.queue.length + 1 ? s.queueMentions.shift() : undefined;
-		if (s.queueMentions && !marks) { s.queueMentions = []; }
+		const extras = (s.queueExtras && s.queueExtras.length === s.queue.length + 1 ? s.queueExtras.shift() : undefined) || {};
 		persistQueue(s);
 		if (s.id === activeSessionId) { renderQueueChips(); }
-		sendText(next, s.runMode && s.runMode !== 'edit' ? { mode: s.runMode, fromQueue: true, mentions: marks } : { fromQueue: true, mentions: marks }, s);
+		if (slashCommand(next)) { postSlash(s, next, extras, !asked); return; }
+		sendText(next, { ...extras, detached: true, fromQueue: !asked, mode: s.runMode && s.runMode !== 'edit' ? s.runMode : undefined }, s);
+	}
+
+	/** Takes what is attached to the composer, leaving it empty. @param {string} text @returns {Extras} */
+	function takeExtras(text) {
+		/** @type {Extras} */
+		const extras = {};
+		const mentions = collectMentions(text);
+		if (mentions && mentions.length) { extras.mentions = mentions; }
+		if (pendingImages.length) { extras.images = pendingImages; }
+		if (currentContext) { extras.context = currentContext; }
+		mentionPaths.clear();
+		pendingImages = [];
+		currentContext = null;
+		renderImageChips();
+		renderContext();
+		return extras;
 	}
 
 	/** Stops the visible tab's run; queued follow-ups wait until the user resumes or clears them. */
@@ -3179,7 +3328,7 @@
 			resume.addEventListener('click', () => {
 				s.queuePaused = false;
 				renderQueueChips();
-				drainQueue(s);
+				drainQueue(s, true);
 			});
 			const clear = document.createElement('button');
 			clear.type = 'button';
@@ -3187,7 +3336,7 @@
 			clear.textContent = 'Clear';
 			clear.addEventListener('click', () => {
 				s.queue.length = 0;
-				s.queueMentions = [];
+				s.queueExtras = [];
 				s.queuePaused = false;
 				renderQueueChips();
 				persistQueue(s);
@@ -3198,13 +3347,15 @@
 		s.queue.forEach((text, index) => {
 			const chip = document.createElement('span');
 			chip.className = 'queue-chip';
-			chip.title = text;
-			chip.innerHTML = `${icon('clock', 12)}<span class="chip-text">${escapeHtml(text)}</span>`
+			const extras = s.queueExtras && s.queueExtras.length === s.queue.length ? s.queueExtras[index] : undefined;
+			const carries = !!extras && !!(extras.context || extras.images?.length);
+			chip.title = text + (carries ? ' (with its attachment)' : '');
+			chip.innerHTML = `${icon(carries ? 'paperclip' : 'clock', 12)}<span class="chip-text">${escapeHtml(text || 'Image')}</span>`
 				+ `<button type="button" class="chip-remove" title="Remove from queue" aria-label="Remove queued message">${icon('close', 10)}</button>`;
 			chip.querySelector('button')?.addEventListener('click', () => {
 				s.queue.splice(index, 1);
 				persistQueue(s);
-				s.queueMentions?.splice(index, 1);
+				s.queueExtras?.splice(index, 1);
 				if (!s.queue.length) { s.queuePaused = false; }
 				renderQueueChips();
 			});
@@ -3214,12 +3365,12 @@
 
 	/** Injects a steering message into the session's live agent run. */
 	function steer(s, text) {
-		s.messages.push({ role: 'user', content: text, steering: true });
-		(steeredTexts[s.id] ||= []).push(text);
-		if (steeredTexts[s.id].length > MAX_STEERED) { steeredTexts[s.id].splice(0, steeredTexts[s.id].length - MAX_STEERED); }
+		const turnId = newTurnId();
+		s.messages.push({ id: turnId, role: 'user', content: text, steering: true, unconfirmed: true });
 		if (s.id === activeSessionId) {
 			const body = appendMessageEl('user', text);
 			body.parentElement?.classList.add('steering');
+			if (body.parentElement) { body.parentElement.dataset.turn = turnId; }
 			addBadge(body.parentElement, 'Steering');
 			scrollToBottom(true);
 		}
@@ -3231,28 +3382,15 @@
 		// message. Without it a correction typed as one run finished was delivered to
 		// whichever run started next in this tab — the user watched their instruction be
 		// applied to the wrong task.
-		vscode.postMessage({ type: 'steer', sessionId: s.id, runId: s.runId, text });
+		vscode.postMessage({ type: 'steer', sessionId: s.id, runId: s.runId, turnId, text });
 	}
 
-	/**
-	 * The host owns the transcript and does not carry `steering`, so a transcript it sends
-	 * would drop the badge. Re-flags user turns whose text was sent as steering from here,
-	 * newest first (a steering message follows the turn that started the run).
-	 * @param {Session} s
-	 */
-	function restoreSteering(s) {
-		const texts = steeredTexts[s.id];
-		if (!texts || !texts.length) { return; }
-		const left = new Map();
-		for (const t of texts) { left.set(t, (left.get(t) || 0) + 1); }
-		for (let i = s.messages.length - 1; i >= 0 && left.size; i--) {
-			const m = s.messages[i];
-			if (m.role !== 'user' || m.kind) { continue; }
-			const n = left.get(m.content);
-			if (!n) { continue; }
-			m.steering = true;
-			if (n > 1) { left.set(m.content, n - 1); } else { left.delete(m.content); }
-		}
+	/** Takes a turn that was only shown here out of the transcript again. @param {Session} s @param {string} turnId */
+	function dropTurn(s, turnId) {
+		const at = turnId ? s.messages.findIndex(m => m.id === turnId) : -1;
+		if (at < 0) { return; }
+		s.messages.splice(at, 1);
+		if (s.id === activeSessionId) { els.messages.querySelector(`[data-turn="${CSS.escape(turnId)}"]`)?.remove(); }
 	}
 
 	/**
@@ -3261,34 +3399,18 @@
 	 * transcript and the DOM first — leaving it would send the model an instruction it was
 	 * never given an answer to, and show the user a message that was silently ignored.
 	 */
-	function undoSteer(s, text) {
-		const kept = steeredTexts[s.id];
-		const at = kept ? kept.lastIndexOf(text) : -1;
-		if (at >= 0) { kept.splice(at, 1); }
-		for (let i = s.messages.length - 1; i >= 0; i--) {
-			const m = s.messages[i];
-			if (m.role === 'user' && m.content === text) {
-				s.messages.splice(i, 1);
-				break;
-			}
-		}
-		if (s.id === activeSessionId) {
-			// The last steering bubble is the one just posted; ids would be a bigger change
-			// to the transcript model than this narrow case is worth.
-			const steering = els.messages.querySelectorAll('.message.steering');
-			steering[steering.length - 1]?.remove();
-		}
+	function undoSteer(s, text, turnId) {
+		dropTurn(s, turnId);
 		// The bounce can arrive after the run already ended, and the queue is only drained
 		// by the 'done' that has then been and gone — so send it straight away instead of
 		// leaving it as a chip the user has to notice. Same mode the drain would have used.
 		if (s.streaming) {
-			pushQueue(s, text, []);
+			pushQueue(s, text, {});
 			if (s.id === activeSessionId) { renderQueueChips(); }
-			persistQueue(s);
 			return;
 		}
 		saveState();
-		sendText(text, s.runMode && s.runMode !== 'edit' ? { mode: s.runMode } : undefined, s);
+		sendText(text, { detached: true, mode: s.runMode && s.runMode !== 'edit' ? s.runMode : undefined }, s);
 	}
 
 	// ---- Working indicator ------------------------------------------------------
@@ -3670,49 +3792,64 @@
 		saveState();
 	}
 
-	function sendText(text, opts, target) {
+	/**
+	 * Sends a message in `target` (the visible chat by default).
+	 *
+	 * What is attached to the composer goes with a message typed there and nothing else: a queued
+	 * follow-up, a retry or a returned correction is `detached` and brings its own, whatever the
+	 * user has staged meanwhile, in this chat or another.
+	 * @param {string} text
+	 * @param {Extras & { mode?: string, detached?: boolean, fromQueue?: boolean, inline?: boolean, fromEditor?: boolean, editTurnId?: string, keptLabels?: {label:string}[] }} [opts]
+	 * @param {Session} [target]
+	 */
+	function sendText(text, opts = {}, target) {
 		const s = target || cur();
-		if (!s || (!text && !pendingImages.length) || s.streaming) { return; }
+		if (!s || s.streaming) { return; }
+		const isActiveSend = s.id === activeSessionId;
+		const extras = isActiveSend && !opts.detached ? takeExtras(text) : { mentions: opts.mentions, images: opts.images, context: opts.context };
+		const images = extras.images && extras.images.length ? extras.images.slice() : undefined;
+		// What an edited or retried prompt already had: the host still holds it and adds it again.
+		const kept = opts.keptLabels && opts.keptLabels.length ? opts.keptLabels : extras.context && extras.context.keep ? [{ label: extras.context.label }] : [];
+		const context = extras.context && !extras.context.keep ? { label: extras.context.label, content: extras.context.content } : undefined;
+		if (!text && !images) { return; }
 		// Inline code actions run in the internal 'edit' mode without changing the
 		// session's own mode — they pass it as an override instead.
-		const sendMode = (opts && opts.mode) || s.mode || 'ask';
-		// `pendingImages`/`currentContext` are both singleton "what's attached to the composer
-		// right now" state, not per-session — this function isn't always called for the *active*
-		// tab (`undoSteer`'s resend and the `done` handler's queue drain below both pass a
-		// `target` that can be a background session finishing while the user is looking at, and
-		// attaching an image or context to, a different one entirely). Taking them
-		// unconditionally used to mean a background tab's resend could silently staple whatever
-		// the user had staged for their *current* composer onto an unrelated chat, and then
-		// clear it out from under them.
-		const isActiveSend = s.id === activeSessionId;
+		const sendMode = opts.mode || s.mode || 'ask';
 		// A manual send ends a Stop-paused queue; a queue drain is not manual.
-		if (!(opts && opts.fromQueue)) { s.queuePaused = false; }
+		if (!opts.fromQueue) { s.queuePaused = false; }
 		// The new run supersedes the last run's Undo and any Retry on an old error.
 		s.undo = undefined;
 		if (isActiveSend) {
 			els.messages.querySelector('.undo-bar')?.remove();
 			els.messages.querySelectorAll('.notice-actions').forEach(n => n.remove());
 		}
-		const images = (isActiveSend && pendingImages.length) ? pendingImages.slice() : undefined;
 		// "Edit and resend": the chat is cut back to just before the prompt being replaced.
-		// The host does the same to its own copy before it appends this turn (`editIndex`).
-		const editIndex = opts && typeof opts.editIndex === 'number' ? opts.editIndex : undefined;
-		if (editIndex !== undefined) {
-			s.messages.length = editIndex;
-			const recorded = sessionEvents.get(s.id);
-			if (recorded) { sessionEvents.set(s.id, recorded.filter(e => e.at < editIndex)); }
+		// The host does the same to its own copy, or refuses and sends the whole transcript back.
+		const cutAt = opts.editTurnId ? s.messages.findIndex(m => m.id === opts.editTurnId) : -1;
+		if (cutAt >= 0) {
+			s.messages.length = cutAt;
+			sessionEvents.set(s.id, (sessionEvents.get(s.id) || []).filter(e => e.at <= cutAt));
 			if (isActiveSend) { renderAll(); }
 		}
-		s.messages.push({ role: 'user', content: text, images });
+		const labels = [...kept, ...(context ? [{ label: context.label }] : [])];
+		/** @type {Msg} */
+		const turn = { id: newTurnId(), role: 'user', content: text, images, attachments: labels.length ? labels : undefined, unconfirmed: true };
+		s.messages.push(turn);
+		s.lastSent = { turnId: turn.id || '', extras };
 		if (!s.title && text) {
 			s.title = text.length > 28 ? text.slice(0, 27) + '…' : text;
 		}
 		if (isActiveSend) {
-			const sent = appendMessageEl('user', text, images).parentElement;
+			const body = appendMessageEl('user', text, images);
 			// Its place in the transcript, so this bubble can be edited and resent as well.
-			if (sent) { sent.dataset.index = String(s.messages.length - 1); }
-			pendingImages = [];
-			renderImageChips();
+			if (body.parentElement) {
+				body.parentElement.dataset.index = String(s.messages.length - 1);
+				body.parentElement.dataset.turn = turn.id || '';
+			}
+			annotate(body, s, turn, s.messages.length - 1);
+			// The chat keeps running on what the picker showed when it was sent.
+			s.provider = selectedProvider;
+			s.model = isAuto() ? '' : els.modelSelect.value;
 		}
 		// Remember how this run was started so mid-run input knows whether to steer or
 		// queue. Agent runs steer, everything else queues — Auto included, since its
@@ -3722,10 +3859,11 @@
 		// message) for a turn it answers without an agent loop. Reset per run, or one
 		// downgraded turn would leave the tab unable to steer every run after it.
 		s.steerable = true;
+		const provider = s.provider || selectedProvider;
 
 		// In Auto mode the per-phase header creates its own bubble; otherwise pre-create one
 		// for non-agent streaming. (openStream only touches the DOM for the visible tab.)
-		if (sendMode !== 'agent' && !isAuto()) {
+		if (sendMode !== 'agent' && provider !== AUTO_PROVIDER) {
 			openStream(s);
 		} else if (s.id === activeSessionId) {
 			// Agent and Auto open their own bubbles later (per step / per phase), so the
@@ -3740,28 +3878,29 @@
 		// Stamped on every message the host posts back, so a superseded run's stragglers
 		// can be ignored instead of ending the run that replaced it.
 		s.runId = newRunId();
-		// `text`/`images` are the new turn itself — the host appends it to the session store
-		// before reading history back out, since `send` no longer carries the whole
+		// `text`/`images`/`context` are the new turn itself — the host appends it to the session
+		// store before reading history back out, since `send` no longer carries the whole
 		// conversation. Must match what was just pushed into `s.messages` above.
 		// `fromQueue` marks a queue drain: a paired phone drains the same queue on the same
 		// `done`, and the host accepts only the first drain per finished run (see handleSend).
 		vscode.postMessage({
 			type: 'send',
-			editIndex,
+			turnId: turn.id,
+			editTurnId: opts.editTurnId,
+			keepAttachments: opts.editTurnId ? kept.length > 0 : undefined,
 			sessionId: s.id,
 			runId: s.runId,
 			mode: sendMode,
-			provider: selectedProvider,
-			model: els.modelSelect.value,
-			context: (isActiveSend && currentContext) || undefined,
-			inline: !!(opts && opts.inline),
-			fromEditor: !!(opts && opts.fromEditor),
-			fromQueue: !!(opts && opts.fromQueue),
+			provider,
+			model: provider === AUTO_PROVIDER ? '' : s.model || els.modelSelect.value,
+			context,
+			inline: !!opts.inline,
+			fromEditor: !!opts.fromEditor,
+			fromQueue: !!opts.fromQueue,
 			text: text,
 			images: images,
-			mentions: opts && opts.mentions ? opts.mentions : (isActiveSend ? collectMentions(text) : undefined),
+			mentions: extras.mentions,
 		});
-		if (isActiveSend) { mentionPaths.clear(); }
 	}
 
 	function send() {
@@ -3771,10 +3910,15 @@
 		if (!s) { return; }
 		const text = els.input.value.trim();
 		if (!text && !pendingImages.length) { return; }
-		if (text.startsWith('/') && handleSlash(text)) { els.input.value = ''; autoSize(); return; }
+		const slash = slashCommand(text);
+		// A command that would start a run waits for the one that is going; every other one acts now.
+		const waits = !!slash && (slash.run === 'always' || (slash.run === 'text' && !!slash.rest));
+		if (slash && !(s.streaming && waits)) {
+			handleSlash(s, text, slash);
+			return;
+		}
 		if (s.streaming) {
 			// Mid-run input: steer a live agent run, queue for anything else.
-			if (!text) { return; }
 			if (pendingEdit) {
 				// A run started (a queued follow-up, another client) while an earlier prompt
 				// was being rewritten. Steering with that text would not be what was meant.
@@ -3782,34 +3926,90 @@
 				showNotice('Editing was cancelled because a run is in progress. Your text is still in the box.', true);
 				return;
 			}
-			// Steering has no way to carry file mentions (the host reads them on a normal send),
-			// so a message that mentions files is queued instead and keeps them.
-			const mentions = collectMentions(text);
-			if (s.runMode === 'agent' && s.steerable !== false && !mentions.length) {
+			// Steering carries only words, so a message with files or images waits its turn and keeps them.
+			const extras = takeExtras(text);
+			const plain = !slash && !extras.mentions && !extras.images && !extras.context;
+			if (s.runMode === 'agent' && s.steerable !== false && plain) {
 				steer(s, text);
 			} else {
-				pushQueue(s, text, mentions);
+				pushQueue(s, text, extras);
 				renderQueueChips();
-				persistQueue(s);
 			}
-			mentionPaths.clear();
-			els.input.value = ''; autoSize();
+			clearInput();
 			return;
 		}
 		if (pendingImages.length && !isAuto() && !modelSupportsVision(currentProvider(), els.modelSelect.value)) {
 			showNotice(`The model "${els.modelSelect.value}" doesn't support image input. Remove the attachment or pick a vision-capable model.`, true);
 			return;
 		}
-		els.input.value = ''; autoSize();
-		const editing = pendingEdit && pendingEdit.sessionId === s.id ? pendingEdit.index : undefined;
-		endPromptEdit();
-		sendText(text, editing !== undefined ? { editIndex: editing } : undefined);
+		clearInput();
+		const editing = pendingEdit && pendingEdit.sessionId === s.id ? pendingEdit.turnId : undefined;
+		pendingEdit = null;
+		renderEditChip();
+		sendText(text, { editTurnId: editing });
+	}
+
+	/** Empties the box, and with it the draft kept for this chat. */
+	function clearInput() {
+		els.input.value = '';
+		autoSize();
+		saveState();
+	}
+
+	/**
+	 * Puts a message that could not be sent back in the chat's composer. Whatever has been typed
+	 * there since stays, below it.
+	 * @param {Session} s
+	 * @param {string} text
+	 * @param {Extras} [extras]
+	 */
+	function giveBack(s, text, extras = {}) {
+		if (s.id !== activeSessionId) {
+			const parked = composers.get(s.id) || emptyComposer();
+			composers.set(s.id, { ...parked, text: parked.text ? `${text}\n\n${parked.text}` : text, images: extras.images || parked.images, context: extras.context || parked.context });
+			return;
+		}
+		els.input.value = els.input.value.trim() ? `${text}\n\n${els.input.value}` : text;
+		if (extras.images && !pendingImages.length) { pendingImages = extras.images; renderImageChips(); }
+		if (extras.context && !currentContext) { currentContext = extras.context; renderContext(); }
+		autoSize();
+		saveState();
+	}
+
+	// Each chat has its own composer: text, attachments and an edit in progress stay with the chat
+	// they were typed in. This holds those of the chats that are not on screen.
+	/** @typedef {{ text: string, images: {mimeType:string,data:string}[], context: Attached | null, mentions: string[], edit: { sessionId: string, turnId: string } | null }} ComposerState */
+	/** @type {Map<string, ComposerState>} */
+	const composers = new Map();
+	/** @returns {ComposerState} */
+	function emptyComposer() { return { text: '', images: [], context: null, mentions: [], edit: null }; }
+
+	/** Swaps the composer over from one chat to another. @param {string} from @param {string} to */
+	function swapComposer(from, to) {
+		// Before the first chat is known the box may already have been typed in; that text belongs to it.
+		const typed = els.input.value;
+		if (from) {
+			composers.set(from, { text: typed, images: pendingImages, context: currentContext, mentions: [...mentionPaths], edit: pendingEdit });
+		}
+		const next = composers.get(to) || { ...emptyComposer(), text: drafts[to] || '' };
+		composers.delete(to);
+		els.input.value = !from && typed ? typed : next.text;
+		pendingImages = next.images;
+		currentContext = next.context;
+		pendingEdit = next.edit;
+		mentionPaths.clear();
+		for (const file of next.mentions) { mentionPaths.add(file); }
+		hideMentionMenu();
+		hideSlashMenu();
+		renderImageChips();
+		renderContext();
+		autoSize();
 	}
 
 	/**
 	 * The earlier prompt the composer is rewriting, if any: sending replaces that prompt and
 	 * everything after it. Cleared by sending, by Escape, or by leaving the chat.
-	 * @type {{ sessionId: string, index: number } | null}
+	 * @type {{ sessionId: string, turnId: string } | null}
 	 */
 	let pendingEdit = null;
 
@@ -3823,10 +4023,11 @@
 	function canEditPrompt(index) {
 		const s = cur();
 		const m = s && s.messages[index];
-		if (!s || !m || s.streaming || m.role !== 'user' || m.kind || m.fromAgentSession || m.fromEditor) { return false; }
+		if (!s || !m || s.streaming || m.role !== 'user' || !m.id || m.kind || m.steering || m.fromAgentSession || m.fromEditor) { return false; }
 		if (engineConfig.running === 'claude-code') { return false; }
-		const realBefore = s.messages.slice(0, index).filter(x => !x.kind && !(x.role === 'assistant' && x.content === '')).length;
-		return realBefore >= (s.compactedUpTo || 0);
+		if (s.compactedBefore === undefined) { return true; }
+		const first = s.messages.findIndex(x => x.id === s.compactedBefore);
+		return first >= 0 && index >= first;
 	}
 
 	/**
@@ -3837,8 +4038,15 @@
 	function beginPromptEdit(index) {
 		const s = cur();
 		if (!s || !canEditPrompt(index)) { return; }
-		pendingEdit = { sessionId: s.id, index };
-		els.input.value = s.messages[index].content;
+		const m = s.messages[index];
+		pendingEdit = { sessionId: s.id, turnId: m.id || '' };
+		els.input.value = m.content;
+		// What was attached to it goes along, unless it is removed here.
+		if (m.images && m.images.length) { pendingImages = m.images.slice(); renderImageChips(); }
+		if (m.attachments && m.attachments.length) {
+			currentContext = { label: m.attachments.map(a => a.label).join(', '), content: '', keep: true };
+			renderContext();
+		}
 		autoSize();
 		els.input.focus();
 		renderEditChip();
@@ -3848,6 +4056,7 @@
 	function endPromptEdit() {
 		if (!pendingEdit) { return; }
 		pendingEdit = null;
+		if (currentContext && currentContext.keep) { currentContext = null; renderContext(); }
 		renderEditChip();
 	}
 
@@ -3975,7 +4184,7 @@
 		mentionStart = at.start;
 		clearTimeout(mentionTimer);
 		const id = ++mentionRequestId;
-		mentionTimer = window.setTimeout(() => vscode.postMessage({ type: 'mentionSearch', mentionQuery: at.query, mentionRequest: id }), 60);
+		mentionTimer = window.setTimeout(() => vscode.postMessage({ type: 'mentionSearch', sessionId: activeSessionId, mentionQuery: at.query, mentionRequest: id }), 60);
 	}
 
 	function moveMentionSelection(delta) {
@@ -4101,42 +4310,47 @@
 	}
 
 	/**
-	 * Handles a leading slash command. `/history` and `/enhance` are the two the host has no
+	 * The command a line starts with, or null when it starts with none: a path such as
+	 * `/src/app.ts` and a word the catalog does not have are ordinary messages.
+	 * @param {string} text
+	 * @returns {{ cmd: string, rest: string, run?: 'always' | 'text' } | null}
+	 */
+	function slashCommand(text) {
+		const m = /^\/(\w+)(?:\s+([\s\S]*))?$/.exec(text);
+		const cmd = m ? m[1].toLowerCase() : '';
+		const known = slashCommands.find(c => c.cmd === cmd) || (cmd === 'edit' ? { run: 'text' } : undefined);
+		return m && known ? { cmd, rest: (m[2] || '').trim(), run: known.run } : null;
+	}
+
+	/**
+	 * Acts on a slash command. `/history` and `/enhance` are the two the host has no
 	 * business acting on — opening a UI panel and filling the composer are inherently
 	 * client-owned (see `src/session/slash.ts`'s `runSlash` doc) — so they stay fully local.
 	 * Everything else forwards the whole line to the host via `slash`, which owns mode/
 	 * provider switches, clearing/archiving the session, skills, and MCP (Phase 6a of
-	 * "remote control"); `/clear` and `/auto` additionally touch composer-attachment state and
-	 * the still-webview-global provider/model pickers respectively, neither of which the host
-	 * can reach into, so those stay mirrored locally alongside the host round trip. Returns
-	 * true if `text` was consumed as a slash command — an unrecognized one (a typo like
-	 * `/foo`) is still forwarded and still consumes the input; the host's own "unrecognized —
-	 * treat as a normal message" fallback sends it back exactly as before.
+	 * "remote control"); the `sessions` push that follows brings the picker along.
+	 * @param {Session} s
+	 * @param {string} text
+	 * @param {{ cmd: string, rest: string, run?: string }} slash
 	 */
-	function handleSlash(text) {
-		const m = /^\/(\w+)\s*([\s\S]*)$/.exec(text);
-		if (!m) { return false; }
-		const s = cur();
-		if (!s) { return false; }
-		const cmd = m[1].toLowerCase();
-		if (cmd === 'history') { openHistoryPanel(); return true; }
-		if (cmd === 'enhance') { els.input.value = m[2].trim(); enhance(); return true; }
-		if (cmd === 'clear') {
-			// Composer attachments are client-only UI state; the host owns archiving/resetting
-			// the session itself (`SessionStore.clearSession`, reached via `slash` below).
-			currentContext = null;
-			pendingImages = [];
-			renderContext(); renderImageChips();
-		} else if (cmd === 'auto') {
-			// The provider/model pickers are still webview-global, not yet reactive to a
-			// session's own `provider`/`model` (see `case 'sessions':`'s doc) — mirrored
-			// locally alongside the host's own record of it.
-			selectedProvider = AUTO_PROVIDER;
-			els.providerSelect.value = AUTO_PROVIDER;
-			saveState(); applyProviderUiMode(); renderModelSelect(); updateModeAvailability();
-		}
-		vscode.postMessage({ type: 'slash', sessionId: s.id, command: text });
-		return true;
+	function handleSlash(s, text, slash) {
+		if (slash.cmd === 'history') { clearInput(); openHistoryPanel(); return; }
+		if (slash.cmd === 'enhance') { els.input.value = slash.rest; autoSize(); enhance(); return; }
+		const extras = slash.run || slash.cmd === 'clear' ? takeExtras(text) : {};
+		clearInput();
+		postSlash(s, text, slash.cmd === 'clear' ? {} : extras, false);
+	}
+
+	/**
+	 * Sends a command to the host with what is attached to it.
+	 * @param {Session} s
+	 * @param {string} text
+	 * @param {Extras} extras
+	 * @param {boolean} fromQueue
+	 */
+	function postSlash(s, text, extras, fromQueue) {
+		const context = extras.context && !extras.context.keep ? { label: extras.context.label, content: extras.context.content } : undefined;
+		vscode.postMessage({ type: 'slash', sessionId: s.id, command: text, context, images: extras.images, mentions: extras.mentions, fromQueue });
 	}
 
 	function appendPhaseHeader(label, provider, model, source) {
@@ -4211,10 +4425,13 @@
 		vscode.postMessage({ type: 'setEngineFast', text: pendingFastModel });
 	});
 	els.providerSelect.addEventListener('change', () => {
-		selectedProvider = els.providerSelect.value;
+		selectedProvider = defaultProvider = els.providerSelect.value;
 		saveState();
+		const chat = cur();
+		if (chat) { chat.provider = selectedProvider; chat.model = ''; }
 		applyProviderUiMode();
 		renderModelSelect(); updateModeAvailability();
+		setChatModel();
 		// Already in Agent mode? Keep the invariant: the selected model must do tools.
 		if (curMode() === 'agent' && !isAuto()) { ensureAgentModel(); }
 		vscode.postMessage({ type: 'setProvider', provider: selectedProvider });
@@ -4320,6 +4537,7 @@
 	els.modelSelect.addEventListener('change', () => {
 		updateModeAvailability();
 		vscode.postMessage({ type: 'setModel', provider: selectedProvider, model: els.modelSelect.value });
+		setChatModel();
 	});
 	els.refreshModels.addEventListener('click', () => {
 		if (isAuto() || refreshingModels.has(selectedProvider)) { return; }
@@ -4343,6 +4561,7 @@
 		else { els.historyPanel.classList.add('hidden'); }
 	});
 	els.closeHistory?.addEventListener('click', () => els.historyPanel.classList.add('hidden'));
+	els.historySearch?.addEventListener('input', searchHistory);
 	// The history panel is a modal dialog: Tab stays inside it, and a click elsewhere closes it.
 	els.historyPanel?.addEventListener('keydown', e => {
 		if (e.key !== 'Tab') { return; }
@@ -4718,6 +4937,60 @@
 	});
 
 	/**
+	 * Takes over a transcript from the host, which owns it: its conversation becomes the chat's
+	 * messages, and its record of tool calls, phases and settled questions becomes the events drawn
+	 * between them. Two things here may be newer than what it sent: a turn it has not taken in yet,
+	 * and the card of a question that was answered in this window, which is drawn as it was.
+	 * @param {Session} s
+	 * @param {Msg[]} list
+	 */
+	function adoptTranscript(s, list) {
+		const cards = new Map();
+		const bars = [];
+		for (const ev of sessionEvents.get(s.id) || []) {
+			if (ev.kind !== 'node') { continue; }
+			const id = ev.node.getAttribute('data-prompt-id');
+			if (id) { cards.set(id, ev.node); } else { bars.push(ev); }
+		}
+		/** @type {Msg[]} */
+		const messages = [];
+		const events = [];
+		for (const m of list) {
+			if (m.kind !== 'event') { messages.push(m); continue; }
+			const e = m.event || {};
+			const at = messages.length;
+			if (e.type === 'tool') { events.push({ ...e, kind: 'tool', at }); }
+			else if (e.type === 'phase') { events.push({ ...e, kind: 'phase', at }); }
+			else if (e.type === 'prompt') {
+				const node = cards.get(e.id);
+				events.push({ kind: 'node', at, node: node && !node.classList.contains('prompt-open') ? node : settledPrompt(e) });
+			}
+		}
+		const have = new Set(messages.map(m => m.id));
+		messages.push(...s.messages.filter(m => m.unconfirmed && !have.has(m.id)));
+		for (const bar of bars) { events.push({ ...bar, at: Math.min(bar.at, messages.length) }); }
+		events.sort((a, b) => a.at - b.at);
+		s.messages = messages;
+		sessionEvents.set(s.id, events.slice(-EVENT_CAP));
+	}
+
+	/** The card of an approval or question that was settled earlier, as media/prompts.js leaves one. */
+	function settledPrompt(e) {
+		const card = document.createElement('div');
+		card.className = 'prompt-card prompt-answered';
+		card.setAttribute('data-prompt-id', String(e.id || ''));
+		const add = (/** @type {string} */ cls, /** @type {string} */ text) => {
+			const line = document.createElement('div');
+			line.className = cls;
+			line.textContent = text;
+			card.appendChild(line);
+		};
+		add('prompt-resolved', e.subject ? `${e.summary}: ${e.subject}` : String(e.summary || ''));
+		if (e.detail) { add('prompt-resolved-detail', e.detail); }
+		return card;
+	}
+
+	/**
 	 * Chat-stream messages the host broadcasts to every webview. The detached Settings tab
 	 * shares no live conversation, so it must ignore these — otherwise they would mutate a
 	 * phantom session and race the sidebar over persisted history.
@@ -4734,8 +5007,8 @@
 	 */
 	const CHAT_ONLY_MESSAGES = [
 		'token', 'agentStepStart', 'agentStepEnd', 'toolStart', 'toolEnd',
-		'done', 'newChat', 'inline', 'autoPhase', 'autoSummary', 'editProposal', 'compacted', 'steerable', 'steerRejected',
-		'approvalRequest', 'askRequest', 'promptCancel', 'mentionResults',
+		'done', 'newChat', 'inline', 'autoPhase', 'autoSummary', 'editProposal', 'compacted', 'steerable', 'steerRejected', 'turnRejected',
+		'historyResults', 'approvalRequest', 'askRequest', 'promptCancel', 'mentionResults',
 		// Session-ownership traffic (see i-need-your-help-unified-scott.md's "remote control"
 		// plan): the detached Settings tab shares no live conversation, so a `sessions`/
 		// `transcript` push (or a run announcing itself via `runStart`) has nothing to attach
@@ -4796,14 +5069,11 @@
 				// provider's key was removed). Falling back to "keep the invalid selection" here
 				// used to mean a provider switch made on a phone silently never showed up in the
 				// desktop panel.
-				if (selectedProvider !== AUTO_PROVIDER) {
-					if (typeof msg.selectedProvider === 'string' && providers.some(p => p.id === msg.selectedProvider)) {
-						selectedProvider = msg.selectedProvider;
-					} else if (!providers.some(p => p.id === selectedProvider)) {
-						selectedProvider = (providers[0] && providers[0].id) || '';
-					}
+				// That is what a chat starts with; one that has run or had a model picked keeps its own.
+				if (defaultProvider !== AUTO_PROVIDER && typeof msg.selectedProvider === 'string' && providers.some(p => p.id === msg.selectedProvider)) {
+					defaultProvider = msg.selectedProvider;
 				}
-				renderProviderSelect();
+				applyPicker();
 				// The welcome screen may already be up from before this config arrived.
 				els.messages.querySelector('.empty-footnote')?.classList.toggle('hidden', hasCredential());
 				if (!els.settingsPanel.classList.contains('hidden')) { renderSettings(); }
@@ -4811,11 +5081,12 @@
 			}
 			case 'selectProvider':
 				if (msg.provider === AUTO_PROVIDER || providers.some(p => p.id === msg.provider)) {
-					selectedProvider = msg.provider;
-					els.providerSelect.value = selectedProvider;
+					selectedProvider = defaultProvider = msg.provider;
+					const chat = cur();
+					if (chat) { chat.provider = msg.provider; chat.model = ''; }
 					saveState();
-					applyProviderUiMode();
-					renderModelSelect(); updateModeAvailability();
+					applyPicker();
+					setChatModel();
 				}
 				break;
 			case 'openSettings':
@@ -4889,7 +5160,7 @@
 				const text = 'Models used — ' + msg.phases
 					.map(p => `${p.label || p.role}: ${p.provider} · ${p.model} (${p.source === 'configured' ? 'pinned' : 'auto'})`)
 					.join('; ');
-				s.messages.push({ role: 'assistant', content: text, kind: 'auto', phases: msg.phases });
+				s.messages.push({ id: msg.turnId, role: 'assistant', content: text, kind: 'auto', phases: msg.phases });
 				saveState();
 				if (s.id === activeSessionId) { appendAutoSummary(msg.phases); }
 				break;
@@ -4911,7 +5182,21 @@
 		case 'steerRejected': {
 			const s = sessionFor(msg);
 			if (!s || typeof msg.text !== 'string') { break; }
-			undoSteer(s, msg.text);
+			undoSteer(s, msg.text, msg.turnId);
+			break;
+		}
+		case 'turnRejected': {
+			// The host did not take a message this window already shows: an edit it refused, or a
+			// queued follow-up another device sent first. The transcript it sends next has the rest.
+			const s = sessions.find(x => x.id === msg.sessionId);
+			if (!s) { break; }
+			dropTurn(s, msg.turnId);
+			if (msg.runId && msg.runId === s.runId) { s.streaming = false; s.pending = null; }
+			if (msg.restore) {
+				giveBack(s, String(msg.text || ''), s.lastSent && s.lastSent.turnId === msg.turnId ? s.lastSent.extras : undefined);
+			}
+			renderTabs();
+			if (s.id === activeSessionId) { stopWorking(); updateComposer(); }
 			break;
 		}
 		case 'agentStepStart': {
@@ -4971,7 +5256,6 @@
 					ev.result = String(msg.result ?? '');
 					ev.isError = !!msg.isError;
 					if (msg.name) { ev.name = msg.name; }
-					schedulePersistEvents();
 				}
 				// Cards are drawn only for the visible tab; a background tab's result is kept
 				// above and shows when the tab is next drawn.
@@ -5012,20 +5296,9 @@
 			case 'compacted': {
 				const s = sessionFor(msg);
 				if (!s) { break; }
-				// `replaced` counts messages from the start of the payload we last sent (the previous
-				// summary turn, when one existed, followed by the un-compacted tail). That payload's
-				// first user-role message is always index 0 — either the old summary turn, or (on the
-				// very first compaction) the transcript's own first turn, which every session opens
-				// with. The host keeps that one leading message verbatim ahead of its new summary, so
-				// the untouched prefix is 1 message when there was no prior summary and 0 when there
-				// was (the old summary turn is itself what this response supersedes). Advancing
-				// `compactedUpTo` by `replaced` plus that prefix lines the next tail up with exactly
-				// the "recent turns" window the host just kept — otherwise one boundary message would
-				// be resent raw every round, re-growing on top of what the summary already covers.
-				const hadSummary = s.compactSummary ? 1 : 0;
-				const replaced = Math.max(0, msg.replaced || 0);
-				s.compactedUpTo = (s.compactedUpTo || 0) + replaced + (hadSummary ? 0 : 1);
 				s.compactSummary = typeof msg.summary === 'string' && msg.summary ? msg.summary : s.compactSummary;
+				// Turns before this one are part of the summary now and can no longer be edited.
+				s.compactedBefore = msg.compactedBefore;
 				saveState();
 				break;
 			}
@@ -5122,12 +5395,19 @@
 				const emptyBefore = !cur()?.messages.length;
 				history = Array.isArray(msg.history)
 					? msg.history.filter(h => h && typeof h === 'object' && typeof h.id === 'string')
-						.map(h => ({ ...h, messages: Array.isArray(h.messages) ? h.messages.filter(m => m && typeof m === 'object') : [] }))
+						.map(h => ({ ...h, title: String(h.title || ''), count: Number(h.count) || 0, pinned: h.pinned === true }))
 					: [];
-				if (!els.historyPanel.classList.contains('hidden')) { renderHistoryPanel(); }
+				// Not under the title being edited: the push that confirms something else would close it.
+				if (!els.historyPanel.classList.contains('hidden') && !renamingHistory) { renderHistoryPanel(); }
 				if (emptyBefore) { renderAll(); }
 				break;
 			}
+			case 'historyResults':
+				if (msg.query === els.historySearch.value.trim()) {
+					historyMatches = new Map((Array.isArray(msg.results) ? msg.results : []).map(r => [String(r.id), String(r.snippet || '')]));
+					if (!renamingHistory) { renderHistoryPanel(); }
+				}
+				break;
 			case 'mcp':
 				renderMcpList(msg.status, msg.toolCount || 0, msg.engineServers || 0);
 				break;
@@ -5152,14 +5432,14 @@
 				break;
 			}
 			case 'info':
-				addNotice(sessionFor(msg), msg.message, false);
+				addNotice(sessionFor(msg), msg.message, false, msg);
 				break;
 			case 'testKeyResult':
 				testResults[msg.provider] = { ok: !!msg.ok, message: String(msg.message || '') };
 				showTestResult(document.querySelector(`.provider-card[data-provider="${CSS.escape(msg.provider)}"]`), testResults[msg.provider]);
 				break;
 			case 'error': {
-				addNotice(sessionFor(msg), msg.message, true);
+				addNotice(sessionFor(msg), msg.message, true, msg);
 				// A missing key needs Settings, but not stuffed into the cramped sidebar
 				// overlay over top of the chat — open it the same way the settings button does,
 				// as its own roomy editor tab. (Already the case if this webview IS that tab.)
@@ -5173,10 +5453,10 @@
 				const s = sessionFor(msg);
 				if (!s) { break; }
 				s.streaming = false;
+				for (const m of s.messages) { m.unconfirmed = undefined; }
 				for (const ev of sessionEvents.get(s.id) || []) {
 					if (ev.kind === 'tool' && ev.running) { ev.running = false; ev.stopped = true; }
 				}
-				schedulePersistEvents();
 				// A run that ends between toolStart and toolEnd — an abort, or an error
 				// thrown out of an approval the user never answered — leaves its block
 				// spinning forever. Close every one this tab still has open.
@@ -5189,7 +5469,7 @@
 				if (s.id === activeSessionId) { foldToolCards(); }
 				commitPending(s);
 				renderTabs();
-				if (s.id === activeSessionId) { updateComposer(); }
+				if (s.id === activeSessionId) { updateComposer(); offerAfterRun(s); }
 				// A queued follow-up starts as soon as the tab is idle again, unless Stop paused the queue.
 				drainQueue(s);
 				break;
@@ -5200,7 +5480,7 @@
 				// user's selected chat mode — 'edit' is no longer a selectable option.
 				// `fromEditor`: the prompt embeds the desktop's selected code, which the host
 				// keeps off paired phones (see remoteSink.ts's redactForRemote).
-				sendText(msg.prompt, { inline: !!msg.inline, mode: msg.mode, fromEditor: true });
+				sendText(msg.prompt, { inline: !!msg.inline, mode: msg.mode, fromEditor: true, detached: true });
 				break;
 			case 'newChat':
 				// The + button opens a fresh tab; existing chats keep running in parallel.
@@ -5218,25 +5498,36 @@
 					.filter(s => s && typeof s === 'object' && typeof s.id === 'string')
 					.map(s => {
 						const prev = prevById.get(s.id);
-						// Client-only state the host's summary does not carry.
-						return { ...s, messages: prev?.messages || [], undo: prev?.undo, queuePaused: prev?.queuePaused, queueMentions: prev?.queueMentions };
+						if (!prev) {
+							// Follow-ups left over from before a restart wait to be resumed: nothing says they are still wanted.
+							return { ...s, messages: [], queuePaused: !!(s.queue && s.queue.length) && !s.streaming };
+						}
+						return {
+							...s,
+							// Client-only state the host's summary does not carry.
+							messages: prev.messages, queuePaused: prev.queuePaused, queueExtras: prev.queueExtras, lastSent: prev.lastSent,
+							undo: s.undo || prev.undo,
+							// The reply being streamed is this window's own copy: the push only names it.
+							pending: prev.pending,
+							...(prev.streaming ? { streaming: true, runId: prev.runId, runMode: prev.runMode, steerable: prev.steerable } : {}),
+						};
 					});
 				activeSessionId = msg.activeSessionId;
-				for (const id of [...sessionEvents.keys()]) {
-					if (!prevById.has(id) && !sessions.some(x => x.id === id)) { sessionEvents.delete(id); delete steeredTexts[id]; }
+				for (const id of [...sessionEvents.keys(), ...composers.keys()]) {
+					if (!sessions.some(x => x.id === id)) { sessionEvents.delete(id); composers.delete(id); }
 				}
-				schedulePersistEvents();
 				syncModeUI();
 				renderTabs();
 				// Only a different tab needs the transcript redrawn; a metadata-only push
 				// (title, mode, queue) must not collapse open tool output or jump the scroll.
 				if (activeSessionId !== prevActive) {
-					// Images staged for one chat must not follow the user into another.
-					if (prevActive) { imagesBySession.set(prevActive, pendingImages); }
-					pendingImages = imagesBySession.get(activeSessionId) || [];
-					imagesBySession.delete(activeSessionId);
-					renderImageChips();
+					// What was typed and attached in one chat must not follow the user into another.
+					swapComposer(prevActive, activeSessionId);
 					renderAll();
+				}
+				const picked = cur();
+				if (picked && picked.provider ? picked.provider !== selectedProvider || (picked.model && picked.model !== els.modelSelect.value) : activeSessionId !== prevActive) {
+					applyPicker();
 				}
 				updateComposer();
 				break;
@@ -5246,14 +5537,8 @@
 				// windowing is a later phase's work.
 				const s = sessions.find(x => x.id === msg.sessionId);
 				if (!s) { break; }
-				const before = s.messages.length;
-				s.messages = Array.isArray(msg.messages) ? msg.messages.filter(m => m && typeof m === 'object') : [];
-				restoreSteering(s);
-				const recorded = sessionEvents.get(s.id);
-				if (recorded && s.messages.length < before) {
-					// The transcript was cut back (clear, edit and resend): events after the cut are gone too.
-					sessionEvents.set(s.id, recorded.filter(e => e.at <= s.messages.length));
-				}
+				adoptTranscript(s, Array.isArray(msg.messages) ? msg.messages.filter(m => m && typeof m === 'object') : []);
+				if (msg.pending !== undefined) { s.pending = msg.pending; }
 				if (s.id === activeSessionId) { renderAll(); }
 				break;
 			}
@@ -5264,9 +5549,11 @@
 				if (!s) { break; }
 				s.runId = msg.runId;
 				s.runMode = msg.mode;
-				// A new run supersedes the last run's Undo.
-				s.undo = undefined;
-				if (s.id === activeSessionId) { els.messages.querySelector('.undo-bar')?.remove(); }
+				// A new run supersedes the last run's Undo (summarizing the chat is not one).
+				if (!msg.housekeeping) {
+					s.undo = undefined;
+					if (s.id === activeSessionId) { els.messages.querySelector('.undo-bar')?.remove(); }
+				}
 				// A run this panel didn't start (a paired phone sent it) arrives with nothing set
 				// up locally: without this the tab never showed as running, Stop stayed hidden,
 				// and every agent step's commitPending took `!s.streaming` as the run being over
@@ -5301,9 +5588,17 @@
 				if (!s) { break; }
 				const content = typeof msg.content === 'string' ? msg.content : '';
 				const images = Array.isArray(msg.images) && msg.images.length ? msg.images : undefined;
-				s.messages.push({ role: 'user', content, images });
+				if (msg.turnId && s.messages.some(m => m.id === msg.turnId)) { break; }
+				/** @type {Msg} */
+				const turn = { id: msg.turnId, role: 'user', content, images, attachments: Array.isArray(msg.attachments) ? msg.attachments : undefined, steering: msg.steering === true };
+				s.messages.push(turn);
 				if (s.id === activeSessionId) {
-					appendMessageEl('user', content, images);
+					const body = appendMessageEl('user', content, images);
+					if (body.parentElement) {
+						body.parentElement.dataset.index = String(s.messages.length - 1);
+						if (turn.steering) { body.parentElement.classList.add('steering'); addBadge(body.parentElement, 'Steering'); }
+					}
+					annotate(body, s, turn, s.messages.length - 1);
 					scrollToBottom();
 				}
 				break;

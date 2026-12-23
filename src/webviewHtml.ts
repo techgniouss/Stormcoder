@@ -196,6 +196,7 @@ export const CHAT_APP_HTML = `
 				<button id="closeHistory" class="panel-close" title="Close history (Esc)"><svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 8.707l3.646 3.647.708-.707L8.707 8l3.647-3.646-.707-.708L8 7.293 4.354 3.646l-.707.708L7.293 8l-3.646 3.646.707.708L8 8.707z"/></svg>Close</button>
 			</div>
 			<p class="hint">Closed chats are saved here automatically. Click one to reopen it in a tab.</p>
+			<input id="historySearch" type="search" placeholder="Search titles and messages" aria-label="Search saved chats" autocomplete="off" spellcheck="false" />
 			<div id="historyList"></div>
 		</section>
 

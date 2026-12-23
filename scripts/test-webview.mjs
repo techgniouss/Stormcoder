@@ -216,7 +216,7 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 	// This used to be `main.js`'s own `sendableMessages` — Phase 2's ownership flip moved it
 	// to the host's `SessionStore` (the webview no longer assembles what to send at all, see
 	// assertion 9b), so the filter is checked there now instead.
-	assert.match(host, /sendableMessages\(sessionId: string\)[\s\S]{0,300}filter\(m => !m\.kind/,
+	assert.match(host, /private sendable\(session: SessionState\)[\s\S]{0,120}filter\(m => !m\.kind/,
 		'entries carrying a kind are never sent back as conversation');
 	for (const field of ['label', 'provider', 'model', 'source']) {
 		assert.ok(main.includes(`phase.${field}`), `the summary row renders "${field}"`);
@@ -399,14 +399,16 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 	assert.ok(guard !== -1 && guard < handler.indexOf("e.key === 'Enter'"), 'IME composition is ignored before Enter is read');
 }
 
-// The per-session event log (tool cards, approvals, phase headers) is written to the saved
-// state bounded, and replayed on startup; steering badges are re-applied to a host transcript.
+// The transcript the host holds is the only one: tool cards, phases, settled approvals and
+// corrections come with it, so the page keeps no copy of them in its saved state (which had room
+// for a few chats, and once full stopped saving anything, drafts included).
 {
-	assert.match(main, /const PERSIST_EVENTS = 200;/, 'persisted event log is capped at 200 per session');
-	assert.match(main, /events: persistedEvents,/, 'saveState writes the event log');
-	assert.match(main, /persisted\.events[\s\S]{0,300}reviveEvent/, 'startup replays the persisted event log');
-	assert.match(main, /case 'transcript':[\s\S]{0,600}restoreSteering\(s\)/, 'a host transcript gets its steering badges back');
-	assert.match(main, /steeredTexts\[s\.id\] \|\|= \[\]\)\.push\(text\)/, 'steer() remembers what it sent');
+	assert.match(main, /case 'transcript':[\s\S]{0,300}adoptTranscript\(s, /, 'a host transcript rebuilds the event log');
+	const saved = /vscode\.setState\(\{([^}]*)\}\)/.exec(main);
+	assert.deepEqual(saved?.[1].split(',').map(k => k.split(':')[0].trim()).filter(Boolean), ['uiStateVersion', 'selectedProvider', 'stashes', 'drafts']);
+	// Edits and corrections name the turn, never a position in a list the two sides may not share.
+	assert.ok(!/editIndex/.test(main) && !/editIndex/.test(host));
+	assert.match(main, /vscode\.postMessage\(\{ type: 'steer', [^}]*turnId/);
 	assert.match(main, /Not configured \(\$\{unconfiguredCount\}\)/, 'unconfigured providers sit in a collapsed disclosure');
 	assert.match(main, /summary\.setAttribute\('aria-expanded'/, 'the disclosure reports its state');
 }

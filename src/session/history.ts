@@ -7,11 +7,16 @@ import { withoutImages } from './persistence';
 import { HistoryEntry, SessionDeps, SessionState } from './types';
 
 /**
- * How many archived conversations are kept. Mirrors `HISTORY_LIMIT` at `media/main.js:182` —
- * chosen as "enough to find last week's chat" without letting persisted state grow without
- * bound over months of use.
+ * How many archived conversations are kept. Each is a file of its own and only their list is in
+ * memory, so this can cover months of use. Pinned ones do not count towards it.
  */
-export const HISTORY_LIMIT = 50;
+export const HISTORY_LIMIT = 500;
+
+/** The newest first, with everything pinned kept and the oldest of the rest dropped past {@link HISTORY_LIMIT}. */
+function trimmed(history: readonly HistoryEntry[]): HistoryEntry[] {
+	let room = HISTORY_LIMIT;
+	return history.filter(h => h.pinned || room-- > 0);
+}
 
 /**
  * Archives `session` into `history`, returning the updated list (newest first). `history` is
@@ -39,6 +44,14 @@ export function archiveSession(
 	}
 	const firstUserMessage = session.messages.find(m => m.role === 'user' && !m.kind);
 	const title = session.title || (firstUserMessage?.content || 'Untitled chat').slice(0, 28);
+	// Without these a reopened chat carried on somewhere else: a worktree chat in the project
+	// folder, a compacted one with its whole history sent again, any one on another model.
+	const carried: Partial<HistoryEntry> = {
+		...(session.compactSummary ? { compactSummary: session.compactSummary, compactedUpTo: session.compactedUpTo } : {}),
+		...(session.provider ? { provider: session.provider } : {}),
+		...(session.model ? { model: session.model } : {}),
+		...(session.worktree ? { worktree: session.worktree } : {}),
+	};
 	const entry: HistoryEntry = {
 		id: session.id,
 		title,
@@ -46,10 +59,9 @@ export function archiveSession(
 			? { ...withoutImages(m), content: `[image not kept in history]\n${m.content}` }
 			: m),
 		savedAt: deps.now(),
+		...carried,
 	};
-	const withoutSelf = history.filter(h => h.id !== session.id);
-	const merged = [entry, ...withoutSelf];
-	return merged.length > HISTORY_LIMIT ? merged.slice(0, HISTORY_LIMIT) : merged;
+	return trimmed([entry, ...history.filter(h => h.id !== session.id)]);
 }
 
 /**
@@ -64,8 +76,8 @@ export function mergeHistory(
 ): HistoryEntry[] {
 	const byId = new Map<string, HistoryEntry>();
 	for (const h of [...incoming, ...current]) {
-		// A damaged saved entry (no id, or no transcript array) is dropped rather than breaking every later save.
-		if (!h || !h.id || !Array.isArray(h.messages)) {
+		// A damaged saved entry (no id, or a transcript that is not a list) is dropped rather than breaking every later save.
+		if (!h || !h.id || (h.messages !== undefined && !Array.isArray(h.messages))) {
 			continue;
 		}
 		const prev = byId.get(h.id);
@@ -73,7 +85,5 @@ export function mergeHistory(
 			byId.set(h.id, h);
 		}
 	}
-	return [...byId.values()]
-		.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0))
-		.slice(0, HISTORY_LIMIT);
+	return trimmed([...byId.values()].sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0)));
 }

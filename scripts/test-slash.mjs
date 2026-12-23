@@ -10,7 +10,7 @@
 // Module._load stub: the compiled module is imported directly, and a fake SlashEffects (a real
 // implementation of the interface, not a mocked-out `any`) records what runSlash calls.
 import assert from 'node:assert/strict';
-import { SLASH_COMMANDS, SLASH_INLINE, buildSkillsText, parseSlash, runSlash } from '../out/session/slash.js';
+import { SLASH_COMMANDS, SLASH_INLINE, buildSkillsText, parseSlash, runSlash, startsRun } from '../out/session/slash.js';
 
 /** A real SlashEffects implementation that records every call instead of acting on it. */
 function makeEffects(skillsSnapshot) {
@@ -19,14 +19,13 @@ function makeEffects(skillsSnapshot) {
 		setMode: mode => calls.push({ fn: 'setMode', mode }),
 		setAutoProvider: () => calls.push({ fn: 'setAutoProvider' }),
 		clearSession: () => calls.push({ fn: 'clearSession' }),
-		slashInline: (command, text) => calls.push({ fn: 'slashInline', command, text }),
 		setSkill: id => calls.push({ fn: 'setSkill', id }),
 		createSkill: () => calls.push({ fn: 'createSkill' }),
 		mcpAdd: () => calls.push({ fn: 'mcpAdd' }),
 		mcpReconnect: () => calls.push({ fn: 'mcpReconnect' }),
 		openMcpSettings: () => calls.push({ fn: 'openMcpSettings' }),
 		reply: text => calls.push({ fn: 'reply', text }),
-		compact: () => calls.push({ fn: 'compact' }),
+		compact: focus => calls.push({ fn: 'compact', focus }),
 		compare: prompt => calls.push({ fn: 'compare', prompt }),
 		memory: args => calls.push({ fn: 'memory', args }),
 		undoRun: () => calls.push({ fn: 'undoRun' }),
@@ -104,14 +103,29 @@ const CLIENT_ONLY_COMMANDS = new Set(['history', 'enhance']);
 	assert.deepStrictEqual(calls, [{ fn: 'setAutoProvider' }, { fn: 'setMode', mode: 'agent' }]);
 }
 
-// 5. The five inline editor actions.
+// 5. The five code commands: a canned task over an @file or pasted code, in a mode of its own for
+// that one message. (They acted on an editor selection, which this app does not have.)
 {
 	for (const cmd of SLASH_INLINE) {
 		const { effects, calls } = makeEffects();
-		const result = runSlash(`/${cmd} do it better`, effects);
-		assert.deepStrictEqual(result, { handled: true });
-		assert.deepStrictEqual(calls, [{ fn: 'slashInline', command: cmd, text: 'do it better' }]);
+		const result = runSlash(`/${cmd} @src/app.ts`, effects);
+		assert.deepStrictEqual([result.handled, result.once], [true, cmd === 'explain' ? 'ask' : 'agent']);
+		assert.match(result.sendRest, /^[\s\S]{20,}\n\n@src\/app\.ts$/);
+		assert.deepStrictEqual(calls, [], 'the chat stays in the mode it is in');
+		// With nothing to work on it says how to use it; with something attached that is enough.
+		const bare = makeEffects();
+		assert.deepStrictEqual(runSlash(`/${cmd}`, bare.effects), { handled: true });
+		assert.deepStrictEqual(bare.calls.map(c => c.fn), ['reply']);
+		assert.ok(runSlash(`/${cmd}`, makeEffects().effects, false, true).sendRest);
 	}
+}
+
+// 5b. Which lines start a run, and so have to wait for one that is going.
+{
+	const starting = ['/src/app.ts has the wrong import', '/foo bar', 'plain text', '/review', '/init', '/tests @a.ts', '/ask why', '/agent do it', '/auto do it', '/edit x'];
+	const not = ['/ask', '/agent', '/auto', '/help', '/clear', '/compact keep the API', '/undo', '/skill x', '/mcp', '/memory add x'];
+	assert.deepStrictEqual(starting.filter(t => !startsRun(t)), []);
+	assert.deepStrictEqual(not.filter(startsRun), []);
 }
 
 // 6. /skill — activate, deactivate-all, and scaffold a new one.
@@ -213,11 +227,6 @@ for (const [text, fn] of [['/mcp ADD', 'mcpAdd'], ['/mcp Add foo', 'mcpAdd'], ['
 // see `runSlash`'s own doc). Each must report `{ handled: true, denied: true }` and call no
 // effect at all; every other command must be entirely unaffected by `remote`.
 {
-	for (const cmd of SLASH_INLINE) {
-		const { effects, calls } = makeEffects();
-		assert.deepStrictEqual(runSlash(`/${cmd} do it better`, effects, true), { handled: true, denied: true });
-		assert.deepStrictEqual(calls, [], `/${cmd} must not call slashInline when remote`);
-	}
 	for (const create of ['new', 'create']) {
 		const { effects, calls } = makeEffects();
 		assert.deepStrictEqual(runSlash(`/skill ${create}`, effects, true), { handled: true, denied: true });
@@ -230,7 +239,7 @@ for (const [text, fn] of [['/mcp ADD', 'mcpAdd'], ['/mcp Add foo', 'mcpAdd'], ['
 	}
 	// Every other recognized command is unaffected: same result and same effect calls with
 	// `remote: true` as with the default (`false`).
-	for (const text of ['/help', '/clear', '/ask hello', '/auto build the thing', '/skill impeccable', '/skill off', '/skills']) {
+	for (const text of ['/help', '/clear', '/ask hello', '/auto build the thing', '/skill impeccable', '/skill off', '/skills', '/fix this code', '/explain x']) {
 		const local = makeEffects();
 		const remote = makeEffects();
 		const localResult = runSlash(text, local.effects);
@@ -248,21 +257,24 @@ for (const remote of [false, true]) {
 	assert.deepStrictEqual(calls, [{ fn: 'undoRun' }], `remote=${remote}`);
 }
 
-// /init and /review switch to Agent and send a canned task (also from a remote client, which could
-// have typed the same text); /compact is a plain effect.
+// /init runs as an agent and /review as a reader, each for that one message (also from a remote
+// client, which could have typed the same text); /compact is a plain effect.
 for (const remote of [false, true]) {
 	const { effects, calls } = makeEffects();
 	const init = runSlash('/init', effects, remote);
-	assert.deepStrictEqual(calls, [{ fn: 'setMode', mode: 'agent' }], `remote=${remote}`);
+	assert.deepStrictEqual([calls, init.once], [[], 'agent'], `remote=${remote}`);
 	assert.match(init.sendRest, /AGENTS\.md/);
 	const rev = makeEffects();
 	const review = runSlash('/review auth only', rev.effects, remote);
 	assert.match(review.sendRest, /git diff/);
 	assert.match(review.sendRest, /Focus: auth only/);
 	assert.match(review.sendRest, /Do not edit/);
+	assert.deepStrictEqual([rev.calls, review.once, review.withChanges], [[], 'ask', true], 'no writing tools, and the diff comes with it');
 	const c = makeEffects();
 	assert.deepStrictEqual(runSlash('/compact', c.effects, remote), { handled: true });
-	assert.deepStrictEqual(c.calls, [{ fn: 'compact' }]);
+	assert.deepStrictEqual(c.calls, [{ fn: 'compact', focus: '' }]);
+	runSlash('/compact the API decisions', c.effects, remote);
+	assert.deepStrictEqual(c.calls.at(-1), { fn: 'compact', focus: 'the API decisions' });
 }
 
 // /memory: handed to the host with its arguments; refused from a remote client, like the Memory panel.

@@ -120,6 +120,11 @@ export const REMOTE_DENIED: readonly string[] = [
 	// Voice input: sends a recording to the desktop's speech-to-text provider on its key.
 	'transcribe',
 	'deleteHistory',
+	// The desktop's History list, and the model its picker sets for a chat.
+	'renameHistory',
+	'pinHistory',
+	'searchHistory',
+	'setSessionModel',
 	'requestOpenSettings',
 	'closeSettingsWindow',
 	'saveKey',

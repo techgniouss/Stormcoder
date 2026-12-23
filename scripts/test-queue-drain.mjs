@@ -36,8 +36,8 @@ import { QueueDrainGate } from '../out/session/queueDrain.js';
 	const phone = read('../openvs-relay/pwa/app.js');
 	const host = read('../src/chatViewProvider.ts');
 	assert.deepStrictEqual([
-		/sendText\(next, [^\n]*fromQueue: true/.test(panel),
-		/fromQueue: !!\(opts && opts\.fromQueue\)/.test(panel),
+		/sendText\(next, [^\n]*fromQueue: !asked/.test(panel),
+		/fromQueue: !!opts\.fromQueue/.test(panel),
 		/dispatchSend\(s, next, s\.runMode, true\)/.test(phone),
 		/fromQueue \? \{ fromQueue: true \}/.test(phone),
 		/if \(!this\.queueDrains\.admit\(sessionId, message\.fromQueue === true\)\)/.test(host),
