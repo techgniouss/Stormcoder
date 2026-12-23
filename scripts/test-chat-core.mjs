@@ -211,7 +211,7 @@ test('cards: looking is free, a saved command is remembered for the project alon
 	assert.equal((await go([run('echo hi > b.txt')])).cards.length, 0, 'the next message does not ask again');
 	assert.equal((await go([run('echo ho > b.txt')])).cards.length, 1, 'another command does');
 	const careful = await go([run('rm b.txt')], [{ approved: true, project: true }]);
-	assert.deepEqual([careful.cards[0].saveable, /Take care: It deletes files/.test(careful.cards[0].detail)], [undefined, true]);
+	assert.deepEqual([careful.cards[0].saveable, /Take care: it deletes files/.test(careful.cards[0].detail)], [undefined, true]);
 	app.post({ type: 'savedCommands' });
 	assert.deepEqual((await app.wait(m => m.type === 'savedCommands')).commands, [{ command: 'echo hi > b.txt', dir: '' }], 'and one with a caution is never saved, whatever the answer says');
 	const project = fs.readdirSync(app.project, { recursive: true }).map(String);

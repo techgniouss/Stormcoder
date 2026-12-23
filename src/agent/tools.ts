@@ -2664,7 +2664,7 @@ async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, ap
 			// must not silently pre-approve it in another.
 			signature: `${commandSignature(command)}@${dirLabel}`,
 			title: 'Run a command?',
-			detail: `${caution ? `Take care: ${caution.text}\n` : ''}In ${dir.fsPath} (${background ? 'runs in the background until it ends or is stopped' : `timeout ${Math.round(g.commandTimeoutMs / 1000)}s`}).`,
+			detail: `${caution ? `Take care: ${caution.text.charAt(0).toLowerCase()}${caution.text.slice(1)}\n` : ''}In ${dir.fsPath} (${background ? 'runs in the background until it ends or is stopped' : `timeout ${Math.round(g.commandTimeoutMs / 1000)}s`}).`,
 			preview: command,
 			previewLanguage: 'shell',
 			...(caution ? {} : { saveable: { command: command.trim(), dir: dirLabel } }),

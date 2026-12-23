@@ -521,7 +521,7 @@ await test('private files, commands that only look, and cautions follow the buil
 	assert.equal((await asks('Bash', { command: 'git --version' })).length, 1, 'a phone\'s run asks');
 	assert.equal((await asks('Bash', { command: 'cat .env' }, desktop)).length, 1);
 	const [removes] = await asks('Bash', { command: 'rm a.ts' }, desktop);
-	assert.match(removes.detail, /^Take care: It deletes files/);
+	assert.match(removes.detail, /^Take care: it deletes files/);
 	assert.equal(removes.saveable, undefined);
 	assert.deepEqual((await asks('Bash', { command: 'npm test' }, desktop))[0].saveable, { command: 'npm test', dir: '' });
 	assert.equal((await asks('Bash', { command: 'git checkout -- src' }, { guardrails: policy('yolo') })).length, 1, 'even in Full Auto');

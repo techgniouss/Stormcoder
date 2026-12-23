@@ -84,7 +84,7 @@ const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(root, rel)), { 
 	fs.mkdirSync(path.join(root, '.git'), { recursive: true });
 	put('.git/HEAD', 'ref: refs/heads/main\n');
 	const pushed = await call('run_command', { command: 'git push' }, { policy: 'yolo' });
-	assert.match(pushed.cards[0].detail, /^Take care: It pushes straight to main\./);
+	assert.match(pushed.cards[0].detail, /^Take care: it pushes straight to main\./);
 	assert.equal(pushed.cards[0].saveable, undefined);
 	put('.git/HEAD', 'ref: refs/heads/feature\n');
 	assert.equal((await call('run_command', { command: 'git push --help' }, { policy: 'yolo', more: { shell: process.platform === 'win32' ? '' : '/bin/true' } })).cards.length, 0);

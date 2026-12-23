@@ -317,7 +317,7 @@ async function decide(toolName: string, input: Record<string, unknown>, ctx: Bri
 			kind: 'command',
 			signature: `${commandSignature(command)}@${root}`,
 			title: 'Run a command?',
-			detail: `${caution ? `Take care: ${caution.text}\n` : ''}In ${root} (timeout ${Math.round(Math.min(requested, g.commandTimeoutMs) / 1000)}s).`,
+			detail: `${caution ? `Take care: ${caution.text.charAt(0).toLowerCase()}${caution.text.slice(1)}\n` : ''}In ${root} (timeout ${Math.round(Math.min(requested, g.commandTimeoutMs) / 1000)}s).`,
 			preview: command,
 			previewLanguage: 'shell',
 			...(caution ? {} : { saveable: { command: command.trim(), dir: '' } }),
