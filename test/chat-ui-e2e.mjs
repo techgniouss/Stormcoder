@@ -110,6 +110,8 @@ try {
 	await shot('approval-long-draft');
 	// With text in the box, Ctrl+Enter is not an answer; with an empty one it allows.
 	await input.fill('');
+	// A card takes no answer for its first half second.
+	await chat.locator('.prompt-btn[data-act=allow]:enabled').waitFor();
 	await input.press('Control+Enter');
 	await chat.locator('.prompt-answered').waitFor({ state: 'attached', timeout: 10000 });
 	assert.equal((await sent('promptResponse'))[0].response.approved, true);
