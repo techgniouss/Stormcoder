@@ -241,7 +241,79 @@ try {
 	await idle();
 	assert.equal((await posted()).filter(m => m.type === 'promptResponse').at(-1).response.approved, false);
 
-	// 13. In a narrow window every picker can still be read.
+	// 13. What the host sends mid-run, step by step (the run itself is held at the mock).
+	await chat.locator('.tab-add').click();
+	await chat.locator('#messages.is-empty').waitFor();
+	await chat.locator('.seg-btn[data-value=agent]').click();
+	await say('hold on');
+	await chat.locator('.working').waitFor();
+	while (!hold) { await wait(20); }
+	const id = await chat.locator('.chat-tab.active').getAttribute('data-sid');
+	/** Delivers one host message to the chat, as the shell does. */
+	const deliver = message => page.evaluate(m => /** @type {HTMLIFrameElement} */ (document.getElementById('view-chat')).contentWindow?.postMessage({ mj: 'toView', message: m }, location.origin), { sessionId: id, ...message });
+	const replies = chat.locator('#messages > .message.assistant:not(.info):not(.awaiting) .body');
+	// A discarded attempt leaves nothing behind: the second try is the only copy.
+	await deliver({ type: 'token', delta: 'The parser reads.' });
+	await replies.getByText('The parser reads.').waitFor();
+	await deliver({ type: 'agentStepEnd', content: '' });
+	await deliver({ type: 'agentStepStart' });
+	await deliver({ type: 'token', delta: 'The parser reads each token.\n\n```js\nconst a = 1;\n' });
+	await chat.locator('.code-actions').waitFor();
+	assert.equal(await replies.getByText('The parser reads').count(), 1, 'no second copy');
+	assert.equal(await chat.locator('.code-actions button', { hasText: 'Copy' }).count(), 1, 'code can be copied while the answer streams');
+	// A passing remark goes above the answer being written, and does not break its open code block.
+	await deliver({ type: 'info', message: 'A skill was activated.' });
+	await deliver({ type: 'token', delta: 'const b = 2;\n```\n\nThat is all.\n\nSecond *paragraph*.' });
+	await replies.getByText('Second paragraph.').waitFor();
+	assert.equal(await replies.count(), 1);
+	assert.equal(await replies.locator('pre').innerText(), 'const a = 1;\nconst b = 2;');
+	assert.ok(await chat.locator('#messages').evaluate(el => {
+		const [note, reply] = [el.querySelector('.message.info'), el.querySelector('.message.streaming')];
+		return !!note && !!reply && !!(note.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING);
+	}), 'the remark is above the answer');
+	// The end of the answer changes nothing on screen: same nodes, same height, same HTML.
+	const whole = 'The parser reads each token.\n\n```js\nconst a = 1;\nconst b = 2;\n```\n\nThat is all.\n\nSecond *paragraph*.';
+	const look = () => replies.evaluate(el => ({ html: el.innerHTML, height: el.getBoundingClientRect().height }));
+	const streaming = await look();
+	await replies.locator('pre').evaluate(el => { /** @type {any} */ (el).marked = true; });
+	await deliver({ type: 'agentStepEnd', content: whole });
+	await chat.locator('.message.streaming').waitFor({ state: 'detached' });
+	assert.deepEqual(await look(), streaming);
+	assert.equal(await replies.locator('pre').evaluate(el => /** @type {any} */ (el).marked), true, 'finished blocks are not drawn again');
+
+	// The working line says what is happening; the task list counts, and folds away when done.
+	await deliver({ type: 'toolStart', id: 'w1', name: 'run_command', args: { command: 'npm test' } });
+	await chat.locator('.working-now', { hasText: 'Running npm test' }).waitFor();
+	const tasks = (a, b, c) => ({ type: 'todos', items: [{ content: 'Read the client', status: a }, { content: 'Cap the delay', status: b }, { content: 'Run the tests', status: c }] });
+	await deliver(tasks('completed', 'in_progress', 'pending'));
+	await chat.locator('.todo-title', { hasText: /1 of 3\s*Cap the delay/ }).waitFor();
+	assert.equal(await chat.locator('.todo-panel details').getAttribute('open'), '');
+	const edges = await chat.locator('#app').evaluate(() => ['.todo-panel', '#messages > .message.user .body'].map(q => Math.round(document.querySelector(q).getBoundingClientRect().right)));
+	assert.ok(Math.abs(edges[0] - edges[1]) <= 12, `the list lines up with the column: ${edges}`);
+	await shot('tasks');
+	await deliver(tasks('completed', 'completed', 'completed'));
+	await chat.locator('.todo-title', { hasText: /3 of 3\s*All done/ }).waitFor();
+	assert.equal(await chat.locator('.todo-panel details').getAttribute('open'), null, 'done: one line');
+	await deliver({ type: 'toolEnd', id: 'w1', name: 'run_command', result: 'ok', isError: false });
+
+	// A small move up is the reader leaving; new output does not pull them back.
+	await deliver({ type: 'agentStepStart' });
+	await deliver({ type: 'token', delta: Array.from({ length: 60 }, (_, i) => `Line ${i}`).join('\n\n') });
+	await replies.getByText('Line 59').waitFor();
+	const gap = () => chat.locator('#messages').evaluate(el => Math.round(el.scrollHeight - el.scrollTop - el.clientHeight));
+	assert.ok(await gap() <= 2, 'following');
+	await chat.locator('#messages').evaluate(el => { el.scrollTop -= 30; });
+	await wait(50);
+	await deliver({ type: 'token', delta: '\n\nOne more.' });
+	await replies.getByText('One more.').waitFor();
+	assert.ok(await gap() >= 28, 'stayed where the reader put it');
+	await chat.locator('.jump-latest').click();
+	assert.ok(await gap() <= 2);
+	hold = false;
+	await deliver({ type: 'agentStepEnd', content: '' });
+	await idle();
+
+	// 14. In a narrow window every picker can still be read.
 	await page.setViewportSize({ width: 640, height: 700 });
 	await page.waitForTimeout(300);
 	for (const id of ['approvalSelectButton', 'providerSelectButton', 'modelSelectButton']) {
