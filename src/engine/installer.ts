@@ -8,7 +8,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { pipeline } from 'stream';
 import * as zlib from 'zlib';
-import { TESTED_SDK_SERIES } from './sdkVersion';
+import { TESTED_SDK_SERIES, TESTED_SDK_VERSION } from './sdkVersion';
 
 /**
  * Installs the Claude Agent SDK into the app's own data folder, from the npm registry, without npm.
@@ -45,6 +45,8 @@ export interface InstallOptions {
 	readonly registry?: string;
 	/** `major.minor` of the version to install. Defaults to the series this integration was tested with. */
 	readonly series?: string;
+	/** The newest version allowed. Defaults to the release this Stormcoder was checked against. */
+	readonly newest?: string;
 	readonly platform?: NodeJS.Platform;
 	readonly arch?: string;
 	/** Whether the Linux libc is musl; detected when absent. */
@@ -52,6 +54,8 @@ export interface InstallOptions {
 	readonly fetchImpl?: typeof fetch;
 	readonly signal?: AbortSignal;
 	readonly onProgress?: (message: string) => void;
+	/** How long a file another program holds is waited for before giving up (tests shorten it). */
+	readonly lockWaitMs?: number;
 }
 
 /** What was installed. */
@@ -61,13 +65,17 @@ export interface InstallResult {
 	readonly dir: string;
 }
 
-/** The newest stable version in `series` (`0.3` matches `0.3.17`, not `0.30.1` or `0.3.1-beta`). */
-export function pickVersion(versions: readonly string[], series: string): string | undefined {
+/**
+ * The stable version to install from `series` (`0.3` matches `0.3.17`, not `0.30.1` or `0.3.1-beta`): the
+ * newest one that is not above `newest`, or, when the registry has only later ones, the closest of those.
+ */
+export function pickVersion(versions: readonly string[], series: string, newest?: string): string | undefined {
 	const matches = versions
 		.filter(v => /^\d+\.\d+\.\d+$/.test(v) && v.startsWith(`${series}.`))
 		.map(v => ({ v, patch: Number(v.slice(series.length + 1)) }))
 		.sort((a, b) => b.patch - a.patch);
-	return matches[0]?.v;
+	const cap = newest?.startsWith(`${series}.`) ? Number(newest.slice(series.length + 1)) : Infinity;
+	return (matches.find(m => m.patch <= cap) ?? matches.at(-1))?.v;
 }
 
 /** The name of the platform build among the SDK's optional dependencies, or undefined when there is none. */
@@ -476,6 +484,66 @@ export async function extractTarGz(file: string, dest: string, options: { strip?
 /** Serializes installs: two at once would race on the same folders. */
 let running: Promise<InstallResult> | undefined;
 
+/** What Windows answers while another program (an antivirus scan, a running engine) holds a file. */
+const LOCKED = new Set(['EPERM', 'EBUSY', 'EACCES', 'ENOTEMPTY']);
+
+/** How long a held file is waited for. A scan of a large new `.exe` takes a few seconds. */
+const LOCK_WAIT_MS = 15_000;
+
+/** Renames a folder, waiting out a program that briefly holds something in it. */
+async function renamePatiently(from: string, to: string, waitMs: number): Promise<void> {
+	const giveUp = Date.now() + waitMs;
+	for (let pause = 100; ; pause = Math.min(pause * 2, 1_000)) {
+		try {
+			fs.renameSync(from, to);
+			return;
+		} catch (err) {
+			if (!LOCKED.has((err as NodeJS.ErrnoException).code ?? '')) {
+				throw err;
+			}
+			if (Date.now() + pause > giveUp) {
+				throw new Error(`Another program is holding the engine's files (${(err as Error).message}). Close running chats, wait for the antivirus scan to finish, then try again.`);
+			}
+		}
+		await new Promise(resolve => setTimeout(resolve, pause));
+	}
+}
+
+/** Deletes a folder that is no longer needed. One that is still held is left for the next install to delete. */
+function removeLeftover(folder: string): void {
+	try {
+		fs.rmSync(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+	} catch {
+		// Taking up space is all it does.
+	}
+}
+
+/**
+ * Tidies up after an install that was cut short: puts back the engine it had moved aside when no other is
+ * in place, and deletes what else it left. Never throws, and leaves an install that is running alone.
+ */
+export function recoverInstall(dir: string): void {
+	if (!running) {
+		tidy(dir);
+	}
+}
+
+/** The work of {@link recoverInstall}. */
+function tidy(dir: string): void {
+	try {
+		const left = fs.readdirSync(dir).filter(name => name.startsWith('.previous-') || name.startsWith('.staging-'));
+		const live = path.join(dir, 'node_modules');
+		const previous = left.filter(name => name.startsWith('.previous-') && fs.existsSync(path.join(dir, name, ...SDK_PACKAGE_NAME.split('/'), 'package.json')));
+		if (!fs.existsSync(live) && previous.length) {
+			fs.renameSync(path.join(dir, previous[0]), live);
+			left.splice(left.indexOf(previous[0]), 1);
+		}
+		left.forEach(name => removeLeftover(path.join(dir, name)));
+	} catch {
+		// Nothing installed yet, or still held: the engine is looked for, and reported, as usual.
+	}
+}
+
 /** Installs (or updates) the SDK. Concurrent calls share one run. */
 export function installClaudeSdk(options: InstallOptions): Promise<InstallResult> {
 	running ??= doInstall(options).finally(() => { running = undefined; });
@@ -497,7 +565,7 @@ async function doInstall(options: InstallOptions): Promise<InstallResult> {
 		`${registry}/${scoped(SDK_PACKAGE_NAME)}`, doFetch, options.signal, 'application/vnd.npm.install-v1+json',
 	);
 	const published = Object.entries(packument.versions ?? {}).filter(([, meta]) => !meta.deprecated).map(([version]) => version);
-	const version = pickVersion(published, series);
+	const version = pickVersion(published, series, options.newest ?? TESTED_SDK_VERSION);
 	if (!version) {
 		throw new Error(`No ${series}.x release of the Claude Agent SDK is available from the registry, which is the series this version of Stormcoder was tested with.`);
 	}
@@ -516,6 +584,7 @@ async function doInstall(options: InstallOptions): Promise<InstallResult> {
 	}
 
 	fs.mkdirSync(options.dir, { recursive: true });
+	tidy(options.dir);
 	const stamp = crypto.randomBytes(4).toString('hex');
 	const staging = path.join(options.dir, `.staging-${stamp}`);
 	const backup = path.join(options.dir, `.previous-${stamp}`);
@@ -539,18 +608,20 @@ async function doInstall(options: InstallOptions): Promise<InstallResult> {
 			throw new Error('The downloaded package is not the one the registry described, so it was not installed.');
 		}
 		// Build complete: swap it in, keeping the old one until the new one is in place.
+		const patience = options.lockWaitMs ?? LOCK_WAIT_MS;
 		if (fs.existsSync(live)) {
-			fs.renameSync(live, backup);
+			await renamePatiently(live, backup, patience);
 		}
 		try {
-			fs.renameSync(path.join(staging, 'node_modules'), live);
+			await renamePatiently(path.join(staging, 'node_modules'), live, patience);
 		} catch (err) {
 			if (fs.existsSync(backup)) {
-				fs.renameSync(backup, live);
+				// Should even this fail, `recoverInstall` puts it back at the next start.
+				await renamePatiently(backup, live, patience).catch(() => undefined);
 			}
 			throw err;
 		}
-		fs.rmSync(backup, { recursive: true, force: true });
+		removeLeftover(backup);
 		try {
 			fs.writeFileSync(path.join(options.dir, 'install.json'), JSON.stringify({ version, platformPackage: platformName, installedAt: new Date().toISOString() }, null, 2));
 		} catch {
@@ -560,6 +631,6 @@ async function doInstall(options: InstallOptions): Promise<InstallResult> {
 		report(`Installed Claude Agent SDK ${version}.`);
 		return { version, platformPackage: platformName, dir: options.dir };
 	} finally {
-		fs.rmSync(staging, { recursive: true, force: true });
+		removeLeftover(staging);
 	}
 }
