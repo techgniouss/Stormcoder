@@ -89,6 +89,9 @@ export function gitReads(args: string[], cwd: string, scope: ReadOnlyScope): boo
 			paths = Math.min(paths, words.length);
 			continue;
 		}
+		if (paths !== Infinity && arg.startsWith('-')) {
+			return false; // a file name there, and no option any more
+		}
 		const value = rule.values?.find(([option]) => option.test(arg))?.[1];
 		if (value) {
 			// Its value is the next word, whatever that looks like.
