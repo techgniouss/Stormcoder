@@ -536,10 +536,9 @@ function inFolder(folder: vscode.WorkspaceFolder, relative: string, multiRoot: b
  * when there is no workspace or the path is empty.
  *
  * Three forms are accepted, in order: an absolute path inside one of the folders (models do
- * emit these, and rebasing one onto the root used to produce a nonsense path that simply
- * failed to open); a `folderName/…` path, which is the form search and glob results take
- * when several folders are open; and finally a plain relative path, which belongs to the
- * first folder exactly as it always has.
+ * emit these; one outside every folder is undefined, never rebased onto the root); a
+ * `folderName/…` path, which is the form search and glob results take when several folders are
+ * open; and finally a plain relative path, which belongs to the first folder.
  *
  * The folder-name branch is skipped entirely for single-root workspaces, so the common case
  * behaves identically to before. With several folders open, a first segment that happens to
@@ -552,16 +551,18 @@ export function resolveWorkspacePath(rawPath: string): WorkspacePath | undefined
 		return undefined;
 	}
 	const multiRoot = folders.length > 1;
-	const raw = rawPath.trim().replace(/\\/g, '/');
+	let raw = rawPath.trim().replace(/\\/g, '/');
+	if (folders.some(f => isWindowsPath(f.uri.fsPath))) {
+		// How Git Bash, WSL and Cygwin print `C:\Users\me`: the shell's own `pwd` is where models get it.
+		raw = raw.replace(/^\/(?:mnt\/|cygdrive\/)?([a-zA-Z])(?=\/|$)/, '$1:');
+	}
 
-	// An absolute path is only honoured when it actually lands inside a folder; anything
-	// else falls through and is treated as relative, so `/etc/passwd` still normalizes to
-	// `etc/passwd` and is then reported as missing rather than read.
-	if (/^([a-zA-Z]:\/|\/)/.test(raw)) {
+	// An absolute path (or one in the home folder) is only honoured when it lands inside a
+	// folder. Treated as relative, `/tmp/x` became `<project>/tmp/x`: a write there made a junk
+	// copy, was approved as a workspace edit and was reported as done.
+	if (/^([a-zA-Z]:|~)?\/|^[a-zA-Z]:$/.test(raw)) {
 		const folder = folderContaining(raw, folders);
-		if (folder) {
-			return inFolder(folder, raw.slice(folder.uri.fsPath.replace(/[\\/]+$/, '').length), multiRoot);
-		}
+		return folder && inFolder(folder, raw.slice(folder.uri.fsPath.replace(/[\\/]+$/, '').length), multiRoot);
 	}
 
 	const clean = normalizeWorkspacePath(rawPath);

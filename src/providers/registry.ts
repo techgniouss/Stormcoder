@@ -14,6 +14,7 @@ import { CLOUDFLARE_ACCOUNT_PLACEHOLDER, CloudflareProvider } from './cloudflare
 import { CooldownTracker } from './cooldown';
 import { pickDefaultModel } from './defaultModel';
 import { clampEffort } from './effort';
+import { ENV_VARS } from './envKeys';
 import { ProviderError } from './errors';
 import { CopilotProvider } from './copilot';
 import { OAuthProxyChatProvider } from './oauthProxy';
@@ -41,26 +42,6 @@ const SECRET_PREFIX = 'stormcoder.apiKey.';
 const EXTRA_KEY_PREFIX = 'stormcoder.apiKeysExtra.';
 /** Display names for credentials that came from a browser sign-in, keyed by {@link keyId}. */
 const LABEL_PREFIX = 'stormcoder.apiKeyLabels.';
-
-/**
- * Environment variables that can supply a provider's key, as a convenient escape hatch for
- * power users and CI. Each name is the one that provider's own SDK already reads, so an
- * environment set up for the vendor's CLI works here unchanged. Providers absent from this
- * map are configured through the panel only.
- */
-const ENV_VARS: Record<string, string | undefined> = {
-	openai: 'OPENAI_API_KEY',
-	anthropic: 'ANTHROPIC_API_KEY',
-	nvidia: 'NVIDIA_API_KEY',
-	gemini: 'GEMINI_API_KEY',
-	openrouter: 'OPENROUTER_API_KEY',
-	kimi: 'MOONSHOT_API_KEY',
-	qwen: 'DASHSCOPE_API_KEY',
-	groq: 'GROQ_API_KEY',
-	mistral: 'MISTRAL_API_KEY',
-	cloudflare: 'CLOUDFLARE_API_TOKEN',
-	custom: 'CUSTOM_API_KEY',
-};
 
 /**
  * Providers with no `<id>.baseUrl` setting in package.json, so the panel's base-URL field

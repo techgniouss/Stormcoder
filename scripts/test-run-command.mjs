@@ -323,6 +323,58 @@ if (process.platform !== 'win32') {
 	const broken = { ...approver, watchCommand: async () => { throw new Error('no git'); } };
 	assert.strictEqual((await inRun('run_command', { command: 'node --version' }, limits, broken)).isError, false, 'a command never fails over it');
 }
+// The keys this app takes from the environment are its own: commands do not get them unless the user says so.
+{
+	script('env.js', "console.log(['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'CLOUDFLARE_API_TOKEN', 'MY_API_KEY', 'GIT_PAGER'].map(n => n + '=' + (process.env[n] ?? 'unset')).join(' ')); process.exit(Number(process.argv[2]));");
+	const given = { OPENAI_API_KEY: 'sk-1', ANTHROPIC_API_KEY: 'sk-2', CLOUDFLARE_API_TOKEN: 'sk-3', MY_API_KEY: 'mine' };
+	Object.assign(process.env, given);
+	try {
+		const kept = await run({ command: 'node env.js 0' });
+		assert.match(kept.result, /OPENAI_API_KEY=unset ANTHROPIC_API_KEY=unset CLOUDFLARE_API_TOKEN=unset MY_API_KEY=mine GIT_PAGER=cat/);
+		assert.doesNotMatch(kept.result, /passProviderKeys/, 'nothing is said when nothing went wrong');
+		assert.match((await run({ command: 'node env.js 1' })).result, /OPENAI_API_KEY, ANTHROPIC_API_KEY, CLOUDFLARE_API_TOKEN are set on this computer but not passed[\s\S]*passProviderKeys/);
+		const id = /as "(bg\d+)"/.exec((await run({ command: 'node env.js 0', background: true })).result)[1];
+		assert.match((await executeTool({ id: '1', name: 'command_output', args: { id, waitMs: 5_000 } }, approver)).result, /OPENAI_API_KEY=unset/);
+		settings['agent.passProviderKeys'] = true;
+		assert.match((await run({ command: 'node env.js 0' })).result, /OPENAI_API_KEY=sk-1/);
+	} finally {
+		delete settings['agent.passProviderKeys'];
+		Object.keys(given).forEach(name => delete process.env[name]);
+	}
+}
+
+// A check piped through another program: its failure is reported where the shell can, and where it cannot
+// the result says that the exit code proves nothing.
+{
+	const { PIPED_CHECK_PREFIX } = await import('../out/agent/tools.js');
+	const { WorkLog } = await import('../out/agent/workLog.js');
+	fs.writeFileSync(path.join(workspace, 'package.json'), JSON.stringify({ scripts: { test: 'node check.js' } }));
+	script('check.js', "console.log('3 failing'); process.exit(1);");
+	const verified = res => {
+		const log = new WorkLog();
+		log.record({ id: '1', name: 'run_command', args: { command: 'npm test 2>&1 | tail -5' } }, res.result, res.isError);
+		return log.verified();
+	};
+	const plain = await run({ command: 'npm test 2>&1 | tail -5' });
+	assert.ok(plain.isError || plain.result.includes(PIPED_CHECK_PREFIX), plain.result);
+	assert.strictEqual(verified(plain), false);
+	const bash = ['/bin/bash', '/usr/bin/bash'].find(f => fs.existsSync(f));
+	if (bash) {
+		settings['agent.shell'] = bash;
+		const failed = await run({ command: 'npm test 2>&1 | tail -5' });
+		assert.strictEqual(failed.isError, true, failed.result);
+		assert.match(failed.result, /3 failing[\s\S]*\[exit code 1\]/);
+		script('check.js', "console.log('all passing');");
+		const passed = await run({ command: 'npm test 2>&1 | tail -5' });
+		assert.strictEqual(passed.isError, false);
+		assert.strictEqual(verified(passed), true, passed.result);
+		assert.strictEqual((await run({ command: 'grep nothing check.js | head -3' })).isError, false, 'other pipes report as they always did');
+		delete settings['agent.shell'];
+	}
+}
+
+// `["bash", "-lc", "…"]` is one command, not three steps.
+assert.match((await run({ command: ['bash', '-lc', 'echo one && echo two'] })).result, /one\r?\ntwo/);
 stopBackgroundCommands();
 assert.ok(SeenFiles);
 

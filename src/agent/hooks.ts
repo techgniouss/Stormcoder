@@ -5,6 +5,7 @@
 
 import { spawn } from 'child_process';
 import * as vscode from 'vscode';
+import { withoutProviderKeys } from './commandEnv';
 
 /** When a hook runs. */
 export type HookEvent = 'PreToolUse' | 'PostToolUse';
@@ -118,7 +119,7 @@ function runOne(hook: HookSpec, input: Record<string, unknown>, cwd: string, sig
 		};
 		let child: ReturnType<typeof spawn>;
 		try {
-			child = spawn(hook.command, { cwd, shell: true, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+			child = spawn(hook.command, { cwd, shell: true, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: withoutProviderKeys() });
 		} catch (err) {
 			resolve({ code: null, output: '', failure: `could not start (${err instanceof Error ? err.message : String(err)})` });
 			return;

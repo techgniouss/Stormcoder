@@ -127,6 +127,7 @@
 		"stormcoder.guardrails.allowedCommands": [],
 		"stormcoder.agent.sandbox": "off",
 		"stormcoder.agent.sandboxWritablePaths": [],
+		"stormcoder.agent.passProviderKeys": false,
 		"stormcoder.agent.undoCommands": true,
 		"stormcoder.hooks": [],
 		"stormcoder.guardrails.protectedPaths": [
@@ -640,6 +641,10 @@
 		"stormcoder.agent.sandboxWritablePaths": {
 			"type": "array",
 			"description": "%config.agent.sandboxWritablePaths%"
+		},
+		"stormcoder.agent.passProviderKeys": {
+			"type": "boolean",
+			"description": "%config.agent.passProviderKeys%"
 		},
 		"stormcoder.agent.undoCommands": {
 			"type": "boolean",

@@ -378,7 +378,8 @@ function reset(initial = {}, options = {}) {
 	globMatches = [];
 	const miss = await run('glob_files', { pattern: 'tools.ts' });
 	assert.strictEqual(miss.isError, false, 'no matches is an answer, not a failure');
-	assert.match(miss.result, /\*\*\/tools\.ts/, 'the model is told how to match at any depth');
+	assert.match(String(lastGlob), /\*\*\/tools\.ts/, 'a lone name is looked for at any depth');
+	assert.match(miss.result, /No files match "tools\.ts"/);
 }
 
 // 21. glob_files confines results to the workspace, and — like read_file and search_files —
@@ -449,8 +450,15 @@ function reset(initial = {}, options = {}) {
 {
 	reset({ '/repo/a.ts': 'if (a) {\r\n\t\tgo();\r\n\t}\r\n' });
 	// The model has `}` deeper than `go();`; the file has it shallower — no uniform shift.
-	await run('edit_file', { path: 'a.ts', oldText: 'go();\n\t}', newText: 'stop();\n\t}' });
+	// (The trailing space keeps it from being an exact match.)
+	await run('edit_file', { path: 'a.ts', oldText: 'go(); \n\t}', newText: 'stop();\n\t}' });
 	assert.strictEqual(files.get('/repo/a.ts'), 'if (a) {\r\nstop();\r\n\t}\r\n');
+
+	// Without it the text is in the file to the letter but for the CRLF, so it is an exact match and
+	// may start in the middle of a line, as in an LF file.
+	reset({ '/repo/a.ts': 'if (a) {\r\n\t\tgo();\r\n\t}\r\n' });
+	await run('edit_file', { path: 'a.ts', oldText: 'go();\n\t}', newText: 'stop();\n\t}' });
+	assert.strictEqual(files.get('/repo/a.ts'), 'if (a) {\r\n\t\tstop();\r\n\t}\r\n');
 }
 
 // 24c. Exact matches are not reindented — the model asked for that text byte for byte —
