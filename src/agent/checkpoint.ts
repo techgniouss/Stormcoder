@@ -14,6 +14,12 @@ export interface FileWrite {
 	readonly before: string | undefined;
 	/** Text the write left behind. */
 	readonly after: string;
+	/**
+	 * The exact bytes either side of the write, given when the text above cannot stand for them (a UTF-16 or
+	 * Windows-1252 file). Only the Claude Code engine changes such files; Stormcoder's own tools refuse them.
+	 */
+	readonly beforeBytes?: Uint8Array;
+	readonly afterBytes?: Uint8Array;
 }
 
 /** What {@link RunCheckpoint.restore} did, per file. */
@@ -47,7 +53,7 @@ export interface CheckpointFs {
  * `git checkout`) is outside what can be captured honestly, and the notice says so.
  */
 export class RunCheckpoint {
-	private readonly files = new Map<string, { uri: vscode.Uri; path: string; before: string | undefined; after: string }>();
+	private readonly files = new Map<string, { uri: vscode.Uri; path: string; before: string | undefined; after: string; beforeBytes?: Uint8Array; afterBytes?: Uint8Array }>();
 
 	/** Records a write. The first write to a file fixes its "before"; every later one moves its "after". */
 	record(write: FileWrite): void {
@@ -58,6 +64,8 @@ export class RunCheckpoint {
 			path: write.path,
 			before: earlier ? earlier.before : write.before,
 			after: write.after,
+			beforeBytes: earlier ? earlier.beforeBytes : write.beforeBytes,
+			afterBytes: write.afterBytes,
 		});
 	}
 
@@ -82,14 +90,17 @@ export class RunCheckpoint {
 	async restore(fs: CheckpointFs = vscode.workspace.fs): Promise<RestoreReport> {
 		const report = { restored: [] as string[], removed: [] as string[], skipped: [] as string[], failed: [] as string[] };
 		for (const file of this.files.values()) {
-			let current: string | undefined;
+			let unchanged = false;
 			try {
-				// `ignoreBOM` keeps a leading U+FEFF, matching the text the file tools recorded.
-				current = new TextDecoder('utf-8', { ignoreBOM: true }).decode(await fs.readFile(file.uri));
+				const bytes = await fs.readFile(file.uri);
+				unchanged = file.afterBytes
+					? bytes.length === file.afterBytes.length && file.afterBytes.every((byte, i) => byte === bytes[i])
+					// `ignoreBOM` keeps a leading U+FEFF, matching the text the file tools recorded.
+					: new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes) === file.after;
 			} catch {
-				current = undefined;
+				unchanged = false;
 			}
-			if (current !== file.after) {
+			if (!unchanged) {
 				report.skipped.push(file.path);
 				continue;
 			}
@@ -98,7 +109,7 @@ export class RunCheckpoint {
 					await fs.delete(file.uri, { useTrash: true });
 					report.removed.push(file.path);
 				} else {
-					await fs.writeFile(file.uri, new TextEncoder().encode(file.before));
+					await fs.writeFile(file.uri, file.beforeBytes ?? new TextEncoder().encode(file.before));
 					report.restored.push(file.path);
 				}
 			} catch (err) {

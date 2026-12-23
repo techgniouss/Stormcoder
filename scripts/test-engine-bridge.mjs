@@ -15,7 +15,7 @@ const originalLoad = Module._load;
 Module._load = function (request, parent, isMain) {
 	if (request === 'vscode') {
 		const Uri = {
-			file: p => ({ fsPath: p, toString: () => `file://${p}` }),
+			file: p => ({ fsPath: p, scheme: 'file', toString: () => `file://${p}` }),
 			joinPath: (base, ...parts) => ({ fsPath: path.join(base.fsPath, ...parts), toString: () => '' }),
 		};
 		return {
@@ -32,7 +32,8 @@ Module._load = function (request, parent, isMain) {
 	return originalLoad(request, parent, isMain);
 };
 
-const { decideToolUse, FileTracker, relativeToRoot, toStormcoderCall } = await import(new URL('../out/engine/toolBridge.js', import.meta.url));
+const { decideToolUse, FileTracker, protectedTarget, relativeToRoot, toStormcoderCall } = await import(new URL('../out/engine/toolBridge.js', import.meta.url));
+const { RunCheckpoint } = await import(new URL('../out/agent/checkpoint.js', import.meta.url));
 const { loadGuardrails, checkCommand } = await import(new URL('../out/agent/guardrails.js', import.meta.url));
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-'));
@@ -158,7 +159,7 @@ await test('commands: asked about unless yolo; background commands refused; empt
 	await decideToolUse('Bash', { command: 'npm test' }, ctx({ guardrails: policy('auto-edits'), approver: a }));
 	assert.equal(a.asked.length, 1);
 	assert.equal(a.asked[0].kind, 'command');
-	assert.match(a.asked[0].signature, /^run_command:npm@/);
+	assert.ok(a.asked[0].signature.endsWith(`@${root}`), 'an approval holds for this folder');
 	assert.equal(a.asked[0].preview, 'npm test');
 	const y = approver();
 	await decideToolUse('Bash', { command: 'npm test' }, ctx({ guardrails: policy('yolo'), approver: y }));
@@ -166,6 +167,117 @@ await test('commands: asked about unless yolo; background commands refused; empt
 	assert.equal((await decideToolUse('Bash', { command: 'npm run dev', run_in_background: true }, ctx({ guardrails: policy('yolo') }))).behavior, 'deny');
 	assert.equal((await decideToolUse('Bash', { command: '  ' }, ctx())).behavior, 'deny');
 	assert.equal((await decideToolUse('Bash', { command: 'ls' }, ctx({ approver: approver({ approved: false }) }))).behavior, 'deny');
+});
+
+await test('"Allow for this run" covers the exact command, not every command of that program', async () => {
+	const signature = async command => {
+		const a = approver();
+		await decideToolUse('Bash', { command }, ctx({ approver: a }));
+		return a.asked[0].signature;
+	};
+	assert.equal(await signature('npm test'), await signature('npm  test'));
+	assert.notEqual(await signature('npm test'), await signature('npm install evil-pkg'));
+	assert.notEqual(await signature('git status'), await signature('git push origin HEAD'));
+	assert.notEqual(await signature('node a.js'), await signature('node -e "1"'));
+});
+
+await test('writes: a link to a protected file, or out of the project, is refused; one that stays inside is fine', async () => {
+	const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-out-'));
+	fs.writeFileSync(path.join(root, '.env'), 'SECRET=1');
+	fs.mkdirSync(path.join(root, 'real'), { recursive: true });
+	const refusedLinks = ['linkdir/new.txt'];
+	try {
+		fs.symlinkSync(path.join(root, '.env'), path.join(root, 'notes.txt'));
+		refusedLinks.push('notes.txt');
+	} catch (err) {
+		if (err.code !== 'EPERM') { throw err; } // Windows lets only some accounts link to a file
+	}
+	fs.symlinkSync(outside, path.join(root, 'linkdir'), 'junction');
+	fs.symlinkSync(path.join(root, 'real'), path.join(root, 'inside'), 'junction');
+	for (const p of ['always', 'auto-edits', 'yolo']) {
+		for (const file of refusedLinks) {
+			const a = approver();
+			const v = await decideToolUse('Write', { file_path: file, content: 'x' }, ctx({ guardrails: policy(p), approver: a }));
+			assert.equal(v.behavior, 'deny', `${p}: ${file}`);
+			assert.match(v.message, /through a link/);
+			assert.equal(a.asked.length, 0, 'refused before the user is asked');
+		}
+		assert.equal((await decideToolUse('Write', { file_path: 'inside/ok.txt', content: 'x' }, ctx({ guardrails: policy(p) }))).behavior, 'allow');
+	}
+	fs.rmSync(path.join(root, '.env'));
+});
+
+await test('questions: each goes to the user as a card, and the answers go back in the call\'s input', async () => {
+	const seen = [];
+	const a = { ...approver(), ask: async q => { seen.push(q); return seen.length === 1 ? 'Blue' : 'Tabs, Semicolons'; } };
+	const input = {
+		questions: [
+			{ question: 'Which colour?', header: 'Colour', options: [{ label: 'Red', description: 'warm' }, { label: 'Blue' }], multiSelect: false },
+			{ question: 'Which style?', header: 'Style', options: ['A', 'B', 'C', 'D', 'E'].map(label => ({ label })), multiSelect: true },
+		],
+	};
+	const v = await decideToolUse('AskUserQuestion', input, ctx({ readOnly: true, trusted: false, approver: a }));
+	assert.equal(v.behavior, 'allow', 'a question changes nothing, so it is open to every chat');
+	assert.deepEqual(v.updatedInput, { ...input, answers: { 'Which colour?': 'Blue', 'Which style?': 'Tabs, Semicolons' } });
+	assert.deepEqual(seen[0].options, [{ label: 'Red', description: 'warm' }, { label: 'Blue', description: undefined }]);
+	assert.equal(seen[1].options.length, 4);
+	assert.match(seen[1].detail, /E/, 'what did not fit on a button is still shown');
+	assert.equal(seen[1].multiSelect, true);
+	const dismissed = await decideToolUse('AskUserQuestion', input, ctx());
+	assert.equal(dismissed.behavior, 'deny');
+	assert.match(dismissed.message, /most reasonable option/);
+	assert.equal((await decideToolUse('AskUserQuestion', input, ctx({ approver: a }), { fromSubagent: true })).behavior, 'deny');
+	assert.equal((await decideToolUse('AskUserQuestion', {}, ctx({ approver: a }))).behavior, 'deny');
+});
+
+await test('a sub-agent is started in the foreground, so its card holds its report', async () => {
+	const v = await decideToolUse('Agent', { prompt: 'look', run_in_background: true }, ctx({ state: { subagents: 0 } }));
+	assert.deepEqual(v.updatedInput, { prompt: 'look', run_in_background: false });
+});
+
+await test('protectedTarget: a protected file stays refused however a command reaches it', () => {
+	assert.ok(protectedTarget(path.join(root, '.git', 'hooks', 'pre-commit'), ctx()));
+	assert.ok(protectedTarget(path.join(root, '.env'), ctx()));
+	assert.equal(protectedTarget(path.join(root, '.husky', 'pre-commit'), ctx()), undefined);
+	assert.equal(protectedTarget('/elsewhere/x', ctx()), undefined);
+});
+
+await test('Undo gives back the exact bytes of a file that is not UTF-8', async () => {
+	const vscodeFs = {
+		readFile: async uri => fs.readFileSync(uri.fsPath),
+		writeFile: async (uri, bytes) => fs.writeFileSync(uri.fsPath, bytes),
+		delete: async uri => fs.rmSync(uri.fsPath),
+	};
+	const samples = {
+		'latin.txt': [Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]), Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x73, 0x0a])],
+		'utf16.rc': [Buffer.from('\ufeffone', 'utf16le'), Buffer.from('\ufefftwo', 'utf16le')],
+		'bom.txt': [Buffer.from('\ufeffa\r\n', 'utf8'), Buffer.from('\ufeffb\r\n', 'utf8')],
+	};
+	for (const [name, [before, after]] of Object.entries(samples)) {
+		const file = path.join(root, name);
+		fs.writeFileSync(file, before);
+		const checkpoint = new RunCheckpoint();
+		const tracker = new FileTracker(root, { ...approver(), recordWrite: w => checkpoint.record(w) });
+		await tracker.before('1', 'Edit', { file_path: name });
+		fs.writeFileSync(file, after);
+		await tracker.after('1');
+		// A second edit of the same file keeps the first "before".
+		await tracker.before('2', 'Edit', { file_path: name });
+		fs.writeFileSync(file, Buffer.concat([after, after]));
+		await tracker.after('2');
+		assert.deepEqual((await checkpoint.restore(vscodeFs)).restored, [name]);
+		assert.deepEqual(fs.readFileSync(file), before, name);
+	}
+	// Changed since the run, even in a way that decodes to the same text: left alone.
+	const file = path.join(root, 'latin.txt');
+	const checkpoint = new RunCheckpoint();
+	const tracker = new FileTracker(root, { ...approver(), recordWrite: w => checkpoint.record(w) });
+	await tracker.before('3', 'Edit', { file_path: 'latin.txt' });
+	fs.writeFileSync(file, Buffer.from([0xe9]));
+	await tracker.after('3');
+	fs.writeFileSync(file, Buffer.from([0xe8]));
+	assert.deepEqual((await checkpoint.restore(vscodeFs)).skipped, ['latin.txt']);
+	assert.deepEqual(fs.readFileSync(file), Buffer.from([0xe8]));
 });
 
 await test('an allow-list of commands is honoured', async () => {
