@@ -28,13 +28,47 @@ function el(tag, className, text) {
  *   reviewOnDesktop?: boolean, hiddenBytes?: number }} PromptRequest
  */
 
+/** What a card says when it was settled by anything but this phone's own answer. */
+const SETTLED_ELSEWHERE = 'Already answered on another device, or no longer needed.';
+
 /**
- * Creates the prompt-card controller. Mirrors `prompts.js`'s `create(deps)` shape.
- * @param {{ container: { appendChild(node: any): void }, post: (message: any) => void }} deps
+ * Creates the prompt-card controller. Mirrors `prompts.js`'s `create(deps)` shape, except that an
+ * answer has to travel: `post` returns false if there is no connection to send it over, and otherwise
+ * calls one of its handlers once it is known whether the answer arrived. A card says "Allowed" only
+ * after the desktop confirmed that this answer is the one that counted.
+ * @param {{ container: { appendChild(node: any): void },
+ *   post: (message: any, handlers: { settled(applied: boolean): void, lost(gaveUp: boolean): void }) => unknown }} deps
  */
 export function create(deps) {
-	/** @type {Map<string, { request: PromptRequest, card: any }>} */
+	/** `sending`: the answer is on its way, and the card can be neither answered again nor retired as stale. @type {Map<string, { request: PromptRequest, card: any, sending?: boolean, state?: any }>} */
 	const open = new Map();
+
+	/** Every button and input inside `node`. */
+	function controls(node, out = []) {
+		for (const child of node.children || []) {
+			if (child.tagName === 'BUTTON' || child.tagName === 'INPUT') { out.push(child); }
+			controls(child, out);
+		}
+		return out;
+	}
+
+	/** Shows one line at the bottom of an open card: that its answer is being sent, or was not. */
+	function setState(entry, text) {
+		if (!entry.state) {
+			entry.state = el('div', 'prompt-state');
+			entry.state.setAttribute('role', 'status');
+			entry.card.appendChild(entry.state);
+		}
+		entry.state.textContent = text;
+	}
+
+	/** Locks or unlocks a card while its answer is on its way. */
+	function setSending(entry, on) {
+		entry.sending = on;
+		entry.card.classList.toggle('prompt-sending', on);
+		entry.card.classList.toggle('prompt-open', !on);
+		for (const control of controls(entry.card)) { control.disabled = on; }
+	}
 
 	/**
 	 * @param {string} id
@@ -46,6 +80,7 @@ export function create(deps) {
 		open.delete(id);
 		const { card } = entry;
 		card.classList.remove('prompt-open');
+		card.classList.remove('prompt-sending');
 		card.classList.add('prompt-answered');
 		card.replaceChildren();
 		card.appendChild(el('div', 'prompt-resolved', summary));
@@ -58,8 +93,22 @@ export function create(deps) {
 	 * @param {string} summary
 	 */
 	function answer(id, response, summary) {
-		if (!retire(id, summary)) { return; }
-		deps.post({ type: 'promptResponse', promptId: id, response });
+		const entry = open.get(id);
+		if (!entry || entry.sending) { return; }
+		setSending(entry, true);
+		setState(entry, `Sending: ${summary}`);
+		const sent = deps.post({ type: 'promptResponse', promptId: id, response }, {
+			settled(applied) { retire(id, applied ? summary : SETTLED_ELSEWHERE); },
+			lost() {
+				if (open.get(id) !== entry) { return; }
+				setSending(entry, false);
+				setState(entry, 'Your answer did not reach your computer. Answer again.');
+			},
+		});
+		if (sent === false) {
+			setSending(entry, false);
+			setState(entry, 'Not connected, so nothing was sent. Answer again once connected.');
+		}
 	}
 
 	/**
@@ -187,8 +236,20 @@ export function create(deps) {
 		 * @param {string} [reason]
 		 */
 		cancel(id, reason) {
-			const summary = reason === 'answered' ? 'Answered on another device.' : 'Cancelled — the run was stopped.';
-			retire(id, summary);
+			// The desktop tells every device that a prompt was answered, this one included. While this
+			// phone's own answer is on its way, its confirmation says whose answer it was.
+			if (reason === 'answered' && open.get(id)?.sending) { return; }
+			retire(id, reason === 'answered' ? 'Answered on another device.' : 'Cancelled — the run was stopped.');
+		},
+		/**
+		 * Retires every card the desktop no longer waits on: it was settled while this phone was not
+		 * connected to hear about it.
+		 * @param {string[]} ids the prompts still waiting
+		 */
+		retain(ids) {
+			for (const [id, entry] of [...open]) {
+				if (!entry.sending && !ids.includes(id)) { retire(id, 'No longer waiting for an answer.'); }
+			}
 		},
 		/** @param {string} id */
 		has(id) { return open.has(id); },
