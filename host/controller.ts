@@ -8,9 +8,10 @@ import * as path from 'path';
 import * as repo from '../src/git/repo';
 import { USAGE_FILE, UsageLog, usageReport } from '../src/usage/usageLog';
 import { voiceProvider } from '../src/voice/transcribe';
-import { configureHost, HostEnvironment, readJsonFile, UiEvent, ViewId, writeJsonFile } from './env';
+import { configureHost, HostEnvironment, quarantineFile, readJsonFileChecked, stripBom, UiEvent, ViewId, writeJsonFile } from './env';
 import { attentionFor, AttentionKind, attentionLevel, AttentionThrottle } from './attention';
 import { isPageId, MAX_PAGE_BYTES } from './pages';
+import { RunTracker, StopReason } from './runs';
 import { cancelProgress, commands, createContext, deliverToView, deliverUri, ExtensionContext, registeredCommands, reloadSettings, resetHost, runCommand, settingDefaults, workspace } from './vscode';
 import COMMAND_LIST from './command-list.json';
 import type { UpdateService } from './updater';
@@ -34,7 +35,16 @@ export interface ControllerOptions {
 	pickFolder(): Promise<string | undefined>;
 	pickFiles(opts: { title?: string; folders: boolean; files: boolean; many: boolean; defaultPath?: string }): Promise<string[] | undefined>;
 	confirmTrust(folder: string): Promise<'trust' | 'readonly' | 'cancel'>;
+	/**
+	 * Asks whether to stop the `running` chats that are still working. Only called when there
+	 * are some. Without it, nothing is asked.
+	 */
+	confirmStop?(running: number, reason: StopReason): Promise<boolean>;
+	/** Holds the computer awake while true: chats are running, and `stormcoder.agent.keepAwake` allows it. */
+	keepAwake?(on: boolean): void;
 	showFatal(title: string, detail: string): void;
+	/** The engine's `fetch`; see {@link HostEnvironment.fetch}. */
+	fetch?: HostEnvironment['fetch'];
 	onExternalActivity?(): void;
 	/**
 	 * A chat wants the user back: a run is waiting for an approval or an answer, or it finished.
@@ -53,6 +63,39 @@ interface AppState {
 	folder?: string;
 	recent: string[];
 	trusted: string[];
+}
+
+/** Reads the saved state, dropping whatever is not the shape it should be. A file that is not JSON is kept aside, as other state files are. */
+function readAppState(file: string): AppState {
+	const read = readJsonFileChecked<unknown>(file, {});
+	const damaged = read.error !== undefined && !/\b(EBUSY|EACCES|EPERM|EMFILE|ENFILE|EIO|EAGAIN|EISDIR)\b/.test(read.error);
+	if (damaged) {
+		console.error(`app-state.json could not be read (${read.error}); ${quarantineFile(file) ? 'kept aside' : 'left in place'} and starting with an empty list of projects.`);
+	}
+	const raw = (typeof read.value === 'object' && read.value !== null ? read.value : {}) as Record<string, unknown>;
+	const folders = (value: unknown): string[] => Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string' && v !== '') : [];
+	return { folder: typeof raw.folder === 'string' && raw.folder ? raw.folder : undefined, recent: folders(raw.recent), trusted: folders(raw.trusted) };
+}
+
+/**
+ * Whether two paths name the same folder, however they are spelled: a trailing slash, or
+ * another case where the disk ignores case. Paths that differ in case are compared on the
+ * disk itself, because this also decides whether a folder counts as trusted.
+ */
+function sameFolder(a: string, b: string): boolean {
+	const [x, y] = [path.resolve(a), path.resolve(b)];
+	if (x === y) {
+		return true;
+	}
+	if (x.toLowerCase() !== y.toLowerCase()) {
+		return false;
+	}
+	try {
+		const [p, q] = [fs.statSync(x, { bigint: true }), fs.statSync(y, { bigint: true })];
+		return p.ino !== 0n && p.ino === q.ino && p.dev === q.dev;
+	} catch {
+		return false;
+	}
 }
 
 interface EngineModule {
@@ -78,13 +121,18 @@ export class Controller {
 	private context: ExtensionContext | undefined;
 	private chain: Promise<void> = Promise.resolve();
 	private rendererReady = false;
+	private readonly runs = new RunTracker();
+	private awake = false;
+	private runsTimer: NodeJS.Timeout | undefined;
+	/** Set while the question about stopping runs is on screen, so a second one never joins it. */
+	private asking = false;
 	private readonly outbox: Array<{ channel: string; payload: unknown }> = [];
 	/** Messages held for a shell that has not connected are capped so a missing page cannot grow memory without bound. */
 	private static readonly OUTBOX_LIMIT = 500;
 
 	constructor(private readonly opts: ControllerOptions, private readonly engine: EngineModule, private readonly prepareHtml: (html: string) => string) {
 		this.stateFile = path.join(opts.userDataDir, 'app-state.json');
-		this.state = { recent: [], trusted: [], ...readJsonFile<Partial<AppState>>(this.stateFile, {}) };
+		this.state = readAppState(this.stateFile);
 		if (this.state.folder && !fs.existsSync(this.state.folder)) {
 			this.state.folder = undefined;
 		}
@@ -135,20 +183,80 @@ export class Controller {
 		}
 	}
 
-	/** Tells the embedder when a message bound for the chat view means a chat needs the user. */
-	private raiseAttention(message: unknown): void {
-		if (!this.opts.attention) {
-			return;
-		}
-		// Every streamed token passes through here, so the cheap check on the message comes
+	/** Tells the embedder when a message bound for the chat view means a chat needs the user, or that a run began or ended. */
+	private watchChat(message: unknown): void {
+		// Every streamed token passes through here, so the cheap checks on the message come
 		// first and the setting is read only for the few messages that could notify.
-		if (!attentionFor(message, 'all')) {
+		const run = this.runs.see(message);
+		if (run) {
+			// Not at once: the engine clears its own record of the run around the same moment.
+			this.scheduleRunCheck(100);
+		}
+		if (!this.opts.attention || !attentionFor(message, 'all')) {
 			return;
 		}
-		const kind = attentionFor(message, attentionLevel(workspace.getConfiguration('stormcoder').get('notifications')));
+		const kind = attentionFor(message, attentionLevel(workspace.getConfiguration('stormcoder').get('notifications')), run?.durationMs);
 		if (kind && this.attentionThrottle.allow(kind)) {
 			const sessionId = (message as { sessionId?: unknown }).sessionId;
 			this.opts.attention(kind, typeof sessionId === 'string' && sessionId ? sessionId : undefined);
+		}
+	}
+
+	// ------------------------------------------------------------------ runs in flight
+
+	/** How many chats have a run going, asked of the engine itself. */
+	async runsInFlight(): Promise<number> {
+		let count: unknown;
+		try {
+			count = await runCommand('stormcoder.runningChats');
+		} catch {
+			count = 0;
+		}
+		return typeof count === 'number' && count > 0 ? count : 0;
+	}
+
+	/** Counts the runs shortly, and keeps looking while there are any, to keep the computer awake for exactly as long. */
+	private scheduleRunCheck(delayMs: number): void {
+		if (!this.opts.keepAwake) {
+			return;
+		}
+		clearTimeout(this.runsTimer);
+		this.runsTimer = setTimeout(() => {
+			void this.runsInFlight().then(count => {
+				this.setAwake(count > 0 && workspace.getConfiguration('stormcoder').get('agent.keepAwake') !== 'off');
+				if (count) {
+					// A run whose end was missed must not keep the computer awake for good.
+					this.scheduleRunCheck(30_000);
+				}
+			});
+		}, delayMs);
+		this.runsTimer.unref?.();
+	}
+
+	private setAwake(on: boolean): void {
+		if (on !== this.awake) {
+			this.awake = on;
+			this.opts.keepAwake?.(on);
+		}
+	}
+
+	/**
+	 * Whether the app may go on with something that ends every run. Asks the user once when
+	 * chats are still working, and not at all otherwise.
+	 */
+	async mayStopRuns(reason: StopReason): Promise<boolean> {
+		if (!this.opts.confirmStop) {
+			return true;
+		}
+		if (this.asking) {
+			return false;
+		}
+		this.asking = true;
+		try {
+			const running = await this.runsInFlight();
+			return running === 0 || await this.opts.confirmStop(running, reason);
+		} finally {
+			this.asking = false;
 		}
 	}
 
@@ -170,7 +278,7 @@ export class Controller {
 			postToView: (view, message) => {
 				this.toRenderer('view:message', { view, message });
 				if (view === 'chat') {
-					this.raiseAttention(message);
+					this.watchChat(message);
 				}
 			},
 			setViewHtml: (view, html) => {
@@ -181,6 +289,7 @@ export class Controller {
 			readClipboard: this.opts.readClipboard,
 			writeClipboard: this.opts.writeClipboard,
 			trash: this.opts.trashItem,
+			fetch: this.opts.fetch,
 			...this.opts.codec,
 		};
 	}
@@ -263,6 +372,9 @@ export class Controller {
 	private teardownEngine(): void {
 		const context = this.context;
 		this.context = undefined;
+		clearTimeout(this.runsTimer);
+		this.runs.clear();
+		this.setAwake(false);
 		if (!context) {
 			return;
 		}
@@ -305,24 +417,66 @@ export class Controller {
 		this.teardownEngine();
 	}
 
+	/**
+	 * Stops the engine at once, without waiting for anything. For the moment the system is
+	 * shutting down and gives the app no time.
+	 */
+	shutdownNow(): void {
+		this.teardownEngine();
+	}
+
+	/**
+	 * Starts the engine when the app opens: on `folder` when one was named on the command
+	 * line, otherwise on the project that was open last.
+	 */
+	async launch(folder?: string): Promise<void> {
+		const known = folder && this.state.trusted.find(f => sameFolder(f, folder));
+		if (known && fs.existsSync(known)) {
+			return this.enter(known);
+		}
+		await this.start();
+		if (folder) {
+			await this.openFolder(folder);
+		}
+	}
+
 	async openFolder(folder?: string): Promise<void> {
-		const target = folder ?? await this.opts.pickFolder();
-		if (!target) {
+		const picked = folder ?? await this.opts.pickFolder();
+		if (!picked) {
 			return;
 		}
-		if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
-			this.opts.showFatal('Stormcoder', `${target} is not a folder.`);
+		if (!fs.existsSync(picked) || !fs.statSync(picked).isDirectory()) {
+			this.opts.showFatal('Stormcoder', `${picked} is not a folder.`);
 			return;
 		}
-		if (!this.state.trusted.includes(target)) {
+		// One spelling per folder (a trailing slash, or `c:` for `C:`), or trust and history would not be found again.
+		const target = [...this.state.trusted, ...this.state.recent].find(f => sameFolder(f, picked)) ?? path.resolve(picked);
+		// With an engine on it: at the start the folder is only the one remembered from last time.
+		const alreadyOpen = this.context !== undefined && this.state.folder !== undefined && sameFolder(this.state.folder, target);
+		const trusted = this.state.trusted.includes(target);
+		if (alreadyOpen && trusted) {
+			return;
+		}
+		let trust = false;
+		if (!trusted) {
 			const answer = await this.opts.confirmTrust(target);
-			if (answer === 'cancel') {
+			// Opening read-only what is already open read-only changes nothing either.
+			if (answer === 'cancel' || (answer === 'readonly' && alreadyOpen)) {
 				return;
 			}
-			if (answer === 'trust') {
-				this.state.trusted.push(target);
-			}
+			trust = answer === 'trust';
 		}
+		if (!await this.mayStopRuns('openFolder')) {
+			return;
+		}
+		if (trust) {
+			this.state.trusted.push(target);
+		}
+		await this.enter(target);
+	}
+
+	/** Makes `target` the open project. Every question has been answered by now. */
+	private async enter(target: string): Promise<void> {
 		this.state.folder = target;
 		this.state.recent = [target, ...this.state.recent.filter(f => f !== target)].slice(0, 12);
 		this.save();
@@ -338,6 +492,9 @@ export class Controller {
 	 * opened like any other), and the agent stays confined to it like any project.
 	 */
 	async newScratch(): Promise<void> {
+		if (!await this.mayStopRuns('scratch')) {
+			return;
+		}
 		const pad = (n: number) => String(n).padStart(2, '0');
 		const d = new Date();
 		const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
@@ -350,10 +507,13 @@ export class Controller {
 		if (!this.state.trusted.includes(dir)) {
 			this.state.trusted.push(dir);
 		}
-		await this.openFolder(dir);
+		await this.enter(dir);
 	}
 
 	async closeFolder(): Promise<void> {
+		if (!this.state.folder || !await this.mayStopRuns('closeFolder')) {
+			return;
+		}
 		this.state.folder = undefined;
 		this.save();
 		await this.start();
@@ -510,7 +670,10 @@ export class Controller {
 				if (id === 'app.state') { return this.publicState(); }
 				if (id === 'app.updateState') { return this.opts.updates?.state(); }
 				if (id === 'app.checkUpdates' && this.opts.updates) { return this.opts.updates.check(true); }
-				if (id === 'app.installUpdate' && this.opts.updates) { return this.opts.updates.install(); }
+				if (id === 'app.installUpdate' && this.opts.updates) {
+					if (this.opts.updates.state().status !== 'ready' || !await this.mayStopRuns('update')) { return undefined; }
+					return this.opts.updates.install();
+				}
 				if (id === 'app.openRelease') {
 					const url = this.opts.updates?.state().releaseUrl;
 					if (url && /^https:\/\/github\.com\//.test(url)) { await this.opts.openExternal(url); }
@@ -544,7 +707,7 @@ export class Controller {
 				if (isSettings || path.basename(file) === 'mcp.json') {
 					let parsed: unknown;
 					try {
-						parsed = JSON.parse(text);
+						parsed = JSON.parse(stripBom(text));
 					} catch (err) {
 						throw new Error(`${path.basename(file)} is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
 					}

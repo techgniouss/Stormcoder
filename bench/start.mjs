@@ -58,7 +58,8 @@ function ask(question, fallback = '', secret = false) {
 	});
 }
 
-console.log('Stormcoder benchmark — 13 tasks run through the real engine.\n');
+const taskCount = fs.readdirSync(path.join(root, 'bench/tasks'), { withFileTypes: true }).filter(e => e.isDirectory()).length;
+console.log(`Stormcoder benchmark — ${taskCount} tasks run through the real engine.\n`);
 
 // Keys and provider settings already saved in the Stormcoder app, if it has been used on this machine.
 const appDir = args['app-data'] && args['app-data'] !== true ? path.resolve(args['app-data']) : defaultAppData();

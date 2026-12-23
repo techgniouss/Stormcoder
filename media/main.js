@@ -77,7 +77,7 @@
 	/** Current agent approval level (synced from `stormcoder.guardrails.approval`). */
 	let approval = 'auto-edits';
 	/** Mirrors `stormcoder.systemPrompt` / `maxTokens` / `rules` / `agent.max*`, synced on every 'config'. */
-	let generalConfig = { systemPrompt: '', maxTokens: 8192, rules: '', maxSteps: 100, maxRunMinutes: 30, memoryEnabled: true, memoryRecentRuns: 5, notifications: 'attention', toolCalls: 'grouped', voiceProvider: 'off', voiceModel: '' };
+	let generalConfig = { systemPrompt: '', maxTokens: 8192, rules: '', maxSteps: 100, maxRunMinutes: 30, memoryEnabled: true, memoryRecentRuns: 5, notifications: 'attention', keepAwake: 'whileRunning', toolCalls: 'grouped', voiceProvider: 'off', voiceModel: '' };
 	/** @type {Attached | null} */
 	let currentContext = null;
 	/** The DOM bubble of the active session's in-flight assistant turn (model of record is `session.pending`). */
@@ -212,6 +212,7 @@
 		maxRunMinutesInput: /** @type {HTMLInputElement} */ ($('maxRunMinutesInput')),
 		saveMaxRunMinutes: $('saveMaxRunMinutes'),
 		enableMemory: /** @type {HTMLInputElement} */ ($('enableMemory')),
+		keepAwakeSelect: /** @type {HTMLSelectElement} */ ($('keepAwakeSelect')),
 		notificationsSelect: /** @type {HTMLSelectElement} */ ($('notificationsSelect')),
 		toolCallsSelect: /** @type {HTMLSelectElement} */ ($('toolCallsSelect')),
 		voiceProviderSelect: /** @type {HTMLSelectElement} */ ($('voiceProviderSelect')),
@@ -2021,6 +2022,7 @@
 			els.maxRunMinutesInput.value = String(generalConfig.maxRunMinutes);
 		}
 		if (els.enableMemory) { els.enableMemory.checked = !!generalConfig.memoryEnabled; }
+		if (els.keepAwakeSelect) { els.keepAwakeSelect.value = generalConfig.keepAwake; }
 		if (els.notificationsSelect) { els.notificationsSelect.value = generalConfig.notifications; }
 		if (els.toolCallsSelect) { els.toolCallsSelect.value = generalConfig.toolCalls; }
 		fillVoiceSelects();
@@ -4474,8 +4476,8 @@
 	});
 	els.saveMaxRunMinutes?.addEventListener('click', () => {
 		const n = parseInt(els.maxRunMinutesInput.value, 10);
-		if (!Number.isFinite(n) || n <= 0) {
-			showNotice('Max agent run time must be a positive number.', true);
+		if (!Number.isFinite(n) || n < 0) {
+			showNotice('Max agent run time must be a number of minutes, or 0 for no limit.', true);
 			return;
 		}
 		generalConfig.maxRunMinutes = n;
@@ -4513,7 +4515,7 @@
 	}
 	// Settings with a few named values, and the speech-to-text model. The host checks every
 	// value against what the setting allows before saving it (`setPreference`).
-	for (const [select, key] of /** @type {[HTMLSelectElement, string][]} */ ([[els.notificationsSelect, 'notifications'], [els.toolCallsSelect, 'chat.toolCalls'], [els.voiceProviderSelect, 'voice.provider']])) {
+	for (const [select, key] of /** @type {[HTMLSelectElement, string][]} */ ([[els.keepAwakeSelect, 'agent.keepAwake'], [els.notificationsSelect, 'notifications'], [els.toolCallsSelect, 'chat.toolCalls'], [els.voiceProviderSelect, 'voice.provider']])) {
 		select?.addEventListener('change', () => vscode.postMessage({ type: 'setPreference', key, choice: select.value }));
 	}
 	els.voiceModelSelect?.addEventListener('change', () => {
@@ -5046,6 +5048,7 @@
 					};
 				}
 				if (msg.toolCalls === 'grouped' || msg.toolCalls === 'all' || msg.toolCalls === 'hideSuccessful') { toolCallsMode = msg.toolCalls; generalConfig.toolCalls = msg.toolCalls; }
+				if (typeof msg.keepAwake === 'string') { generalConfig.keepAwake = msg.keepAwake; }
 				if (typeof msg.notifications === 'string') { generalConfig.notifications = msg.notifications; }
 				if (typeof msg.voiceProvider === 'string') { generalConfig.voiceProvider = msg.voiceProvider; }
 				if (typeof msg.voiceModel === 'string') { generalConfig.voiceModel = msg.voiceModel; }

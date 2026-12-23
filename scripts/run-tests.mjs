@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 // Runs every test-*.mjs in this folder and reports a summary. Run:
-//   npm run test --prefix extensions/openvs-chat
+//   node scripts/build-tests.mjs && node scripts/run-tests.mjs
 //
 // Each test file is a standalone process (they stub the `vscode` module globally via
 // Module._load, so sharing one process would let them interfere), and each is expected to
@@ -23,7 +23,7 @@ if (!files.length) {
 // The tests import from out/, so a stale build would silently test the previous revision.
 const compiled = path.join(here, '..', 'out', 'agent', 'agentRunner.js');
 if (!fs.existsSync(compiled)) {
-	console.error('out/ is missing — run `npx tsc -p extensions/openvs-chat/tsconfig.json` first.');
+	console.error('out/ is missing — run `node scripts/build-tests.mjs` first.');
 	process.exit(1);
 }
 

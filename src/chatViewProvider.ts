@@ -2168,7 +2168,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				}
 				break;
 			case 'setMaxRunMinutes':
-				if (typeof message.maxRunMinutes === 'number' && Number.isFinite(message.maxRunMinutes) && message.maxRunMinutes > 0) {
+				if (typeof message.maxRunMinutes === 'number' && Number.isFinite(message.maxRunMinutes) && message.maxRunMinutes >= 0) {
 					await vscode.workspace.getConfiguration('stormcoder').update(
 						'agent.maxRunMinutes', Math.floor(message.maxRunMinutes), vscode.ConfigurationTarget.Global);
 				}
@@ -2178,6 +2178,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				// allows, are ever written: the message names a setting, so it is not trusted to.
 				const allowed: Record<string, readonly string[] | 'text'> = {
 					'notifications': ['off', 'attention', 'all'],
+					'agent.keepAwake': ['whileRunning', 'off'],
 					'chat.toolCalls': ['grouped', 'all', 'hideSuccessful'],
 					'voice.provider': ['off', 'openai', 'groq', 'custom'],
 					'voice.model': 'text',
@@ -5587,6 +5588,17 @@ ${context.content}` }
 		}
 	}
 
+	/** How many chats have a run going right now, one still preparing its first request included. */
+	runningChats(): number {
+		const running = new Set(this.activeRequests.keys());
+		for (const session of this.sessionStore.getSessions()) {
+			if (session.streaming) {
+				running.add(session.id);
+			}
+		}
+		return running.size;
+	}
+
 	/** Marks a session's run as finished and persists — see {@link persistSessionState}. */
 	private endSessionRun(sessionId: string, runId: string): void {
 		this.sessionStore.endRun(sessionId, runId);
@@ -5891,6 +5903,7 @@ ${context.content}` }
 			toolCalls: cfg.get<string>('chat.toolCalls') ?? 'grouped',
 			voice: voiceProvider(cfg.get<string>('voice.provider')) !== 'off',
 			notifications: cfg.get<string>('notifications') ?? 'attention',
+			keepAwake: cfg.get<string>('agent.keepAwake') ?? 'whileRunning',
 			voiceProvider: voiceProvider(cfg.get<string>('voice.provider')),
 			voiceModel: cfg.get<string>('voice.model') ?? '',
 			// Shown on a paired phone ("Connected · project"): which desktop and folder it is driving.

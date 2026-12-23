@@ -14,13 +14,21 @@ Engine requests for UI (`showInformationMessage`, `showQuickPick`, `showInputBox
 
 ## The `vscode` layer
 
-`host/vscode.ts` implements: `Uri`, `Range`/`Position`, `EventEmitter`, `Disposable`, `CancellationTokenSource`, configuration (defaults generated from the engine's manifest into `host/config-defaults.json`), `Memento` state, `SecretStorage`, `workspace` (fs, `findFiles`, `openTextDocument`, `applyEdit`, trust), `window` dialogs and output channels, `commands`, `env`, and webview objects. `workspace.findTextInFiles` is deliberately absent: `agent/tools.ts` detects that and uses its own search.
+`host/vscode.ts` implements: `Uri`, `Range`/`Position`, `EventEmitter`, `Disposable`, `CancellationTokenSource`, configuration (defaults generated from the engine's manifest into `host/config-defaults.json`), `Memento` state, `SecretStorage`, `workspace` (fs, `findFiles`, `openTextDocument`, `applyEdit`, trust), `window` dialogs and output channels, `commands`, `env`, and webview objects. `workspace.findTextInFiles` exists only while the user has ripgrep (`rg`) on their PATH, outside the project (`host/ripgrep.ts`; nothing is bundled or downloaded): `agent/tools.ts` detects that and otherwise uses its own search, which is also the fallback for a query ripgrep cannot run. `workspace.findFilesLazily` walks files one at a time with no cap. Settings are re-read when `settings.json` changes on disk, and a file that cannot be read at the start means approval `always` until it is fixed.
 
 `host/env.ts` is the injection point (`HostEnvironment`). `host/` never imports `electron`, which is why the same engine runs under the browser dev host (`electron/devHost.ts`) and in tests.
 
 ## Folders, trust and state
 
-Opening a folder asks once whether to trust it. A trusted folder lets the agent write files and run commands and lets project MCP servers start; a read-only one does not. Changing folder restarts the engine against the new folder (state such as chats is per project; settings and secrets are global). User data lives in Electron's `userData` directory: `settings.json`, `secrets.json`, `state/`, `logs/`.
+Opening a folder asks once whether to trust it. A trusted folder lets the agent write files and run commands and lets project MCP servers start; a read-only one does not. A folder can also be named on the command line, handed over by a second launch, or dropped on the window; the same question applies. Changing folder restarts the engine against the new folder (state such as chats is per project; settings and secrets are global). User data lives in Electron's `userData` directory: `settings.json`, `secrets.json`, `state/`, `logs/`.
+
+## Leaving, updates and running chats
+
+Anything that ends the engine (quit, closing the window except on macOS, an update restart, opening another folder, closing the project, a scratch chat) goes through `Controller.mayStopRuns`, which asks the engine how many chats are running (`stormcoder.runningChats`) and asks the user once when there are any. While runs are going `Controller` also has the main process hold a `powerSaveBlocker` (setting `stormcoder.agent.keepAwake`). `host/updater.ts` retries a failed download with growing waits, and if the installer does not start it hands the app back with its engine running.
+
+## Network
+
+The engine calls the global `fetch`. `HostEnvironment.fetch` replaces it at start: the app supplies `electron/netFetch.ts`, which uses Chromium's network stack in a session of its own, so the system's proxy settings and trusted certificates apply. It keeps the behaviour of Node's `fetch` otherwise (no cookies, no cache, the same errors, credentials dropped when a redirect changes origin), and addresses on this machine still go through Node's. WebSocket connections (phone remote control) do not use it. On macOS and Linux an app that was not started from a terminal takes its PATH from the user's login shell (`host/loginPath.ts`).
 
 ## Changes view and git
 

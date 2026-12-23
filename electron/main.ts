@@ -3,19 +3,26 @@
  *  Licensed under the MIT License.
  *--------------------------------------------------------------------------------------------*/
 
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, MenuItemConstructorOptions, nativeTheme, net, Notification, protocol, safeStorage, screen, session, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, MenuItemConstructorOptions, nativeTheme, net, Notification, powerSaveBlocker, protocol, safeStorage, screen, session, shell } from 'electron';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
+import * as tty from 'tty';
 import { pathToFileURL } from 'url';
 import { AttentionKind, attentionText } from '../host/attention';
 import { Controller } from '../host/controller';
 import { MISSING_PAGE, PAGE_HEADERS } from '../host/pages';
+import { adoptLoginShellPath } from '../host/loginPath';
+import { StopReason, stopQuestion } from '../host/runs';
 import { ASSET_ORIGIN } from '../host/vscode';
 import { allowsMicrophone } from '../src/voice/transcribe';
 import { readJsonFile, writeJsonFile } from '../host/env';
 import { createSecretCodec, keychainAvailable } from './secrets';
 import { prepareViewHtml } from './viewHtml';
+import { folderArgument } from './launchArgs';
 import { buildMenu } from './menu';
+import { createNetFetch } from './netFetch';
+import { captureWindowState, MIN_HEIGHT, MIN_WIDTH, restoreWindowState, WindowState } from './windowState';
 import { UpdateService, UpdaterBackend } from '../host/updater';
 import * as extension from '../src/extension';
 
@@ -36,6 +43,8 @@ const updates = new UpdateService({
 	canSelfUpdate: app.isPackaged && (process.platform !== 'linux' || !!process.env.APPIMAGE),
 	repo: 'techgniouss/Stormcoder',
 	beforeInstall: async () => { closing = true; await shutdownWithin(SHUTDOWN_MS); },
+	// The app is staying after all: give the window its engine back.
+	installFailed: () => { closing = false; return controller.start(); },
 	log: (level, message) => logMain(level, message),
 });
 
@@ -55,6 +64,69 @@ async function shutdownWithin(ms: number): Promise<void> {
 		if (timer) { clearTimeout(timer); }
 	}
 }
+
+/** Set while the question before leaving is open, so a second click on the close button asks nothing more. */
+let leaving = false;
+/** The app was started again while this instance was on its way out. */
+let startAgain = false;
+
+/**
+ * Leaves the app: asks first when chats are still running, then stops the engine and quits.
+ * `beforeQuit` runs once it is settled that the app goes.
+ */
+async function leave(reason: StopReason, beforeQuit?: () => void): Promise<void> {
+	if (leaving || closing) {
+		return;
+	}
+	leaving = true;
+	try {
+		if (controller && !await controller.mayStopRuns(reason)) {
+			return;
+		}
+	} finally {
+		leaving = false;
+	}
+	closing = true;
+	// Stopping MCP servers and saving can take a moment; the window need not stand there meanwhile.
+	window?.hide();
+	if (controller) {
+		await shutdownWithin(SHUTDOWN_MS);
+	}
+	if (beforeQuit) {
+		beforeQuit();
+	} else if (startAgain) {
+		relaunch();
+	}
+	setTimeout(() => app.exit(0), 3000).unref();
+	app.quit();
+}
+
+/** Has a fresh instance start as this one goes. */
+function relaunch(): void {
+	// The new instance starts while this one is still shutting down; without releasing the lock
+	// it would find the app already running and quit at once.
+	app.releaseSingleInstanceLock();
+	// Inside an AppImage the running binary lives in a mount that disappears when this process exits.
+	app.relaunch(process.env.APPIMAGE ? { execPath: process.env.APPIMAGE, args: process.argv.slice(1) } : undefined);
+}
+
+/**
+ * An app opened from the Dock or a desktop menu has the bare system PATH; from a terminal it
+ * has the user's already.
+ */
+async function adoptUserPath(): Promise<void> {
+	if (process.platform === 'win32' || tty.isatty(0)) {
+		return;
+	}
+	try {
+		if (!await adoptLoginShellPath(process.env.SHELL || os.userInfo().shell || undefined)) {
+			logMain('warn', 'the login shell gave no PATH; keeping the one the app was started with');
+		}
+	} catch (err) {
+		logMain('warn', 'the login shell could not be asked for its PATH', err instanceof Error ? err : String(err));
+	}
+}
+
 const ASSET_SCHEME = 'stormcoder-asset';
 const APP_NAME = 'Stormcoder';
 
@@ -67,7 +139,38 @@ const userDataDir = app.getPath('userData');
 const windowFile = path.join(userDataDir, 'window.json');
 
 let window: BrowserWindow | undefined;
+/** Undefined until start-up has got as far as creating it. */
 let controller: Controller;
+/** Brings the native menu's list of recent projects up to date. */
+let refreshMenu = (): void => undefined;
+
+/** How long the keychain may take before the user is told what the app is waiting for. */
+const KEYCHAIN_PATIENCE_MS = 10_000;
+
+/**
+ * Whether the OS keychain can be used. A keychain that waits for the user (locked, or asking
+ * for permission behind another window) would otherwise look like an app that does not start.
+ * Falling back to the file key instead is no answer: the keys saved so far would read as lost.
+ */
+async function probeKeychain(): Promise<boolean> {
+	const done = new AbortController();
+	const timer = setTimeout(() => {
+		void dialog.showMessageBox({
+			type: 'info', title: APP_NAME, message: 'Waiting for the system keychain.',
+			detail: 'Stormcoder keeps your sign-ins there. Unlock it, or answer its question, to go on.',
+			buttons: ['Keep Waiting', 'Quit'], defaultId: 0, cancelId: 0, noLink: true, signal: done.signal,
+		}).then(r => { if (r.response === 1 && !done.signal.aborted) { app.exit(0); } });
+	}, KEYCHAIN_PATIENCE_MS);
+	try {
+		return await keychainAvailable(safeStorage);
+	} catch (err) {
+		logMain('error', 'the keychain could not be used', err instanceof Error ? err : String(err));
+		return false;
+	} finally {
+		clearTimeout(timer);
+		done.abort();
+	}
+}
 
 /** Appends to `logs/main.log`, trimming it when it grows past 2 MB so it never fills a disk. */
 function logMain(level: string, ...parts: unknown[]): void {
@@ -122,8 +225,6 @@ function registerAssetProtocol(): void {
 	});
 }
 
-interface WindowBounds { x?: number; y?: number; width: number; height: number; maximized?: boolean; fullscreen?: boolean; theme?: 'light' | 'dark' }
-
 /** Header colours per theme; the grounds match `--ground` in shell/tokens.css. */
 const CHROME = {
 	dark: { color: '#111114', symbolColor: '#a4a4ae', height: 48 },
@@ -136,33 +237,16 @@ function savedTheme(raw: unknown): 'light' | 'dark' {
 	return t === 'light' || t === 'dark' ? t : nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
 }
 
-/** Accepts saved window geometry only if it is sane: finite numbers, a usable size, and a position that is on a connected display. */
-function validBounds(raw: unknown): WindowBounds | undefined {
-	if (typeof raw !== 'object' || raw === null) {
-		return undefined;
+/** Remembers where the window is. Also called as it moves, so a crash does not lose it. */
+function saveWindowState(): void {
+	if (!window || window.isDestroyed()) {
+		return;
 	}
-	const r = raw as Record<string, unknown>;
-	const num = (v: unknown): number | undefined => typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : undefined;
-	const width = num(r.width);
-	const height = num(r.height);
-	if (width === undefined || height === undefined || width < 720 || height < 520 || width > 20_000 || height > 20_000) {
-		return undefined;
+	try {
+		writeJsonFile(windowFile, captureWindowState(window, readJsonFile<WindowState | undefined>(windowFile, undefined)));
+	} catch (err) {
+		logMain('warn', 'the window position could not be saved', err instanceof Error ? err : String(err));
 	}
-	const out: WindowBounds = { width, height, maximized: r.maximized === true };
-	const x = num(r.x);
-	const y = num(r.y);
-	if (x !== undefined && y !== undefined) {
-		// At least a corner of the title area must be visible, or the window opens where nobody can reach it.
-		const visible = screen.getAllDisplays().some(d => {
-			const a = d.workArea;
-			return x + width > a.x + 80 && x < a.x + a.width - 80 && y >= a.y - 20 && y < a.y + a.height - 80;
-		});
-		if (visible) {
-			out.x = x;
-			out.y = y;
-		}
-	}
-	return out;
 }
 
 let renderCrashes: number[] = [];
@@ -174,40 +258,69 @@ let renderCrashes: number[] = [];
  * page permission: the page itself is still refused every permission request.
  */
 function showAttention(kind: AttentionKind, sessionId: string | undefined): void {
-	if (!window || window.isDestroyed() || window.isFocused()) {
-		return;
+	if (window && !window.isDestroyed()) {
+		if (window.isFocused()) {
+			return;
+		}
+		window.flashFrame(true);
 	}
-	window.flashFrame(true);
 	if (!Notification.isSupported()) {
 		return;
 	}
 	const note = new Notification({ title: APP_NAME, body: attentionText(kind) });
+	// Held on to, or it is collected as garbage and no longer hears the click. That can come long
+	// after the note left the screen, from the system's list of past ones, so the last few are kept.
+	recentNotes.push(note);
+	recentNotes.splice(0, recentNotes.length - 20);
 	note.on('click', () => {
-		if (!window || window.isDestroyed()) {
-			return;
-		}
-		if (window.isMinimized()) {
-			window.restore();
-		}
-		window.show();
-		window.focus();
-		window.webContents.send('app:navigate', { view: 'chat' });
+		showWindow();
+		window?.webContents.send('app:navigate', { view: 'chat' });
 		controller.openChat(sessionId);
 	});
 	note.show();
 }
 
+const recentNotes: Notification[] = [];
+
+/** Brings the window to the front, making one if it was closed (macOS keeps running without). */
+function showWindow(): void {
+	if (!window || window.isDestroyed()) {
+		// Before the engine exists there is nothing to show; the start-up code opens the window itself.
+		if (controller) {
+			createWindow();
+		}
+		return;
+	}
+	if (window.isMinimized()) {
+		window.restore();
+	}
+	window.show();
+	window.focus();
+}
+
+let awakeId: number | undefined;
+
+/** Keeps the computer from sleeping, though not its screen from switching off, while chats are running. */
+function keepAwake(on: boolean): void {
+	if (on && awakeId === undefined) {
+		awakeId = powerSaveBlocker.start('prevent-app-suspension');
+	} else if (!on && awakeId !== undefined) {
+		powerSaveBlocker.stop(awakeId);
+		awakeId = undefined;
+	}
+}
+
 function createWindow(): void {
 	const saved = readJsonFile<unknown>(windowFile, undefined);
-	const b = validBounds(saved);
+	const b = restoreWindowState(saved, screen.getAllDisplays().map(d => d.workArea));
 	const chrome = CHROME[savedTheme(saved)];
 	window = new BrowserWindow({
-		width: b?.width ?? 1280,
-		height: b?.height ?? 820,
-		x: b?.x,
-		y: b?.y,
-		minWidth: 720,
-		minHeight: 520,
+		width: b.width ?? 1280,
+		height: b.height ?? 820,
+		x: b.x,
+		y: b.y,
+		minWidth: MIN_WIDTH,
+		minHeight: MIN_HEIGHT,
 		backgroundColor: chrome.color,
 		title: APP_NAME,
 		autoHideMenuBar: true,
@@ -225,10 +338,10 @@ function createWindow(): void {
 			webSecurity: true,
 		},
 	});
-	if (b?.maximized) {
+	if (b.maximized) {
 		window.maximize();
 	}
-	if (b?.fullscreen) {
+	if (b.fullscreen) {
 		window.setFullScreen(true);
 	}
 	// Nothing the page does may navigate the window away or open another one; links go to the browser.
@@ -269,18 +382,36 @@ function createWindow(): void {
 			if (renderCrashes.length <= 3) {
 				window?.reload();
 			} else {
-				dialog.showErrorBox('Stormcoder', 'The window keeps crashing, so it was not reloaded again. Restart the app; the log folder has details.');
+				renderCrashes = [];
+				void dialog.showMessageBox({
+					type: 'error', title: APP_NAME, message: 'The window keeps crashing.',
+					detail: 'Reload it to try once more. Chats that are running carry on meanwhile. The logs folder (Help menu) has details.',
+					buttons: ['Reload', 'Quit'], defaultId: 0, cancelId: 0, noLink: true,
+				}).then(r => { if (r.response === 1) { void leave('quit'); } else { window?.reload(); } });
 			}
 		}
 	});
-	window.on('close', () => {
-		if (window && !window.isDestroyed() && !window.isMinimized()) {
-			const maximized = window.isMaximized();
-			const fullscreen = window.isFullScreen();
-			const prior = readJsonFile<WindowBounds | undefined>(windowFile, undefined);
-			// A maximized or full-screen window reports the screen's size, not the one to come back to: keep the earlier bounds.
-			writeJsonFile(windowFile, { ...(maximized || fullscreen ? prior : window.getBounds()), maximized, fullscreen, theme: prior?.theme });
+	let saveTimer: NodeJS.Timeout | undefined;
+	const saveSoon = () => {
+		clearTimeout(saveTimer);
+		saveTimer = setTimeout(saveWindowState, 500);
+	};
+	window.on('resize', saveSoon);
+	window.on('move', saveSoon);
+	window.on('close', e => {
+		clearTimeout(saveTimer);
+		saveWindowState();
+		// On macOS the app, and every run, goes on without a window. Elsewhere closing it is quitting.
+		if (!closing && process.platform !== 'darwin') {
+			e.preventDefault();
+			void leave('quit');
 		}
+	});
+	// Windows is shutting down or signing out: there is no time to ask, only to stop and save.
+	window.on('session-end', () => {
+		closing = true;
+		saveWindowState();
+		controller?.shutdownNow();
 	});
 	// Stops the taskbar flash a notification started once the user is back.
 	window.on('focus', () => window?.flashFrame(false));
@@ -295,6 +426,19 @@ function createWindow(): void {
 	void window.loadURL(`${ASSET_SCHEME}://app/shell/index.html`);
 }
 
+/** A folder to open that arrived (macOS `open-file`, a second launch) before the engine finished starting. */
+let pendingFolder: string | undefined;
+
+/** Opens a folder handed over from outside the app. The trust question comes up as for any other. */
+function handleFolder(folder: string): void {
+	if (!engineStarted) {
+		pendingFolder = folder;
+		return;
+	}
+	showWindow();
+	void controller.openFolder(folder);
+}
+
 /** Links that arrived (macOS `open-url`, a second launch) before the engine finished starting. */
 const pendingLinks: string[] = [];
 let engineStarted = false;
@@ -306,27 +450,37 @@ function handleDeepLink(url: string): void {
 			return;
 		}
 		controller.deliverDeepLink(url);
-		window?.show();
-		window?.focus();
+		showWindow();
 	}
 }
 
 if (!app.requestSingleInstanceLock()) {
 	app.quit();
 } else {
-	app.on('second-instance', (_e, argv) => {
+	// Started now, so it is usually done by the time the engine needs it.
+	const pathReady = adoptUserPath();
+	app.on('second-instance', (_e, argv, cwd) => {
+		if (closing) {
+			startAgain = true;
+			return;
+		}
 		const link = argv.find(a => a.startsWith(`${SCHEME}://`));
 		if (link) {
 			handleDeepLink(link);
 		}
-		if (window) {
-			if (window.isMinimized()) {
-				window.restore();
-			}
-			window.focus();
+		const folder = folderArgument(argv, cwd, app.getAppPath());
+		if (folder) {
+			handleFolder(folder);
 		}
+		showWindow();
 	});
 	app.on('open-url', (e, url) => { e.preventDefault(); handleDeepLink(url); });
+	app.on('open-file', (e, file) => {
+		if (fs.statSync(file, { throwIfNoEntry: false })?.isDirectory()) {
+			e.preventDefault();
+			handleFolder(file);
+		}
+	});
 	app.setName(APP_NAME);
 	if (process.defaultApp && process.argv[1]) {
 		app.setAsDefaultProtocolClient(SCHEME, process.execPath, [path.resolve(process.argv[1])]);
@@ -357,7 +511,7 @@ if (!app.requestSingleInstanceLock()) {
 			const media = details as { requestingUrl?: string; mediaType?: string };
 			return allowsMicrophone({ permission, url: media.requestingUrl, mediaTypes: media.mediaType ? [media.mediaType] : [], voiceOn: controller.voiceEnabled(), assetOrigin: ASSET_ORIGIN });
 		});
-		const useKeychain = await keychainAvailable(safeStorage);
+		const useKeychain = await probeKeychain();
 		controller = new Controller({
 			appRoot,
 			userDataDir,
@@ -366,7 +520,12 @@ if (!app.requestSingleInstanceLock()) {
 			platform: process.platform,
 			secureStorage: useKeychain,
 			codec: createSecretCodec({ userDataDir, safeStorage, useKeychain, log: (level, ...parts) => logMain(level, ...parts) }),
-			send: (channel, payload) => { if (window && !window.isDestroyed()) { window.webContents.send(channel, payload); } },
+			send: (channel, payload) => {
+				if (channel === 'app:state') { refreshMenu(); }
+				if (window && !window.isDestroyed()) { window.webContents.send(channel, payload); }
+			},
+			// A session of its own: the engine's requests share no cookies or cache with the window.
+			fetch: createNetFetch(net, () => session.fromPartition('stormcoder-engine', { cache: false })),
 			openExternal: async url => { await shell.openExternal(url); return true; },
 			readClipboard: async () => clipboard.readText(),
 			writeClipboard: async text => clipboard.writeText(text),
@@ -395,6 +554,13 @@ if (!app.requestSingleInstanceLock()) {
 				});
 				return r.response === 0 ? 'trust' : r.response === 1 ? 'readonly' : 'cancel';
 			},
+			confirmStop: async (running, reason) => {
+				const q = stopQuestion(running, reason);
+				const options: Electron.MessageBoxOptions = { type: 'question', title: APP_NAME, message: q.message, detail: q.detail, buttons: [q.confirm, 'Keep Running'], defaultId: 1, cancelId: 1, noLink: true };
+				const r = await (window && !window.isDestroyed() ? dialog.showMessageBox(window, options) : dialog.showMessageBox(options));
+				return r.response === 0;
+			},
+			keepAwake,
 			showFatal: (title, detail) => dialog.showErrorBox(title, detail),
 			attention: showAttention,
 			updates,
@@ -406,13 +572,7 @@ if (!app.requestSingleInstanceLock()) {
 					case 'app.zoomOut': return window?.webContents.setZoomLevel(window.webContents.getZoomLevel() - 0.5);
 					case 'app.zoomReset': return window?.webContents.setZoomLevel(0);
 					case 'app.quit': return app.quit();
-					case 'app.relaunch':
-						// The new instance starts while this one is still shutting down; without releasing the lock
-						// it would find the app already running and quit at once.
-						app.releaseSingleInstanceLock();
-						// Inside an AppImage the running binary lives in a mount that disappears when this process exits.
-						app.relaunch(process.env.APPIMAGE ? { execPath: process.env.APPIMAGE, args: process.argv.slice(1) } : undefined);
-						return app.quit();
+					case 'app.relaunch': return leave('restart', relaunch);
 					default: return undefined;
 				}
 			},
@@ -431,6 +591,8 @@ if (!app.requestSingleInstanceLock()) {
 			if (prior?.theme !== name) { writeJsonFile(windowFile, { ...prior, theme: name }); }
 		});
 		ipcMain.on('view:message', (e, view, message) => { if (trusted(e)) { void controller.handleCall('sendToView', [view, message]); } });
+		// A folder the user dropped on the window (see preload.ts).
+		ipcMain.on('folder:open', (e, folder: unknown) => { if (trusted(e) && typeof folder === 'string' && path.isAbsolute(folder)) { handleFolder(folder); } });
 		ipcMain.on('ui:response', (e, id, value) => { if (trusted(e)) { void controller.handleCall('respond', [id, value]); } });
 		const refuse = (): never => { throw new Error('Not allowed from this frame.'); };
 		ipcMain.handle('app:command', (e, id: string, ...args: unknown[]) => trusted(e) ? controller.handleCall('command', [id, ...args]) : refuse());
@@ -440,7 +602,7 @@ if (!app.requestSingleInstanceLock()) {
 
 		registerAssetProtocol();
 		const nav = (view: string) => window?.webContents.send('app:navigate', { view });
-		Menu.setApplicationMenu(buildMenu({
+		const applyMenu = () => Menu.setApplicationMenu(buildMenu({
 			openFolder: () => void controller.openFolder(),
 			closeFolder: () => void controller.closeFolder(),
 			command: id => void controller.handleCall('command', [id]),
@@ -453,9 +615,24 @@ if (!app.requestSingleInstanceLock()) {
 			openLogs: () => void shell.openPath(path.join(userDataDir, 'logs')),
 			appName: APP_NAME,
 		}));
+		applyMenu();
+		// The native menu is a snapshot, so a new one is made when the list of recent projects changes.
+		let shownRecent = JSON.stringify(controller.recentFolders());
+		refreshMenu = () => {
+			const recent = JSON.stringify(controller.recentFolders());
+			if (recent !== shownRecent) {
+				shownRecent = recent;
+				applyMenu();
+			}
+		};
 		createWindow();
-		await controller.start();
+		await pathReady;
+		await controller.launch(folderArgument(process.argv, process.cwd(), app.getAppPath()));
 		engineStarted = true;
+		if (pendingFolder) {
+			handleFolder(pendingFolder);
+			pendingFolder = undefined;
+		}
 		for (const queued of pendingLinks.splice(0)) {
 			handleDeepLink(queued);
 		}
@@ -464,6 +641,12 @@ if (!app.requestSingleInstanceLock()) {
 		if (link) {
 			handleDeepLink(link);
 		}
+	}).catch(err => {
+		// Without a window this process would hold the single-instance lock unseen, and every later
+		// launch would hand over to it and do nothing.
+		logMain('fatal', 'start-up failed', err instanceof Error ? err : String(err));
+		dialog.showErrorBox('Stormcoder could not start', `${err instanceof Error ? err.message : String(err)}\n\nDetails are in ${path.join(userDataDir, 'logs', 'main.log')}`);
+		app.exit(1);
 	});
 
 	app.on('window-all-closed', () => {
@@ -481,7 +664,6 @@ if (!app.requestSingleInstanceLock()) {
 			return;
 		}
 		e.preventDefault();
-		closing = true;
-		void shutdownWithin(SHUTDOWN_MS).then(() => app.quit(), () => app.exit(0)).finally(() => setTimeout(() => app.exit(0), 3000).unref());
+		void leave('quit');
 	});
 }

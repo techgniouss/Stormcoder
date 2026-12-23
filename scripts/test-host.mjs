@@ -437,5 +437,182 @@ if (process.platform !== 'win32') {
 	assert.equal(delivered, 1, 'a disposed view no longer does');
 }
 
+// settings.json changed in another program: the next change made in the app keeps that edit, and
+// the app also notices by itself.
+const settingsPath = path.join(data, 'settings.json');
+const readSettings = () => JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+const conf = () => vs.workspace.getConfiguration('stormcoder');
+const until = async (check, what) => {
+	const deadline = Date.now() + 8000;
+	while (!check()) {
+		assert.ok(Date.now() < deadline, `timed out: ${what}`);
+		await new Promise(r => setTimeout(r, 50));
+	}
+};
+{
+	await conf().update('maxTokens', 5);
+	fs.writeFileSync(settingsPath, JSON.stringify({ ...readSettings(), 'stormcoder.guardrails.approval': 'always', 'stormcoder.hooks': { x: 1 } }));
+	await conf().update('defaultProvider', 'openai');
+	assert.equal(readSettings()['stormcoder.guardrails.approval'], 'always', 'the outside edit survives a change made in the app');
+	assert.deepEqual(readSettings()['stormcoder.hooks'], { x: 1 });
+	assert.equal(readSettings()['stormcoder.defaultProvider'], 'openai');
+	assert.equal(conf().get('guardrails.approval'), 'always', 'and is in force');
+	let heard = 0;
+	const sub = vs.workspace.onDidChangeConfiguration(e => { if (e.affectsConfiguration('stormcoder.maxTokens')) { heard++; } });
+	fs.writeFileSync(settingsPath, JSON.stringify({ ...readSettings(), 'stormcoder.maxTokens': 777 }));
+	await until(() => conf().get('maxTokens') === 777, 'an outside edit is noticed');
+	assert.equal(heard, 1);
+	sub.dispose();
+	// An editor that empties the file before writing it does not switch the guardrails off meanwhile.
+	const text = fs.readFileSync(settingsPath, 'utf8');
+	fs.writeFileSync(settingsPath, '');
+	await new Promise(r => setTimeout(r, 1300));
+	assert.equal(conf().get('guardrails.approval'), 'always');
+	fs.writeFileSync(settingsPath, text);
+}
+// Broken outside the app: changes are refused, and accepted again as soon as the file is repaired.
+{
+	const good = fs.readFileSync(settingsPath, 'utf8');
+	fs.writeFileSync(settingsPath, '{ "stormcoder.maxTokens": 5, ');
+	await assert.rejects(conf().update('maxTokens', 6), /not valid JSON/);
+	assert.equal(conf().get('guardrails.approval'), 'always', 'the settings in memory stay');
+	fs.writeFileSync(settingsPath, good);
+	await conf().update('maxTokens', 6);
+	assert.equal(readSettings()['stormcoder.maxTokens'], 6);
+}
+// A byte order mark (PowerShell 5, some editors) is not a syntax error.
+{
+	const other = path.join(tmp, 'bom');
+	fs.mkdirSync(other, { recursive: true });
+	fs.writeFileSync(path.join(other, 'settings.json'), '\uFEFF' + JSON.stringify({ 'stormcoder.guardrails.approval': 'always' }));
+	env.configureHost({ ...baseEnv, userDataDir: other });
+	vs.createContext();
+	assert.equal(conf().get('guardrails.approval'), 'always');
+	await conf().update('maxTokens', 9);
+	assert.equal(conf().get('maxTokens'), 9);
+}
+// Unreadable at the start, with nothing in memory: the strictest approval policy until it is fixed.
+{
+	const other = path.join(tmp, 'broken');
+	fs.mkdirSync(other, { recursive: true });
+	fs.writeFileSync(path.join(other, 'settings.json'), '{ nope');
+	env.configureHost({ ...baseEnv, userDataDir: other });
+	requests.length = 0;
+	vs.createContext();
+	assert.equal(conf().get('guardrails.approval'), 'always', 'the looser default does not stand in for a file nobody could read');
+	assert.equal(requests.length, 1);
+	assert.match(requests[0].text, /asks before every edit and command/);
+	fs.writeFileSync(path.join(other, 'settings.json'), '{}');
+	await until(() => conf().get('guardrails.approval') === 'auto-edits', 'the repaired file is picked up');
+	env.configureHost(baseEnv);
+	vs.createContext();
+}
+
+// Output logs rotate while the app runs, not only when it starts.
+{
+	const channel = vs.window.createOutputChannel('big');
+	const log = path.join(data, 'logs', 'big.log');
+	for (let i = 0; i < 7; i++) { channel.appendLine(String(i).repeat(1024 * 1024)); }
+	channel.appendLine('last');
+	await until(() => fs.existsSync(log) && fs.readFileSync(log, 'utf8').endsWith('last\n'), 'the log is written');
+	assert.ok(fs.existsSync(`${log}.1`) && fs.statSync(log).size < 5 * 1024 * 1024);
+}
+
+// Opening one package of a repository applies the ignore rules that live above it.
+{
+	const repo = path.join(tmp, 'mono');
+	const put = (rel, text = '') => { fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true }); fs.writeFileSync(path.join(repo, rel), text); };
+	put('.gitignore', '\uFEFFgenerated/\n*.log\n/packages/app/only-here.txt\nbuild/*\n');
+	put('.git/info/exclude', 'private.txt\n');
+	put('packages/.gitignore', '!keep.log\n');
+	for (const f of ['a.ts', 'generated/a.ts', 'x.log', 'keep.log', 'only-here.txt', 'sub/only-here.txt', 'private.txt', 'big.dat']) { put(`packages/app/${f}`, 'needle'); }
+	put('build/copy/x.ts');
+	const names = async () => (await vs.workspace.findFiles('**/*')).map(u => vs.workspace.asRelativePath(u)).sort();
+	env.configureHost({ ...baseEnv, workspaceFolder: path.join(repo, 'packages/app') });
+	assert.deepEqual(await names(), ['a.ts', 'big.dat', 'keep.log', 'sub/only-here.txt']);
+	// A folder the repository ignores as a whole was opened on purpose: its files are not all hidden.
+	env.configureHost({ ...baseEnv, workspaceFolder: path.join(repo, 'build/copy') });
+	assert.deepEqual(await names(), ['x.ts']);
+	// A worktree's `.git` is a file; its excludes are those of the main repository.
+	const wt = path.join(tmp, 'mono-wt');
+	fs.mkdirSync(path.join(repo, '.git/worktrees/wt'), { recursive: true });
+	fs.writeFileSync(path.join(repo, '.git/worktrees/wt/commondir'), '../..\n');
+	fs.mkdirSync(path.join(wt, 'pkg'), { recursive: true });
+	fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${path.join(repo, '.git/worktrees/wt')}\n`);
+	for (const f of ['private.txt', 'b.ts']) { fs.writeFileSync(path.join(wt, 'pkg', f), ''); }
+	env.configureHost({ ...baseEnv, workspaceFolder: path.join(wt, 'pkg') });
+	assert.deepEqual(await names(), ['b.ts']);
+	env.configureHost(baseEnv);
+}
+
+// The lazy walk has no cap, and reads nothing more once the caller stops.
+{
+	const wide = path.join(tmp, 'wide');
+	for (let d = 0; d < 30; d++) {
+		fs.mkdirSync(path.join(wide, `d${d}`), { recursive: true });
+		for (let i = 0; i < 100; i++) { fs.writeFileSync(path.join(wide, `d${d}`, `f${i}.ts`), d === 29 && i === 99 ? 'const needleFn = 1;\r\n' : ''); }
+	}
+	env.configureHost({ ...baseEnv, workspaceFolder: wide });
+	let seen = 0;
+	for await (const _uri of vs.workspace.findFilesLazily('**/*.ts')) { seen++; }
+	assert.equal(seen, 3000);
+	seen = 0;
+	for await (const _uri of vs.workspace.findFilesLazily('**/*.ts')) { if (++seen === 5) { break; } }
+	assert.equal(seen, 5);
+
+	// Text search is offered only with ripgrep on the PATH, and never one that lives in the project.
+	const savedPath = process.env.PATH;
+	process.env.PATH = '';
+	assert.equal(vs.workspace.findTextInFiles, undefined, 'no ripgrep: the engine uses its own scan');
+	if (process.platform !== 'win32') {
+		fs.mkdirSync(path.join(wide, 'bin'));
+		fs.writeFileSync(path.join(wide, 'bin/rg'), '#!/bin/sh\n', { mode: 0o755 });
+		process.env.PATH = ['bin', path.join(wide, 'bin')].join(path.delimiter);
+		assert.equal(vs.workspace.findTextInFiles, undefined, 'a program in the project is not taken for ripgrep');
+		fs.rmSync(path.join(wide, 'bin'), { recursive: true });
+	}
+	process.env.PATH = savedPath;
+	if (vs.workspace.findTextInFiles) {
+		const search = async (query, options = {}) => {
+			const out = [];
+			const { limitHit } = await vs.workspace.findTextInFiles(query, options, m => out.push(m));
+			return { limitHit, out, rows: out.map(m => m.preview ? `${vs.workspace.asRelativePath(m.uri)}:${m.ranges[0].start.line + 1}:${m.ranges[0].start.character}: ${m.preview.text}` : `${vs.workspace.asRelativePath(m.uri)}-${m.lineNumber}- ${m.text}`) };
+		};
+		assert.deepEqual((await search({ pattern: 'needleFn', isCaseSensitive: true })).rows, ['d29/f99.ts:1:6: const needleFn = 1;'], 'a match past the first 2,000 files is found');
+		assert.deepEqual((await search({ pattern: 'NEEDLEfn = \\d;$', isRegExp: true })).rows.length, 1, 'regular expressions, any case, and `$` before a CRLF');
+		assert.deepEqual((await search({ pattern: 'NEEDLEfn', isCaseSensitive: true })).rows, []);
+		assert.deepEqual((await search({ pattern: 'needleFn' }, { include: 'd1/**' })).rows, []);
+		assert.deepEqual((await search({ pattern: 'needleFn' }, { exclude: '**/{d29,x}/**' })).rows, []);
+		await assert.rejects(search({ pattern: '(?=needle)x', isRegExp: true }), /ripgrep/, 'a pattern ripgrep cannot run is an error, so the caller can scan instead');
+		// Ignore rules hold even for files an include glob names, non-ASCII columns count characters, and results are ordered and capped.
+		const small = path.join(tmp, 'small');
+		fs.mkdirSync(path.join(small, '.github'), { recursive: true });
+		fs.writeFileSync(path.join(small, '.gitignore'), '*.gen.ts\n');
+		fs.writeFileSync(path.join(small, 'x.gen.ts'), 'hit');
+		fs.writeFileSync(path.join(small, 'a.ts'), 'one\ntwo\nпривет hit\nfour\n');
+		fs.writeFileSync(path.join(small, 'b.ts'), 'hit\nhit\nhit\n');
+		fs.writeFileSync(path.join(small, '.github/ci.yml'), 'hit');
+		env.configureHost({ ...baseEnv, workspaceFolder: small });
+		assert.deepEqual((await search({ pattern: 'hit' }, { include: '**/*.ts' })).rows, ['a.ts:3:7: привет hit', 'b.ts:1:0: hit', 'b.ts:2:0: hit', 'b.ts:3:0: hit']);
+		assert.equal((await search({ pattern: 'hit' }, { include: '.github/*' })).rows.length, 1, 'dotfiles are searched');
+		const capped = await search({ pattern: 'hit' }, { include: 'b.ts', maxResults: 2 });
+		assert.deepEqual([capped.rows.length, capped.limitHit], [2, true]);
+		assert.deepEqual((await search({ pattern: 'привет' }, { include: 'a.ts', beforeContext: 1, afterContext: 1 })).rows, ['a.ts-2- two', 'a.ts:3:0: привет hit', 'a.ts-4- four']);
+		await assert.rejects(search({ pattern: 'hit' }, { signal: AbortSignal.abort() }), { name: 'AbortError' });
+	} else {
+		console.log('test-host: ripgrep is not installed, so the search through it was not tested');
+	}
+	env.configureHost(baseEnv);
+}
+
+// The embedder's `fetch` becomes the engine's.
+{
+	const own = globalThis.fetch;
+	const theirs = async () => new Response('theirs');
+	env.configureHost({ ...baseEnv, fetch: theirs });
+	assert.equal(globalThis.fetch, theirs);
+	globalThis.fetch = own;
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('test-host: all assertions passed');

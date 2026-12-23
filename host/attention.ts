@@ -6,8 +6,11 @@
 /** Why a chat wants the user back at the window. */
 export type AttentionKind = 'approval' | 'question' | 'done';
 
-/** `stormcoder.notifications`: nothing, only what blocks a run, or a finished run as well. */
+/** `stormcoder.notifications`: nothing; what blocks a run and the end of a long one; or every finished run as well. */
 export type AttentionLevel = 'off' | 'attention' | 'all';
+
+/** A run that took at least this long is worth a notification when it ends: the user has likely turned to something else. */
+export const LONG_RUN_MS = 60_000;
 
 /** Reads the setting; anything unrecognised means the default, `attention`. */
 export function attentionLevel(value: unknown): AttentionLevel {
@@ -17,9 +20,9 @@ export function attentionLevel(value: unknown): AttentionLevel {
 /**
  * Decides whether a message on its way to the chat view is worth a desktop notification.
  * Only the message's `type` is read: the rest of it (a command, a path, a question) is never
- * needed and must never reach a notification.
+ * needed and must never reach a notification. `runMs` is how long the run of a `done` took.
  */
-export function attentionFor(message: unknown, level: AttentionLevel): AttentionKind | undefined {
+export function attentionFor(message: unknown, level: AttentionLevel, runMs = 0): AttentionKind | undefined {
 	if (level === 'off' || typeof message !== 'object' || message === null) {
 		return undefined;
 	}
@@ -30,7 +33,7 @@ export function attentionFor(message: unknown, level: AttentionLevel): Attention
 	if (type === 'askRequest') {
 		return 'question';
 	}
-	if (type === 'done' && level === 'all') {
+	if (type === 'done' && (level === 'all' || runMs >= LONG_RUN_MS)) {
 		return 'done';
 	}
 	return undefined;

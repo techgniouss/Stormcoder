@@ -66,6 +66,13 @@ export interface HostEnvironment {
 	/** Encrypts/decrypts secrets at rest. */
 	encrypt(plain: string): Buffer | Promise<Buffer>;
 	decrypt(data: Buffer): string | Promise<string>;
+	/**
+	 * How the engine reaches the network. When given it replaces the global `fetch`, so every
+	 * provider, sign-in and MCP call goes through it. The app supplies Chromium's network
+	 * stack, which knows the system proxy and the operating system's certificates; Node's own
+	 * `fetch` knows neither.
+	 */
+	fetch?: typeof globalThis.fetch;
 }
 
 let current: HostEnvironment | undefined;
@@ -73,6 +80,9 @@ let current: HostEnvironment | undefined;
 /** Installs the environment. Must be called before the shim is first used. */
 export function configureHost(env: HostEnvironment): void {
 	current = env;
+	if (env.fetch) {
+		globalThis.fetch = env.fetch;
+	}
 }
 
 /** The installed environment. */
@@ -95,6 +105,11 @@ export interface JsonReadResult<T> {
 	error?: string;
 	/** Set with `error` when the file could not be opened at all: it may be fine, so it must not be replaced. */
 	unreadable?: boolean;
+}
+
+/** `text` without a leading UTF-8 byte order mark. */
+export function stripBom(text: string): string {
+	return text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
 }
 
 /** Reads JSON, telling a missing file (fine, `fallback`) apart from a corrupt one (`error` set). `waitMs` is how long a file held by another program is waited for. */

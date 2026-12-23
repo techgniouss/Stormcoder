@@ -8,6 +8,8 @@ files:
   - dist/**
   - package.json
   - "!dist/**/*.map"
+  # A second copy of the engine for the browser dev host and the tests; the app never loads it.
+  - "!dist/dev-host.js"
 asarUnpack:
   # `wrangler` is run from here to deploy the hosted relay, and a process cannot cd into an asar.
   - dist/openvs-relay/**
@@ -17,7 +19,8 @@ protocols:
     schemes: [stormcoder]
 publish:
   provider: github
-  releaseType: release
+  # Uploaded to a draft; .github/workflows/release.yml publishes it once every platform's files are there.
+  releaseType: draft
 win:
   target: [{ target: nsis, arch: [x64] }]
 nsis:

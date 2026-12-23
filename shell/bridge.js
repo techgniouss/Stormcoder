@@ -47,4 +47,17 @@
 			e.preventDefault();
 		}
 	});
+	// A folder dropped on the chat opens as a project. The shell does that, so it gets the folder;
+	// the UI's own drop handling, which is for files, never sees it.
+	window.addEventListener('drop', function (e) {
+		var items = e.dataTransfer ? Array.prototype.slice.call(e.dataTransfer.items) : [];
+		var folder = items.filter(function (item) { var entry = item.webkitGetAsEntry && item.webkitGetAsEntry(); return entry && entry.isDirectory; })[0];
+		var file = folder && folder.getAsFile();
+		if (!file) { return; }
+		e.preventDefault();
+		e.stopImmediatePropagation();
+		parent.postMessage({ mj: 'folderDrop', file: file }, location.origin);
+		// Takes the drop highlight away again.
+		window.dispatchEvent(new Event('blur'));
+	}, true);
 }());

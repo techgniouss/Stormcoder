@@ -254,7 +254,7 @@ try {
 	await settings.locator('.sc-menu .sc-item', { hasText: 'Show every call' }).click();
 	assert.equal(await waitSaved('stormcoder.chat.toolCalls', 'all'), 'all');
 	await settings.locator('#notificationsSelectButton').click();
-	await settings.locator('.sc-menu .sc-item', { hasText: 'Also when a run finishes' }).click();
+	await settings.locator('.sc-menu .sc-item', { hasText: 'any run ends' }).click();
 	assert.equal(await waitSaved('stormcoder.notifications', 'all'), 'all');
 	const pickVoiceModel = value => settings.locator('#voiceModelSelect').evaluate((el, v) => { if (![...el.options].some(o => o.value === v)) { const o = document.createElement('option'); o.value = v; o.textContent = v; el.appendChild(o); } el.value = v; el.dispatchEvent(new Event('change', { bubbles: true })); }, value);
 	await pickVoiceModel('whisper-test');

@@ -6,7 +6,7 @@ Stormcoder is a standalone Electron desktop app. Its chat engine (`src/`) was wr
 
 - `npm run typecheck`: engine, host and Electron code (`tsc`), and the webview scripts (`tsconfig.webview.json`, `// @ts-check`, keep at zero errors).
 - `npm run build`: bundles `dist/` (esbuild). `npx electron .` runs it. `npm run dev:web` serves the same engine and UI in a browser.
-- `npm test`: typecheck, build, `scripts/test-*.mjs` unit tests, `test/e2e.mjs`, `test/electron-smoke.mjs`. Run single unit tests with `node scripts/build-tests.mjs && node scripts/test-<name>.mjs`.
+- `npm test`: typecheck, build, `scripts/test-*.mjs` unit tests, then every suite in `test/` through `test/run.mjs` (name some to run only those: `node test/run.mjs e2e`; a new suite must be added to its list). Run single unit tests with `node scripts/build-tests.mjs && node scripts/test-<name>.mjs`.
 - `npm run gen`: regenerates `host/config-defaults.json` and `host/command-list.json` from `ext-package.reference.json`. Add a setting there, then regenerate.
 - Always typecheck before running tests; do not run tests while there are compile errors.
 

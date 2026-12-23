@@ -111,7 +111,7 @@ export function readJson(file: string, ops: FileOps = fs, retryMs = READ_RETRY_M
 		return (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? { status: 'missing' } : { status: 'unreadable', error: String(err) };
 	}
 	try {
-		return { status: 'ok', value: JSON.parse(text) as unknown };
+		return { status: 'ok', value: JSON.parse(text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text) as unknown };
 	} catch (err) {
 		return { status: 'corrupt', error: err instanceof Error ? err.message : String(err) };
 	}

@@ -12,10 +12,12 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mj-ctl-'));
 const entry = path.join(tmp, 'entry.ts');
 fs.writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'host/controller.ts'))};
 export { host as hostEnvOf } from ${JSON.stringify(path.join(root, 'host/env.ts'))};
+export { commands } from ${JSON.stringify(path.join(root, 'host/vscode.ts'))};
+export { stopQuestion } from ${JSON.stringify(path.join(root, 'host/runs.ts'))};
 `);
 await esbuild.build({ entryPoints: [entry], outfile: path.join(tmp, 'controller.cjs'), bundle: true, platform: 'node', format: 'cjs', logLevel: 'error' });
 const { createRequire } = await import('node:module');
-const { Controller, hostEnvOf } = createRequire(import.meta.url)(path.join(tmp, 'controller.cjs'));
+const { Controller, hostEnvOf, commands, stopQuestion } = createRequire(import.meta.url)(path.join(tmp, 'controller.cjs'));
 
 const data = path.join(tmp, 'data');
 const project = path.join(tmp, 'project');
@@ -77,7 +79,8 @@ assert.equal(activations, before + 1);
 	assert.equal(disposed, 1, 'shutdown disposes the engine subscriptions');
 	await c.shutdown();
 	assert.equal(disposed, 1, 'and only once');
-}
+}
+
 
 // Desktop notifications: only chat messages that block a run reach the embedder at the default
 // level, only the kind is passed on, and a burst is throttled to one.
@@ -135,6 +138,129 @@ c.openChat('x'.repeat(201));
 	assert.equal(hostEnvOf().workspaceFolder, second, 'and declining leaves the scratch folder open');
 }
 
+// Ending runs: one question before anything that would stop a chat that is still working, none
+// when nothing is running, and opening the project that is already open changes nothing.
+{
+	let running = 0;
+	let answer = false;
+	let starts = 0;
+	let installs = 0;
+	const asked = [];
+	const trustAsked = [];
+	const awake = [];
+	let trustAnswer = 'trust';
+	const engine3 = { activate: () => { starts++; commands.registerCommand('stormcoder.runningChats', () => running); }, deactivate: () => undefined };
+	const data3 = path.join(tmp, 'data3');
+	const [one, two] = ['one', 'two'].map(n => { const d = path.join(tmp, n); fs.mkdirSync(d); return d; });
+	const attention3 = [];
+	const c3 = new Controller({
+		appRoot: root, userDataDir: data3, uriScheme: 'stormcoder', appVersion: 't', platform: process.platform, secureStorage: false,
+		codec: { encrypt: s => Buffer.from(s), decrypt: b => String(b) },
+		send: () => undefined, openExternal: async () => true, readClipboard: async () => '', writeClipboard: async () => undefined,
+		pickFolder: async () => undefined, pickFiles: async () => undefined, showFatal: () => undefined,
+		confirmTrust: async f => { trustAsked.push(f); return trustAnswer; },
+		confirmStop: async (n, reason) => { asked.push([n, reason]); return answer; },
+		keepAwake: on => awake.push(on),
+		attention: k => attention3.push(k),
+		updates: { onChange: () => undefined, state: () => ({ status: 'ready' }), install: async () => { installs++; } },
+	}, engine3, h => h);
+	const open = () => hostEnvOf().workspaceFolder;
+
+	// Named on the command line and not trusted yet: the engine starts, then the question.
+	trustAnswer = 'cancel';
+	await c3.launch(one);
+	assert.deepEqual([open(), starts, trustAsked], [undefined, 1, [one]]);
+	trustAnswer = 'trust';
+	await c3.openFolder(one);
+	assert.deepEqual([open(), starts, asked], [one, 2, []], 'nothing running, nothing asked');
+	await c3.openFolder(one + path.sep);
+	assert.equal(starts, 2, 'the open project again: the engine is left alone');
+	assert.equal(trustAsked.length, 2, 'and is recognised as the trusted one');
+
+	running = 2;
+	for (const [act, reason] of [[() => c3.openFolder(two), 'openFolder'], [() => c3.closeFolder(), 'closeFolder'], [() => c3.newScratch(), 'scratch'], [() => c3.handleCall('command', ['app.installUpdate']), 'update']]) {
+		asked.length = 0;
+		await act();
+		assert.deepEqual([asked, open(), starts, installs], [[[2, reason]], one, 2, 0], `${reason}: asked once, and "keep running" changes nothing`);
+	}
+	assert.ok(!fs.existsSync(path.join(data3, 'scratch')), 'no scratch folder is left behind');
+	assert.ok(!JSON.parse(fs.readFileSync(path.join(data3, 'app-state.json'), 'utf8')).trusted.includes(two), 'nor is the other project trusted');
+	assert.equal(await c3.mayStopRuns('quit'), false);
+	const [first, second] = await Promise.all([c3.mayStopRuns('quit'), c3.mayStopRuns('quit')]);
+	assert.deepEqual([first, second, asked.length], [false, false, 3], 'a second request while the question is open asks nothing more');
+	answer = true;
+	await c3.handleCall('command', ['app.installUpdate']);
+	assert.equal(installs, 1);
+	await c3.openFolder(two);
+	assert.deepEqual([open(), starts], [two, 3]);
+
+	// The computer is kept awake exactly while something runs, unless the setting says otherwise.
+	const post = (type, runId, extra) => hostEnvOf().postToView('chat', { type, runId, sessionId: 's', ...extra });
+	const settle = () => new Promise(r => setTimeout(r, 160));
+	awake.length = 0;
+	running = 1;
+	post('userTurn', 'r1');
+	await settle();
+	assert.deepEqual(awake, [true]);
+	running = 0;
+	post('done', 'r1');
+	post('usage', 'r1');
+	await settle();
+	assert.deepEqual(awake, [true, false], 'a late message of the finished run does not count as a new one');
+	running = 1;
+	post('userTurn', 'r2');
+	await settle();
+	await c3.closeFolder();
+	assert.deepEqual(awake, [true, false, true, false], 'nothing runs once the engine is gone');
+	await c3.handleCall('writeFile', [path.join(data3, 'settings.json'), JSON.stringify({ 'stormcoder.agent.keepAwake': 'off' })]);
+	post('userTurn', 'r3');
+	await settle();
+	assert.equal(awake.length, 4);
+
+	// A long run that ends is worth a notification at the default level; a short one is not.
+	const realNow = Date.now;
+	attention3.length = 0;
+	post('done', 'r3');
+	assert.deepEqual(attention3, []);
+	post('userTurn', 'r4');
+	Date.now = () => realNow() + 61_000;
+	post('done', 'r4');
+	Date.now = realNow;
+	assert.deepEqual(attention3, ['done']);
+	await c3.shutdown();
+
+	// The next start opens a trusted folder named on the command line directly.
+	starts = 0;
+	const c4 = new Controller({ ...c3.opts, confirmTrust: async () => { throw new Error('not asked'); } }, engine3, h => h);
+	await c4.launch(one);
+	assert.deepEqual([open(), starts], [one, 1]);
+	c4.shutdownNow();
+	// The folder remembered from last time still has to be opened when nothing runs yet.
+	const c5 = new Controller(c4.opts, engine3, h => h);
+	await c5.openFolder(one);
+	assert.deepEqual([open(), starts], [one, 2]);
+	c5.shutdownNow();
+
+	assert.match(stopQuestion(1, 'quit').message, /^A chat is still running\. Stop it and quit\?$/);
+	assert.match(stopQuestion(3, 'update').message, /^3 chats are still running\. Stop them and restart to update\?$/);
+}
+
+// A damaged app-state.json is kept aside, and one of the wrong shape does not stop the app.
+{
+	const make = text => {
+		const dir = fs.mkdtempSync(path.join(tmp, 'state-'));
+		fs.writeFileSync(path.join(dir, 'app-state.json'), text);
+		return [dir, new Controller({ ...c.opts, userDataDir: dir }, engine, h => h)];
+	};
+	const [dir] = make('{ "recent": [');
+	assert.ok(fs.readdirSync(dir).some(f => f.startsWith('app-state.json.corrupt-')));
+	const [, odd] = make(JSON.stringify({ folder: 7, recent: [null, project, 3], trusted: null }));
+	assert.deepEqual(odd.recentFolders(), [project]);
+	assert.equal(odd.publicState().trusted, false);
+	await odd.openFolder(project);
+	assert.equal(odd.publicState().trusted, true);
+	make('null');
+}
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('test-controller: all assertions passed');
