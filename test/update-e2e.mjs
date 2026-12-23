@@ -46,6 +46,22 @@ try {
 		await page.close();
 		host.stop();
 	}
+	// A download that breaks off: said in plain words, and another try gets there.
+	{
+		const { host, page, errors } = await open('9.9.9!');
+		await page.click('#markBtn');
+		await page.getByRole('menuitem', { name: /Check for updates/ }).click();
+		const toast = page.locator('.toast').filter({ hasText: '9.9.9 could not be downloaded' });
+		await toast.waitFor({ timeout: 10_000 });
+		await page.click('#updatePill');
+		await page.getByRole('menuitem', { name: /Try the update again/ }).waitFor();
+		await page.keyboard.press('Escape');
+		await toast.getByRole('button', { name: 'Try again' }).click();
+		await page.locator('#updatePill').filter({ hasText: 'Restart to update' }).waitFor({ timeout: 10_000 });
+		assert.deepEqual(errors, []);
+		await page.close();
+		host.stop();
+	}
 	// Nothing newer: a manual check says so, and no pill or dot appears.
 	{
 		const { host, page, errors } = await open('none');
