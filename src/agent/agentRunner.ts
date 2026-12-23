@@ -749,6 +749,7 @@ export class AgentRunner {
 			owner: approver.owner,
 			watchCommand: approver.watchCommand ? root => approver.watchCommand!(root) : undefined,
 			commandUnwatched: approver.commandUnwatched ? () => approver.commandUnwatched!() : undefined,
+			allowedBefore: approver.allowedBefore ? signature => approver.allowedBefore!(signature) : undefined,
 			watchStep: approver.watchStep ? () => approver.watchStep!() : undefined,
 		};
 		this.guardrails = opts?.guardrails ?? loadGuardrails();

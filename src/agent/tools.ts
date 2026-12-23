@@ -11,6 +11,10 @@ import { MALFORMED_ARGS } from '../providers/toolCalls';
 import { ChatImage, ToolCall, ToolSpec, isAbortError } from '../providers/types';
 import { FileWrite } from './checkpoint';
 import { MAX_KEPT_OUTPUT, OutputStore } from './outputStore';
+import { commandCaution, currentBranch } from './commandCaution';
+import { previewText, renderDiff } from './diffStat';
+import { ShellKind, isReadOnlyCommand, shellKind } from './readOnlyCommands';
+import { privateRead, privateReadSignature, privateToRead } from './protectedReads';
 import { Guardrails, WorkspacePath, autoApproves, autoApprovesWrites, checkCommand, checkPath, describeWorkspaceUri, loadGuardrails, normalizeWorkspacePath, resolveWorkspacePath } from './guardrails';
 import { MAX_ENTRY_CHARS, MEMORY_TYPES, memoryEnabled, projectStore, recallAll, userStore } from '../memory/projectMemory';
 import { killTree, killTreesNow, startMarked } from './killTree';
@@ -474,7 +478,7 @@ export const SEND_AGENT_MESSAGE_TOOL: ToolSpec = {
 };
 
 /** What kind of side effect an approval covers; also the granularity of "always allow". */
-export type ApprovalKind = 'write' | 'command' | 'mcp' | 'agent_message';
+export type ApprovalKind = 'read' | 'write' | 'command' | 'mcp' | 'agent_message';
 
 /** One request for the user's permission to take a side-effecting action. */
 export interface ApprovalRequest {
@@ -496,6 +500,10 @@ export interface ApprovalRequest {
 	 * the run without blanket-approving everything of the same kind (e.g. `run_command:git`).
 	 */
 	readonly signature: string;
+	/** A yes holds for the rest of the chat, not only this once: reading a private file is asked about once. */
+	readonly once?: boolean;
+	/** The command, when a yes to it may be saved for the project. Absent for one with a caution. */
+	readonly saveable?: { readonly command: string; readonly dir: string };
 }
 
 /** The user's answer to an {@link ApprovalRequest}. */
@@ -542,6 +550,8 @@ export interface ToolApprover {
 	showPage?(page: { title: string; html: string }): boolean;
 	/** The chat this run belongs to. See `AgentOptions.owner`. */
 	readonly owner?: string;
+	/** Whether the user already said yes to a request marked `once` with this signature, in this chat. */
+	allowedBefore?(signature: string): boolean;
 	/**
 	 * Called just before a command that may change files runs in `root`; the function it returns is
 	 * called when the command is over. Lets the host record what the command changed, for Undo.
@@ -806,6 +816,10 @@ export async function executeTool(rawCall: ToolCall, approver: ToolApprover, gua
 		switch (call.name) {
 			case 'read_file': {
 				const found = pathArg(false);
+				const refused = found.ok ? await askPrivateRead(found.target, approver, g) : undefined;
+				if (refused) {
+					return { result: refused, isError: true };
+				}
 				return found.ok ? await readFile(found.target, asNumber(call.args.offset), asNumber(call.args.limit), limits?.maxReadChars, limits?.seen)
 					: { result: found.error, isError: true };
 			}
@@ -818,6 +832,7 @@ export async function executeTool(rawCall: ToolCall, approver: ToolApprover, gua
 						caseSensitive: asBoolean(call.args.caseSensitive),
 						context: Math.min(5, Math.max(0, Math.floor(asNumber(call.args.context) ?? 0))),
 						filesOnly: asBoolean(call.args.filesOnly),
+						withheld: withheldFrom(approver, g),
 					});
 			case 'glob_files':
 				return await globFiles(asString(call.args.pattern), asNumber(call.args.limit));
@@ -862,6 +877,10 @@ export async function executeTool(rawCall: ToolCall, approver: ToolApprover, gua
 					return await runCommand(root, '', command, approver, g, signal, background, limits);
 				}
 				const found = locate(raw, false, g);
+				const blocked = found.ok ? await commandFolderBlocked(found.target, g) : undefined;
+				if (blocked) {
+					return { result: blocked, isError: true };
+				}
 				return found.ok
 					? await runCommand(found.target.uri, found.target.display, command, approver, g, signal, background, limits)
 					: { result: found.error, isError: true };
@@ -1197,6 +1216,13 @@ interface SearchOptions {
 	readonly caseSensitive: boolean;
 	readonly context: number;
 	readonly filesOnly: boolean;
+	/** Files (by project-relative path) whose lines may not be shown. */
+	readonly withheld: (rel: string) => boolean;
+}
+
+/** Names the private files a search left out, so their absence is not read as "no match there". */
+function withheldNote(left: ReadonlySet<string>): string {
+	return left.size ? `\n[private files are not searched: ${[...left].slice(0, 10).join(', ')}${left.size > 10 ? ` and ${left.size - 10} more` : ''} — read_file asks the user for one]` : '';
 }
 
 async function searchFiles(query: string, isRegex: boolean, glob: string, opts: SearchOptions): Promise<ToolResult> {
@@ -1213,7 +1239,7 @@ async function searchFiles(query: string, isRegex: boolean, glob: string, opts: 
 		}
 	}
 	// The editor's search engine reports matching lines only; context and file lists need the scan.
-	const viaRipgrep = opts.context || opts.filesOnly ? undefined : await searchFilesByRipgrep(query, isRegex, glob, opts.caseSensitive);
+	const viaRipgrep = opts.context || opts.filesOnly ? undefined : await searchFilesByRipgrep(query, isRegex, glob, opts.caseSensitive, opts.withheld);
 	return viaRipgrep ?? searchFilesByScan(query, isRegex, glob, opts);
 }
 
@@ -1221,13 +1247,14 @@ async function searchFiles(query: string, isRegex: boolean, glob: string, opts: 
  * ripgrep-backed search. Returns undefined when `findTextInFiles` is unavailable (the
  * API proposal is not enabled), so the caller can fall back rather than fail.
  */
-async function searchFilesByRipgrep(query: string, isRegex: boolean, glob: string, caseSensitive: boolean): Promise<ToolResult | undefined> {
+async function searchFilesByRipgrep(query: string, isRegex: boolean, glob: string, caseSensitive: boolean, withheld: (rel: string) => boolean): Promise<ToolResult | undefined> {
 	// Feature-detected rather than assumed: the proposal is declared in package.json, but
 	// a build that strips proposed APIs must degrade to the scan instead of throwing.
 	if (typeof vscode.workspace.findTextInFiles !== 'function') {
 		return undefined;
 	}
 	const matches: string[] = [];
+	const left = new Set<string>();
 	try {
 		await vscode.workspace.findTextInFiles(
 			{ pattern: query, isRegExp: isRegex, isCaseSensitive: caseSensitive },
@@ -1247,6 +1274,10 @@ async function searchFilesByRipgrep(query: string, isRegex: boolean, glob: strin
 				if (!found) {
 					return;
 				}
+				if (withheld(found.relative)) {
+					left.add(found.display);
+					return;
+				}
 				const first = Array.isArray(match.ranges) ? match.ranges[0] : match.ranges;
 				const line = (first?.start.line ?? 0) + 1;
 				matches.push(`${found.display}:${line}: ${match.preview.text.trim().slice(0, 200)}`);
@@ -1257,10 +1288,10 @@ async function searchFilesByRipgrep(query: string, isRegex: boolean, glob: strin
 		return undefined;
 	}
 	if (!matches.length) {
-		return { result: `No matches for "${query}"${glob ? ` in ${glob}` : ''}.`, isError: false };
+		return { result: `No matches for "${query}"${glob ? ` in ${glob}` : ''}.${withheldNote(left)}`, isError: false };
 	}
 	const capped = matches.length >= SEARCH_MAX_MATCHES ? `\n[stopped at ${SEARCH_MAX_MATCHES} matches]` : '';
-	return { result: matches.join('\n') + capped, isError: false };
+	return { result: matches.join('\n') + capped + withheldNote(left), isError: false };
 }
 
 /**
@@ -1277,6 +1308,7 @@ async function searchFilesByScan(query: string, isRegex: boolean, glob: string, 
 	}
 	const uris = await vscode.workspace.findFiles(glob ? toGlobPattern(glob) : '**/*', SEARCH_EXCLUDE, SEARCH_MAX_FILES);
 	const matches: string[] = [];
+	const left = new Set<string>();
 	const decoder = new TextDecoder();
 	// Read in parallel batches — thousands of sequential fs round-trips are painfully
 	// slow, especially on remote/virtual workspaces.
@@ -1285,6 +1317,10 @@ async function searchFilesByScan(query: string, isRegex: boolean, glob: string, 
 		const batch = uris.slice(start, start + BATCH).map(async uri => {
 			const found = describeWorkspaceUri(uri);
 			if (!found) {
+				return undefined;
+			}
+			if (opts.withheld(found.relative)) {
+				left.add(found.display);
 				return undefined;
 			}
 			try {
@@ -1333,9 +1369,9 @@ async function searchFilesByScan(query: string, isRegex: boolean, glob: string, 
 	}
 	// The file sweep is capped too, and silently returning a partial sweep as if it were
 	// the whole workspace is how a model concludes something "isn't used anywhere".
-	const partialSweep = uris.length >= SEARCH_MAX_FILES
+	const partialSweep = withheldNote(left) + (uris.length >= SEARCH_MAX_FILES
 		? `\n[only the first ${SEARCH_MAX_FILES} files were searched — narrow the search with a "glob" to cover the rest]`
-		: '';
+		: '');
 	if (!matches.length) {
 		return { result: `No matches for "${query}"${glob ? ` in ${glob}` : ''}.${partialSweep}`, isError: false };
 	}
@@ -1343,46 +1379,7 @@ async function searchFilesByScan(query: string, isRegex: boolean, glob: string, 
 	return { result: matches.join('\n') + capped + partialSweep, isError: false };
 }
 
-/** Lines of unchanged context kept either side of a change in {@link renderDiff}. */
-const DIFF_CONTEXT_LINES = 2;
-/** Cap on the rendered diff — the approval card has to stay readable. */
-const DIFF_MAX_LINES = 60;
-
-/**
- * Renders a compact `-`/`+` diff of two texts by trimming their common leading and
- * trailing lines. Not a real LCS diff, but changes in practice are localized, so this
- * shows exactly what moves at a fraction of the cost — and a wrong-but-conservative
- * result (more lines shown) is harmless for a preview.
- */
-export function renderDiff(before: string, after: string): string {
-	const a = before.split('\n');
-	const b = after.split('\n');
-	let head = 0;
-	while (head < a.length && head < b.length && a[head] === b[head]) {
-		head++;
-	}
-	let tail = 0;
-	while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) {
-		tail++;
-	}
-	const from = Math.max(0, head - DIFF_CONTEXT_LINES);
-	const removed = a.slice(head, a.length - tail);
-	const added = b.slice(head, b.length - tail);
-	if (!removed.length && !added.length) {
-		return '(no textual change)';
-	}
-	const lines = [
-		`@@ line ${head + 1} @@`,
-		...a.slice(from, head).map(l => ` ${l}`),
-		...removed.map(l => `-${l}`),
-		...added.map(l => `+${l}`),
-		...a.slice(a.length - tail, a.length - tail + DIFF_CONTEXT_LINES).map(l => ` ${l}`),
-	];
-	if (lines.length > DIFF_MAX_LINES) {
-		return `${lines.slice(0, DIFF_MAX_LINES).join('\n')}\n… [${lines.length - DIFF_MAX_LINES} more diff line(s)]`;
-	}
-	return lines.join('\n');
-}
+export { renderDiff };
 
 /** Marker for {@link readIfExists}: the file exists but is not valid UTF-8 text. */
 class NotUtf8Error extends Error {}
@@ -1560,7 +1557,7 @@ async function writeFile(target: WorkspacePath, content: string, approver: ToolA
 			detail: existing === undefined
 				? `New file, ${content.split('\n').length} line(s).${shrink}`
 				: `${existing.split('\n').length} line(s) → ${content.split('\n').length} line(s).${shrink}`,
-			preview: existing === undefined ? content.slice(0, 4_000) : renderDiff(existing, content),
+			preview: existing === undefined ? previewText(content) : renderDiff(existing, content),
 			previewLanguage: existing === undefined ? '' : 'diff',
 		});
 		if (!approved) {
@@ -2595,6 +2592,50 @@ const STOP_GRACE_MS = 3_000;
 /** Redirect hops `fetch_url` follows before giving up. */
 const MAX_FETCH_REDIRECTS = 5;
 
+/** Why a command may not start in `target`: a protected folder, or a link out of the project. Its own relative paths would write there. */
+async function commandFolderBlocked(target: WorkspacePath, g: Guardrails): Promise<string | undefined> {
+	const guard = checkPath(target.root, target.relative, true, g);
+	return guard.ok ? await linkEscape(target, g) : `Command blocked: it would run in "${target.display}", which is protected. ${guard.reason ?? ''}`.trim();
+}
+
+/**
+ * Whether the policy lets `command` run without a card though commands are asked about: it only
+ * looks at the project. Never under Always Ask, and never for a run started from a phone (see
+ * `Guardrails.readOnlyCommands`).
+ */
+export async function runsWithoutCard(command: string, g: Guardrails, cwd: string, roots: readonly string[], shell: ShellKind | undefined): Promise<boolean> {
+	return g.approval === 'auto-edits' && g.readOnlyCommands === true && shell !== undefined
+		&& isReadOnlyCommand(command, { cwd, roots, protectedPaths: g.protectedPaths, shell });
+}
+
+/** Asks before a private file (`.env`, a key) is read, once per file and chat; the refusal, or undefined to go on. Full Auto does not ask. */
+async function askPrivateRead(target: WorkspacePath, approver: ToolApprover, g: Guardrails): Promise<string | undefined> {
+	if (autoApproves(g) || target.uri.scheme !== 'file' || !await fsp.stat(target.uri.fsPath).then(info => info.isFile(), () => false)) {
+		return undefined;
+	}
+	const rel = await privateRead(target.root.fsPath, target.relative, g.protectedPaths);
+	if (rel === undefined) {
+		return undefined;
+	}
+	const { approved, feedback } = await approver.confirm(privateReadRequest(rel, target.display));
+	return approved ? undefined : denialMessage('read', feedback);
+}
+
+/** The card for reading a private file. Shared with the Claude Code engine. */
+export function privateReadRequest(rel: string, display: string): ApprovalRequest {
+	return {
+		kind: 'read', signature: privateReadSignature(rel), once: true,
+		title: `Let the agent read ${display}?`,
+		detail: `${display === rel ? 'This file' : `It leads to ${rel}, which`} may hold passwords or keys. What is in it is sent to the AI provider of this chat.`,
+	};
+}
+
+/** Tells `search_files` which files it may not show the lines of: private ones the user has not said yes to. */
+function withheldFrom(approver: ToolApprover, g: Guardrails): (rel: string) => boolean {
+	const isPrivate = privateToRead(g.protectedPaths);
+	return rel => !autoApproves(g) && isPrivate(rel) && !approver.allowedBefore?.(privateReadSignature(rel));
+}
+
 async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, approver: ToolApprover, g: Guardrails, signal?: AbortSignal, background = false, limits?: ToolLimits): Promise<ToolResult> {
 	if (!command.trim()) {
 		return { result: 'Empty command.', isError: true };
@@ -2608,26 +2649,30 @@ async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, ap
 			isError: true,
 		};
 	}
-	const guard = checkCommand(command, g);
+	const inside = describeWorkspaceUri(dir)?.relative ?? '';
+	const guard = checkCommand(command, g, inside);
 	if (!guard.ok) {
 		return { result: guard.reason ?? 'Command blocked.', isError: true };
 	}
-	if (!autoApproves(g)) {
+	const caution = commandCaution(command, g, { dir: inside, branch: () => currentBranch(dir.fsPath) });
+	const shell = resolveAgentShell(g.shell);
+	const askFirst = caution?.always || (!autoApproves(g) && !(!caution && await runsWithoutCard(command, g, dir.fsPath, (vscode.workspace.workspaceFolders ?? []).map(f => f.uri.fsPath), shellKind(shell.path))));
+	if (askFirst) {
 		const { approved, feedback } = await approver.confirm({
 			kind: 'command',
 			// The directory is part of the identity: approving `npm run build` in one folder
 			// must not silently pre-approve it in another.
 			signature: `${commandSignature(command)}@${dirLabel}`,
 			title: 'Run a command?',
-			detail: `In ${dir.fsPath} (timeout ${Math.round(g.commandTimeoutMs / 1000)}s).`,
+			detail: `${caution ? `Take care: ${caution.text}\n` : ''}In ${dir.fsPath} (${background ? 'runs in the background until it ends or is stopped' : `timeout ${Math.round(g.commandTimeoutMs / 1000)}s`}).`,
 			preview: command,
 			previewLanguage: 'shell',
+			...(caution ? {} : { saveable: { command: command.trim(), dir: dirLabel } }),
 		});
 		if (!approved) {
 			return { result: denialMessage('command', feedback), isError: true };
 		}
 	}
-	const shell = resolveAgentShell(g.shell);
 	if (signal?.aborted) {
 		throw new DOMException('Aborted', 'AbortError');
 	}

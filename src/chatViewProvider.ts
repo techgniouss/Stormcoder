@@ -15,9 +15,9 @@ import { CommandTracker } from './agent/workspaceSnapshot';
 import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, hasTurnsToCompact, shouldCompact } from './agent/compaction';
 import { contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
 import { contextWindowFor, outputFloorFor, replyHeadroom, requestBudgets } from './agent/contextWindow';
-import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, resolveWorkspacePath, RunOrigin } from './agent/guardrails';
+import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, LiveApproval, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, resolveWorkspacePath, RunOrigin } from './agent/guardrails';
 import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, renameCommandOwner, renderDiff, stopBackgroundCommands, stopOwnerCommands } from './agent/tools';
-import { lineStat } from './agent/diffStat';
+import { lineStat, previewText } from './agent/diffStat';
 import { AutoOrchestrator, describePinnedModelError, fallbackNote, isModelError, nextCandidate, reviewSystem } from './auto/orchestrator';
 import { EngineHost, buildTranscriptSeed, parseTarget, readEngineSetting, seedBudget } from './engine/engineHost';
 import type { EngineCallbacks } from './engine/claudeEngine';
@@ -161,6 +161,9 @@ const RATE_LIMIT_NOTICE_COOLDOWN_MS = 5 * 60_000;
 
 /** Runs per tab whose file changes `/undo` can still take back, newest last. */
 const MAX_CHECKPOINTS_PER_SESSION = 10;
+/** Where the commands allowed for good are kept, in the project's own part of the app's data. */
+const SAVED_COMMANDS_KEY = 'stormcoder.savedCommands';
+const MAX_SAVED_COMMANDS = 200;
 /** How soon after a change the undo list is written, so a burst of edits is one write. */
 const UNDO_SAVE_DELAY_MS = 500;
 /** When, after the first use, old undo data is tidied away. */
@@ -308,6 +311,8 @@ interface WebviewToHost {
 	/** Attachments on a `send`'s new user turn — see `handleSend`'s append of it below. */
 	images?: ChatImage[];
 	approval?: string;
+	/** `savedCommands` only: the entry to take off the list. */
+	forget?: { command?: unknown; dir?: unknown };
 	/** `setEffort` only: a level, or `auto` for the model's own default. */
 	effort?: string;
 	maxTokens?: number;
@@ -548,6 +553,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * list back from {@link undoStore}.
 	 */
 	private readonly checkpoints = new Map<string, RunRecord[]>();
+
+	/** Each chat's approval policy as its latest run reads it. */
+	private readonly liveApprovals = new Map<string, LiveApproval>();
+
+	/** Per chat, the private files the user let the agent read (see `ApprovalRequest.once`). */
+	private readonly allowedReads = new Map<string, Set<string>>();
 
 	/** Undos the Claude Code engine has not been told about: it keeps its own copy of the conversation. */
 	private readonly undoNotes = new Map<string, string>();
@@ -1369,6 +1380,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			(m: WebviewToHost) => this.dispatchMessage(m, WEBVIEW_SINK_ID));
 
 		const sub = vscode.workspace.onDidChangeConfiguration(e => {
+			if (e.affectsConfiguration('stormcoder.guardrails.approval')) {
+				// However it was changed: stricter reaches the runs going on, looser waits for the next one.
+				const policy = parseApprovalPolicy(vscode.workspace.getConfiguration('stormcoder').get<string>('guardrails.approval'));
+				this.liveApprovals.forEach(live => live.change(policy, false));
+			}
 			if (e.affectsConfiguration('stormcoder')) {
 				void this.postConfig();
 			}
@@ -1532,13 +1548,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		if (!id) {
 			return;
 		}
+		if (origin !== WEBVIEW_SINK_ID && message.response && typeof message.response === 'object') {
+			// Only the desktop may allow a command for good; from anywhere else it is a plain yes.
+			delete message.response.project;
+		}
 		const prompt = this.promptRegistry.get(id);
 		if (this.promptRegistry.resolve(id, message.response ?? {})) {
 			if (prompt) {
-				const { approved, always, answer } = (message.response ?? {}) as { approved?: unknown; always?: unknown; answer?: unknown };
+				const { approved, always, project, answer } = (message.response ?? {}) as { approved?: unknown; always?: unknown; project?: unknown; answer?: unknown };
 				this.recordPrompt(prompt.sessionId, prompt.runId, id, prompt.request, prompt.request.type === 'askRequest'
 					? (typeof answer === 'string' && answer ? answer : 'Not answered')
-					: approved !== true ? 'Denied' : always === true ? 'Allowed (and for the rest of this run)' : 'Allowed');
+					: approved !== true ? 'Denied' : project === true && prompt.request.saveable === true ? 'Allowed (always in this project)' : always === true ? 'Allowed (and for the rest of this run)' : 'Allowed');
 			}
 			// Every sink the card was shown on — not just `origin` — needs to hear about this:
 			// `promptUser` broadcasts the request to every chat-capable sink when it's raised, so
@@ -1984,22 +2004,59 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		}
 	}
 
+	/** The commands the user allowed for good in this project. Kept in the app's data for it, never in the project. */
+	private savedCommands(): SavedCommand[] {
+		const saved = this.context.workspaceState.get<unknown>(SAVED_COMMANDS_KEY);
+		return (Array.isArray(saved) ? saved as SavedCommand[] : []).filter(c => c && typeof c.command === 'string' && typeof c.dir === 'string');
+	}
+
+	/**
+	 * Whether a command may be saved, or run because it was: only in a run started at the desktop, and
+	 * only under Default. Always Ask means every command, and a phone's run asks about each one.
+	 */
+	mayUseSavedCommands(sessionId: string, runId: string): boolean {
+		const origin = this.runOriginLocal.get(sessionId);
+		return origin?.runId === runId && origin.local && this.liveApprovals.get(sessionId)?.current === 'auto-edits';
+	}
+
+	isSavedCommand(command: string, dir: string): boolean {
+		return this.savedCommands().some(c => c.command === command && c.dir === dir);
+	}
+
+	async saveCommand(command: string, dir: string): Promise<void> {
+		if (!this.isSavedCommand(command, dir)) {
+			await this.context.workspaceState.update(SAVED_COMMANDS_KEY, [...this.savedCommands(), { command, dir }].slice(-MAX_SAVED_COMMANDS));
+			this.bus.postTo(SETTINGS_SINK_ID, { type: 'savedCommands', commands: this.savedCommands() });
+		}
+	}
+
+	/** The private files a chat may read without being asked again. */
+	allowedReadsOf(sessionId: string): Set<string> {
+		const found = this.allowedReads.get(sessionId) ?? new Set<string>();
+		this.allowedReads.set(sessionId, found);
+		return found;
+	}
+
+	/** How often the run's policy was tightened (see {@link LiveApproval.tightened}). */
+	tightenedCount(sessionId: string): number {
+		return this.liveApprovals.get(sessionId)?.tightened ?? 0;
+	}
+
 	/** Builds the per-run channel the agent uses to reach the user. */
 	private approverFor(sessionId: string, runId: string, signal: AbortSignal): ToolApprover {
 		return new SessionApprover(this, sessionId, runId, signal);
 	}
 
 	/**
-	 * Resolves the {@link Guardrails} a run actually executes under, applying the remote
-	 * approval floor exactly once per run (see "Phase 7a" — `applyApprovalFloor`'s doc for why
-	 * this must not be re-derived per tool call). `origin` classifies as `'local'` only for
+	 * Resolves the {@link Guardrails} a run actually executes under, with the remote approval
+	 * floor applied (see {@link LiveApproval} for how a change of policy reaches a run in flight). `origin` classifies as `'local'` only for
 	 * the desktop webview sink itself; every other sink — a remote client today, and the
 	 * Settings tab in principle, though it never sends `send` (`wantsChat: false`, no
 	 * composer) so this never actually applies to it — is treated as `'remote'`. A fixed
 	 * check against {@link WEBVIEW_SINK_ID} is simplest and correct here, not a special case
 	 * to avoid: anything that isn't the one trusted local sink gets the floor.
 	 */
-	private guardrailsForRun(origin: string): Guardrails {
+	private guardrailsForRun(origin: string, sessionId: string): Guardrails {
 		const g = loadGuardrails();
 		const runOrigin: RunOrigin = origin === WEBVIEW_SINK_ID ? 'local' : 'remote';
 		// Deliberately not `parseApprovalPolicy`: its fallback for an unset/unrecognized value
@@ -2011,11 +2068,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		// remote request with no interlock at all.
 		const rawFloor = vscode.workspace.getConfiguration('stormcoder').get<string>('remote.approvalFloor');
 		const floor: ApprovalPolicy = (APPROVAL_POLICIES as readonly string[]).includes(rawFloor ?? '') ? (rawFloor as ApprovalPolicy) : 'auto-edits';
-		const approval = applyApprovalFloor(g.approval, runOrigin, floor);
+		// Read per call through this: a stricter choice made while the run is going holds for it at once.
+		const live = new LiveApproval(g.approval, runOrigin, floor);
+		this.liveApprovals.set(sessionId, live);
+		const forRun: Guardrails = { ...g, get approval() { return live.current; } };
 		// A run started from a paired phone additionally cannot write the files that steer later
 		// sessions or start processes (skills, MCP config): under the default 'auto-edits' floor
 		// file edits are not asked about, so a prompt-injected remote run could plant them silently.
-		return runOrigin === 'remote' ? { ...g, approval, protectedRegex: [...(g.protectedRegex ?? []), REMOTE_PROTECTED_PATHS] } : { ...g, approval };
+		return Object.defineProperties({}, {
+			...Object.getOwnPropertyDescriptors(forRun),
+			...Object.getOwnPropertyDescriptors(runOrigin === 'remote' ? { protectedRegex: [...(g.protectedRegex ?? []), REMOTE_PROTECTED_PATHS] } : { readOnlyCommands: true }),
+		}) as Guardrails;
 	}
 
 	// --- Message handling -------------------------------------------------------
@@ -2213,6 +2276,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				});
 				// A chat reopened from History can still undo, unless its files went with the worktree.
 				this.dropCheckpoints(message.sessionId, release === 'remove');
+				this.allowedReads.delete(message.sessionId);
+				this.liveApprovals.delete(message.sessionId);
 				this.queueDrains.sessionClosed(message.sessionId);
 				this.forgetEngineNotes(message.sessionId);
 				this.persistSessionState();
@@ -2426,10 +2491,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				break;
 			case 'setApproval':
 				if (message.approval && APPROVAL_LEVELS.includes(message.approval)) {
+					const policy = parseApprovalPolicy(message.approval);
+					const atDesktop = origin === WEBVIEW_SINK_ID || origin === SETTINGS_SINK_ID;
+					this.liveApprovals.forEach(live => live.change(policy, atDesktop));
 					await vscode.workspace.getConfiguration('stormcoder').update(
 						'guardrails.approval', message.approval, vscode.ConfigurationTarget.Global);
 				}
 				break;
+			case 'savedCommands': {
+				// Desktop only (REMOTE_DENIED): the commands allowed for this project, and taking one off the list.
+				const { command, dir } = message.forget ?? {};
+				if (typeof command === 'string') {
+					await this.context.workspaceState.update(SAVED_COMMANDS_KEY, this.savedCommands().filter(c => c.command !== command || c.dir !== (dir ?? '')));
+				}
+				this.bus.postTo(origin, { type: 'savedCommands', commands: this.savedCommands() });
+				break;
+			}
 			case 'setEngine':
 				// Desktop-only (REMOTE_DENIED in src/remote/policy.ts): it can start a download and changes what runs the agent.
 				if ((message.engine === 'builtin' || message.engine === 'claude-code') && !this.engineInstalling) {
@@ -3540,7 +3617,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		// `applyApprovalFloor`'s doc for why that matters). Both the plain Agent path below
 		// and the read-only tool loop share it; the Auto path gets its own call inside
 		// `handleAutoSend`, from the same `origin` this call received.
-		const guardrails = this.guardrailsForRun(origin);
+		const guardrails = this.guardrailsForRun(origin, sessionId);
 		// The webview mints the id when it starts the run so it can fence messages from
 		// the moment it sends; the fallback covers programmatic sends (inline actions).
 		const runId = message.runId || newRunId();
@@ -5174,7 +5251,7 @@ ${context.content}` }
 		// branch and (via `sendFollowUp`) from a slash command, and each of those already
 		// forwards its own `origin` down to here rather than to a `Guardrails` value computed
 		// too early to see it.
-		const guardrails = this.guardrailsForRun(origin);
+		const guardrails = this.guardrailsForRun(origin, sessionId);
 		// See handleSend's equivalent computation for why the store is preferred once it
 		// knows this session (guaranteed by now — `handleSend` seeds and appends the new turn
 		// unconditionally before it ever reaches this Auto branch); `message.messages` is a
@@ -6691,6 +6768,12 @@ ${CHAT_APP_HTML}
 	}
 }
 
+/** A command allowed for good in one project: its exact text and the folder it runs in, relative to the project. */
+interface SavedCommand {
+	readonly command: string;
+	readonly dir: string;
+}
+
 /** What `/undo` knows about one run. */
 interface RunRecord {
 	readonly runId: string;
@@ -6711,6 +6794,8 @@ interface RunRecord {
 class SessionApprover implements ToolApprover {
 	/** Action signatures the user chose not to be asked about again this run. */
 	private readonly alwaysAllowed = new Set<string>();
+	/** The policy's {@link LiveApproval.tightened} when those were given. */
+	private tightened = 0;
 
 	constructor(
 		private readonly view: ChatViewProvider,
@@ -6720,7 +6805,17 @@ class SessionApprover implements ToolApprover {
 	) { }
 
 	async confirm(request: ApprovalRequest): Promise<ApprovalResult> {
-		if (this.alwaysAllowed.has(request.signature)) {
+		const tightened = this.view.tightenedCount(this.sessionId);
+		if (tightened !== this.tightened) {
+			// The user has switched to a stricter policy since: earlier blanket answers no longer count.
+			this.tightened = tightened;
+			this.alwaysAllowed.clear();
+		}
+		if (this.alwaysAllowed.has(request.signature) || (request.once && this.allowedBefore(request.signature))) {
+			return { approved: true };
+		}
+		const saveable = request.saveable && this.view.mayUseSavedCommands(this.sessionId, this.runId) ? request.saveable : undefined;
+		if (saveable && this.view.isSavedCommand(saveable.command, saveable.dir)) {
 			return { approved: true };
 		}
 		const reply = await this.view.promptUser({
@@ -6730,16 +6825,28 @@ class SessionApprover implements ToolApprover {
 			detail: request.detail,
 			preview: request.preview ?? '',
 			previewLanguage: request.previewLanguage ?? '',
+			...(saveable ? { saveable: true } : {}),
+			...(request.once ? { once: true } : {}),
 		}, this.sessionId, this.runId, this.signal);
 		if (!reply) {
 			return this.nativeConfirm(request);
 		}
 		const approved = reply.approved === true;
+		if (approved && request.once) {
+			this.view.allowedReadsOf(this.sessionId).add(request.signature);
+		}
+		if (approved && reply.project === true && saveable) {
+			await this.view.saveCommand(saveable.command, saveable.dir);
+		}
 		if (approved && reply.always === true) {
 			this.alwaysAllowed.add(request.signature);
 		}
 		const feedback = typeof reply.feedback === 'string' ? reply.feedback : undefined;
 		return { approved, feedback };
+	}
+
+	allowedBefore(signature: string): boolean {
+		return this.view.allowedReadsOf(this.sessionId).has(signature);
 	}
 
 	/** The chat, so its background commands stay its own (see `AgentOptions.owner`). */
@@ -6784,7 +6891,7 @@ class SessionApprover implements ToolApprover {
 	/** Fallback for when the chat view isn't open: a native modal. */
 	private async nativeConfirm(request: ApprovalRequest): Promise<ApprovalResult> {
 		const detail = request.preview
-			? `${request.detail}\n\n${request.preview.slice(0, 1_000)}`
+			? `${request.detail}\n\n${previewText(request.preview, 1_000)}`
 			: request.detail;
 		const choice = await vscode.window.showWarningMessage(
 			request.title, { modal: true, detail }, 'Allow', 'Deny');

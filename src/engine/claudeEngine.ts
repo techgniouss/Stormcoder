@@ -805,11 +805,12 @@ class WorkClock {
 }
 
 /** The optional parts of an approver, still bound to it. */
-function boundApprover(approver: ToolApprover): Pick<ToolApprover, 'recordWrite' | 'showPage' | 'watchStep'> {
+function boundApprover(approver: ToolApprover): Pick<ToolApprover, 'recordWrite' | 'showPage' | 'watchStep' | 'allowedBefore'> {
 	return {
 		recordWrite: approver.recordWrite ? write => approver.recordWrite!(write) : undefined,
 		showPage: approver.showPage ? page => approver.showPage!(page) : undefined,
 		watchStep: approver.watchStep ? () => approver.watchStep!() : undefined,
+		allowedBefore: approver.allowedBefore ? signature => approver.allowedBefore!(signature) : undefined,
 	};
 }
 
