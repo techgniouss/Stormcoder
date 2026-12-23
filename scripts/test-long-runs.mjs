@@ -6,11 +6,11 @@
 // work is not overwritten, a repeated success is pointed out, a background command reports back,
 // and a compaction keeps the request and the checklist.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import Module from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { removeWorkspace } from './remove-workspace.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'stormcoder-long-')));
 const settings = { 'guardrails.approval': 'yolo', 'agent.commandTimeoutMs': 60_000 };
@@ -204,21 +204,6 @@ async function play(steps, opts = {}, approver = {}) {
 	assert.ok(refused.notes.some(t => /did not accept the pictures/.test(t)));
 }
 
-// 7. Nothing the runs started is still there. On Windows a process keeps its working folder locked,
-//    so a leftover one shows up as a folder that cannot be removed; name it instead of guessing.
-{
-	const started = Date.now();
-	for (;;) {
-		try {
-			fs.rmSync(root, { recursive: true, force: true });
-			break;
-		} catch (err) {
-			if (Date.now() - started < 8_000) { await new Promise(r => setTimeout(r, 200)); continue; }
-			const list = process.platform === 'win32'
-				? spawnSync('powershell', ['-NoProfile', '-Command', 'Get-CimInstance Win32_Process | Where-Object { $_.Name -match "node|bash|sh.exe|cmd|npm|git" } | ForEach-Object { "$($_.ProcessId) parent $($_.ParentProcessId) $($_.CreationDate.ToString("HH:mm:ss.fff")) $($_.Name) $($_.CommandLine)" }'], { encoding: 'utf8' }).stdout
-				: '';
-			throw new Error(`${err.message}\nThis is ${process.pid}, now ${new Date().toISOString()}. Still running:\n${list}`);
-		}
-	}
-}
+// 7. Nothing the runs started is still there.
+await removeWorkspace(root);
 console.log('test-long-runs: all assertions passed');

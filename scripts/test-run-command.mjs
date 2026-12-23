@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import Module from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { removeWorkspace } from './remove-workspace.mjs';
 
 const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'stormcoder-cmd-'));
 const settings = { 'agent.commandTimeoutMs': 60_000, 'guardrails.approval': 'yolo' };
@@ -233,5 +234,5 @@ if (process.platform !== 'win32') {
 stopBackgroundCommands();
 assert.ok(SeenFiles);
 
-fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+await removeWorkspace(workspace);
 console.log('test-run-command: all assertions passed');
