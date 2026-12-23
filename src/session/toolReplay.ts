@@ -115,6 +115,13 @@ function withoutReasoning(turns: readonly ChatMessage[]): ChatMessage[] {
 	});
 }
 
+/** `turns` for a model that did not make them: without its reasoning, and without the signatures on its calls. Providers have a stand-in for a missing one, and refuse a wrong one. */
+function forAnotherModel(turns: readonly ChatMessage[]): ChatMessage[] {
+	return withoutReasoning(turns).map(m => m.toolCalls?.some(c => c.signature !== undefined)
+		? { ...m, toolCalls: m.toolCalls.map(({ signature: _signature, ...call }) => call) }
+		: m);
+}
+
 /**
  * `turns` with call ids any provider takes: nine letters and digits, the strictest rule among them.
  * Numbered through the chat, so two runs cannot share one.
@@ -248,12 +255,12 @@ export class ToolReplay {
 	}
 }
 
-/** A run's turns as `target` can take them: another model gets no signed reasoning, another provider no ids of the first one's making. */
+/** A run's turns as `target` can take them: another model gets no signed reasoning or calls, another provider no ids of the first one's making. */
 function turnsFor(run: RunRecord, target: ReplayTarget): readonly ChatMessage[] {
 	if (run.provider !== target.provider) {
-		return withPlainIds(withoutReasoning(run.turns), run.number);
+		return withPlainIds(forAnotherModel(run.turns), run.number);
 	}
-	return run.model !== target.model ? withoutReasoning(run.turns) : run.turns;
+	return run.model !== target.model ? forAnotherModel(run.turns) : run.turns;
 }
 
 /** How a run that never came to an answer ended, in the transcript's words, less what its own turns already say. */

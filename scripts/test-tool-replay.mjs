@@ -61,6 +61,21 @@ function valid(messages) {
 	valid(foreign);
 }
 
+// A signature on a call is only for the model of the provider that made it; the rest of the call goes along.
+{
+	const gemini = { ...claude, provider: 'gemini', model: 'gemini-2.5-pro' };
+	const replay = new ToolReplay();
+	const turns = [{ ...call('c1', 'a.ts'), toolCalls: [{ id: 'c1', name: 'read_file', args: { path: 'a.ts' }, signature: 'SIG' }] }, result('c1', 'A'), says('ok')];
+	replay.record('chat', 'r1', [sys, user('q')], turns, gemini);
+	const callTo = target => replay.weave('chat', [user('q'), says('ok'), user('n')], ['r1', 'r1', 'r2'], target, 50_000).find(m => m.toolCalls).toolCalls[0];
+	assert.equal(callTo(gemini).signature, 'SIG');
+	for (const target of [{ ...gemini, model: 'gemini-3-pro-preview' }, { ...gemini, provider: 'antigravity' }]) {
+		const { id: _id, ...sent } = callTo(target);
+		assert.deepEqual(sent, { name: 'read_file', args: { path: 'a.ts' } }, `${target.provider} ${target.model}`);
+	}
+	assert.equal(callTo(gemini).signature, 'SIG', 'and back at the first one it is there again');
+}
+
 // A stopped run: the call that never came back is not replayed, and the transcript says how it ended.
 {
 	const replay = new ToolReplay();
