@@ -5218,8 +5218,9 @@
 					.filter(s => s && typeof s === 'object' && typeof s.id === 'string')
 					.map(s => {
 						const prev = prevById.get(s.id);
-						// Client-only state the host's summary does not carry.
-						return { ...s, messages: prev?.messages || [], undo: prev?.undo, queuePaused: prev?.queuePaused, queueMentions: prev?.queueMentions };
+						// Client-only state the host's summary does not carry, except `queuePaused`: Stop on any
+						// device pauses the queue for all of them, so the host says so.
+						return { ...s, messages: prev?.messages || [], undo: prev?.undo, queuePaused: s.queuePaused === true || !!(prev?.queuePaused && prev.streaming && s.streaming), queueMentions: prev?.queueMentions };
 					});
 				activeSessionId = msg.activeSessionId;
 				for (const id of [...sessionEvents.keys()]) {

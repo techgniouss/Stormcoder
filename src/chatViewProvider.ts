@@ -389,6 +389,16 @@ interface DevicesHandler {
 	revoke(deviceId: string): Promise<boolean>;
 }
 
+/**
+ * What `RemoteService` adds to a connection status: whether a phone can reach a relay hosted on
+ * this computer (`tunnel`), whether its address changes at the next start, and why it is not working.
+ */
+interface RemoteStatusDetail {
+	readonly tunnel?: 'starting' | 'up' | 'down';
+	readonly temporaryAddress?: boolean;
+	readonly reason?: string;
+}
+
 /** A function that posts to the webview with a session id pre-bound. */
 type SessionPost = (message: Record<string, unknown> & { type: string }) => void;
 
@@ -438,9 +448,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * message posted as one run ends arrives after the next has started — so delivering
 	 * the whole queue to whoever drains it next handed the user's correction to the wrong
 	 * task. An empty `runId` comes from a webview that predates the stamp and is accepted
-	 * by whichever run drains it, which is the old behaviour.
+	 * by whichever run drains it, which is the old behaviour. `origin` is the client that typed
+	 * it, for handing it back; another chat's agent has none.
 	 */
-	private readonly steerQueues = new Map<string, Array<{ runId: string; text: string }>>();
+	private readonly steerQueues = new Map<string, Array<{ runId: string; text: string; origin?: string }>>();
 
 	/**
 	 * The runs that will actually drain {@link steerQueues}, by tab.
@@ -498,7 +509,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * `idleDisabled` (Phase 7c) is set only when the connection was auto-disconnected by
 	 * `stormcoder.remote.idleDisableHours`, so the status indicator can say why.
 	 */
-	private remoteStatus: { enabled: boolean; connected: boolean; idleDisabled?: boolean } = { enabled: false, connected: false };
+	private remoteStatus: { enabled: boolean; connected: boolean; idleDisabled?: boolean } & RemoteStatusDetail = { enabled: false, connected: false };
 
 	/**
 	 * Requests a fresh pairing code from `RemoteService`, when remote control is running.
@@ -587,10 +598,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * where they were lost. Returned, the tab sends them as an ordinary follow-up, which is
 	 * what already happens to anything else typed while a run was in flight.
 	 */
-	private bounceUndelivered(sessionId: string, runId: string, post: SessionPost): void {
+	private bounceUndelivered(sessionId: string, runId: string): void {
 		for (const entry of this.steerQueues.get(sessionId) ?? []) {
 			if (!entry.runId || entry.runId === runId) {
-				post({ type: 'steerRejected', text: entry.text });
+				// To whoever typed it: broadcast, every client would send it, and the desktop would send a
+				// phone's words without the phone's approval floor.
+				this.bus.postTo(entry.origin ?? WEBVIEW_SINK_ID, { type: 'steerRejected', sessionId, runId, text: entry.text });
 			}
 		}
 	}
@@ -1131,6 +1144,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			provider: session.provider,
 			model: session.model,
 			worktree: session.worktree,
+			// Set only while Stop holds the queue back: see `pauseQueue`.
+			...(this.queueDrains.isPaused(session.id) ? { queuePaused: true } : {}),
 		};
 	}
 
@@ -1186,8 +1201,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * meaningful only to whichever sink asked.
 	 */
 	private postRemote(sinkId?: string, pairing?: PairingHandlerResult, devices?: DeviceInfo[], error?: string): void {
-		const { enabled, connected, idleDisabled } = this.remoteStatus;
-		const idle = idleDisabled ? { idleDisabled } : {};
+		const { enabled, connected, idleDisabled, ...detail } = this.remoteStatus;
+		const idle = { ...(idleDisabled ? { idleDisabled } : {}), ...detail };
 		if (sinkId) {
 			// Answers one sink only — see this method's own doc for why pairing/devices/error
 			// never broadcast. Written as a literal `bus.postTo(sinkId, { type: 'remote', ...`
@@ -1576,6 +1591,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		this.post({ type: 'checkpoint', sessionId, checkpointRunId: entry.runId, files: remaining });
 	}
 
+	/**
+	 * Holds the queues of chats whose run is being stopped, and tells every client before the run
+	 * ends: each of them would otherwise answer its `done` by sending the next queued message.
+	 */
+	private pauseQueue(sessionIds: string[]): void {
+		const running = sessionIds.filter(id => this.activeRequests.has(id));
+		if (running.length) {
+			running.forEach(id => this.queueDrains.pause(id));
+			this.postSessions();
+		}
+	}
+
 	/** Builds the per-run channel the agent uses to reach the user. */
 	private approverFor(sessionId: string, runId: string, signal: AbortSignal): ToolApprover {
 		return new SessionApprover(this, sessionId, runId, signal);
@@ -1709,6 +1736,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				// running chat tab in one shot should not be reachable by omitting a field.
 				// `stopAll` below is the explicit, intentional way to get that blast radius.
 				if (message.sessionId) {
+					this.pauseQueue([message.sessionId]);
 					this.activeRequests.get(message.sessionId)?.abort();
 				} else {
 					this.sessionPost('default')({
@@ -1718,6 +1746,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				}
 				break;
 			case 'stopAll':
+				this.pauseQueue([...this.activeRequests.keys()]);
 				for (const controller of this.activeRequests.values()) {
 					controller.abort();
 				}
@@ -1838,6 +1867,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 						});
 					}
 					this.sessionStore.setQueue(message.sessionId, queue);
+					if (!queue.length) {
+						this.queueDrains.resume(message.sessionId);
+					}
 					this.persistSessionState();
 					this.postSessions();
 				}
@@ -2274,22 +2306,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 					// against the run that is actually in flight, so it also covers the gap
 					// between the tab sending and hearing back which shape the run took.
 					if (this.steerableRuns.get(message.sessionId) !== (message.runId ?? '')) {
-						// Spelled as a plain `post({ type: … })`: test-webview derives what the
-						// host can send from exactly that shape, and a call it cannot see is a
-						// message nothing checks the webview still handles.
-						const post = this.sessionPost(message.sessionId, message.runId);
-						post({ type: 'steerRejected', text: message.text.trim() });
+						// To the client that typed it alone: every other one would queue the text as its own,
+						// and the desktop would then run a phone's words without the phone's approval floor.
+						this.bus.postTo(origin, { type: 'steerRejected', sessionId: message.sessionId, runId: message.runId ?? '', text: message.text.trim() });
 						break;
 					}
 					// A remote client may only steer a run a remote client started: a local run
 					// executes without the remote approval floor, so injecting text into it
 					// would be a way around that floor.
 					if (origin !== WEBVIEW_SINK_ID && this.runOriginLocal.get(message.sessionId)?.local !== false) {
-						this.sessionPost(message.sessionId, message.runId)({ type: 'steerRejected', text: message.text.trim() });
+						this.bus.postTo(origin, { type: 'steerRejected', sessionId: message.sessionId, runId: message.runId ?? '', text: message.text.trim() });
 						break;
 					}
 					const queue = this.steerQueues.get(message.sessionId) ?? [];
-					queue.push({ runId: message.runId ?? '', text: message.text.trim() });
+					queue.push({ runId: message.runId ?? '', text: message.text.trim(), origin });
 					this.steerQueues.set(message.sessionId, queue);
 					// The steering client echoed it already; every other one should see the
 					// correction too, not an agent changing course for no visible reason.
@@ -2898,9 +2928,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		// A second client's drain of the same queue after the same `done` (see QueueDrainGate):
 		// refused before anything is posted or appended, and that client — which has already
 		// echoed the turn locally — is resynced to the run the first drain started.
-		if (!this.queueDrains.admit(sessionId, message.fromQueue === true)) {
+		const wasPaused = this.queueDrains.isPaused(sessionId);
+		if (!this.queueDrains.admit(sessionId, message.fromQueue === true, origin === WEBVIEW_SINK_ID)) {
 			this.postSyncTo(origin, sessionId);
 			return;
+		}
+		if (wasPaused) {
+			this.postSessions(); // the pause ended with this send; every client shows it
 		}
 		// Resolved once, here, for this run — never re-derived per tool call (see
 		// `applyApprovalFloor`'s doc for why that matters). Both the plain Agent path below
@@ -3184,7 +3218,7 @@ ${context.content}` }
 				// bouncing one here would start a fresh run out of the press that was meant
 				// to end all of it. Aborted, the text simply stays in the transcript.
 				if (!controller.signal.aborted) {
-					this.bounceUndelivered(sessionId, runId, post);
+					this.bounceUndelivered(sessionId, runId);
 				}
 				this.steerQueues.delete(sessionId);
 			}
@@ -3388,7 +3422,7 @@ ${context.content}` }
 			if (current === controller) {
 				this.activeRequests.delete(sessionId);
 				if (!controller.signal.aborted) {
-					this.bounceUndelivered(sessionId, runId, post);
+					this.bounceUndelivered(sessionId, runId);
 				}
 				this.steerQueues.delete(sessionId);
 			}
@@ -4530,7 +4564,7 @@ ${context.content}` }
 				// bouncing one here would start a fresh run out of the press that was meant
 				// to end all of it. Aborted, the text simply stays in the transcript.
 				if (!controller.signal.aborted) {
-					this.bounceUndelivered(sessionId, runId, post);
+					this.bounceUndelivered(sessionId, runId);
 				}
 				this.steerQueues.delete(sessionId);
 			}
@@ -5548,6 +5582,16 @@ ${context.content}` }
 		this.bus.postTo(sinkId, message);
 	}
 
+	/** The prompts (approvals and questions) still waiting for an answer, so a phone can drop cards for any other. */
+	public pendingPromptIds(): string[] {
+		return this.promptRegistry.allPending().map(prompt => prompt.id);
+	}
+
+	/** Whether Stop is holding a chat's queued follow-ups back, for the catch-up a new remote connection gets. */
+	public isQueuePaused(sessionId: string): boolean {
+		return this.queueDrains.isPaused(sessionId);
+	}
+
 	/** The live session store — `RemoteService` reads it into `snapshot.buildCatchUpMessages` on a new remote connection. */
 	public getSessionStore(): SessionStore {
 		return this.sessionStore;
@@ -5562,8 +5606,8 @@ ${context.content}` }
 	 * `stormcoder.remote.idleDisableHours` caused rather than settings/network — omit it (or
 	 * pass `false`) for every other transition, which is every existing call site.
 	 */
-	public setRemoteStatus(enabled: boolean, connected: boolean, idleDisabled?: boolean): void {
-		this.remoteStatus = { enabled, connected, ...(idleDisabled ? { idleDisabled: true } : {}) };
+	public setRemoteStatus(enabled: boolean, connected: boolean, idleDisabled?: boolean, detail?: RemoteStatusDetail): void {
+		this.remoteStatus = { enabled, connected, ...(idleDisabled ? { idleDisabled: true } : {}), ...detail };
 		this.postRemote();
 	}
 

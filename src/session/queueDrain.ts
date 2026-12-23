@@ -17,6 +17,27 @@ export class QueueDrainGate {
 	/** The run each tab is currently on; a `done` from any other run is a superseded straggler. */
 	private readonly current = new Map<string, string>();
 
+	/** Tabs whose run was stopped by the user: what is queued behind it waits until they say so. */
+	private readonly paused = new Set<string>();
+
+	/**
+	 * Holds a tab's queue because its run was stopped. Kept here, where every client's drain is
+	 * admitted, so that Stop on one device is not answered by another one sending the next item.
+	 */
+	pause(sessionId: string): void {
+		this.paused.add(sessionId);
+	}
+
+	/** Ends a {@link pause} without a send: nothing is waiting any more. */
+	resume(sessionId: string): void {
+		this.paused.delete(sessionId);
+	}
+
+	/** Whether {@link pause} is holding a tab's queue. */
+	isPaused(sessionId: string): boolean {
+		return this.paused.has(sessionId);
+	}
+
 	/** Records that `runId` is now `sessionId`'s current run (called as a send is admitted). */
 	runStarted(sessionId: string, runId: string): void {
 		this.current.set(sessionId, runId);
@@ -40,17 +61,21 @@ export class QueueDrainGate {
 	sessionClosed(sessionId: string): void {
 		this.current.delete(sessionId);
 		this.drainable.delete(sessionId);
+		this.paused.delete(sessionId);
 	}
 
 	/**
 	 * Admits a send for `sessionId`, or refuses it. A queue drain is admitted only while the
 	 * tab's finished run has not been drained yet; any other send is always admitted. Either
 	 * way an admitted send starts a run, so the tab stops being drainable until that run ends.
+	 * While the queue is {@link pause}d only a drain the user asked for (`resumed`) gets through, and
+	 * that, like anything else they send, ends the pause.
 	 */
-	admit(sessionId: string, fromQueue: boolean): boolean {
-		if (fromQueue && !this.drainable.has(sessionId)) {
+	admit(sessionId: string, fromQueue: boolean, resumed = false): boolean {
+		if (fromQueue && (!this.drainable.has(sessionId) || (this.paused.has(sessionId) && !resumed))) {
 			return false;
 		}
+		this.paused.delete(sessionId);
 		this.drainable.delete(sessionId);
 		return true;
 	}
