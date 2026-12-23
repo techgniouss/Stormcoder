@@ -8,8 +8,11 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { FileWrite } from '../agent/checkpoint';
 import { Guardrails, autoApproves, autoApprovesWrites, checkCommand, checkPath } from '../agent/guardrails';
-import { runHooks } from '../agent/hooks';
-import { ApprovalRequest, AskOption, MAX_ASK_OPTIONS, ToolApprover, commandSignature, isPrivateHost, linkEscape, normalizeToolCall } from '../agent/tools';
+import { StepWatch, runHooks } from '../agent/hooks';
+import { commandCaution, currentBranch } from '../agent/commandCaution';
+import { previewText, renderDiff } from '../agent/diffStat';
+import { privateFilesUnder, privateRead } from '../agent/protectedReads';
+import { ApprovalRequest, AskOption, MAX_ASK_OPTIONS, ToolApprover, privateReadRequest, runsWithoutCard, commandSignature, isPrivateHost, linkEscape, normalizeToolCall } from '../agent/tools';
 import { ToolCall } from '../providers/types';
 import { ANTHROPIC_ONLY_TOOLS, UpstreamKind } from './capabilities';
 
@@ -153,6 +156,11 @@ export async function decideToolUse(toolName: string, input: Record<string, unkn
 	}
 }
 
+/** The run's own step watch, bound to its approver. */
+function watchOf(ctx: BridgeContext): StepWatch | undefined {
+	return ctx.approver.watchStep ? () => ctx.approver.watchStep!() : undefined;
+}
+
 /** Runs `stormcoder.hooks` PreToolUse for a call; a string means a hook vetoed it. */
 async function preHooks(toolName: string, input: Record<string, unknown>, ctx: BridgeContext): Promise<string | undefined> {
 	const hooks = ctx.guardrails.hooks;
@@ -160,7 +168,7 @@ async function preHooks(toolName: string, input: Record<string, unknown>, ctx: B
 		return undefined;
 	}
 	const call = toStormcoderCall('hook', toolName, input);
-	const out = await runHooks(hooks, 'PreToolUse', { tool: call.name, args: call.args }, ctx.root, ctx.signal);
+	const out = await runHooks(hooks, 'PreToolUse', { tool: call.name, args: call.args }, ctx.root, ctx.signal, watchOf(ctx));
 	out.warnings.forEach(w => ctx.note?.(w));
 	return out.feedback === undefined ? undefined : `Blocked by a PreToolUse hook — do not retry unchanged. ${out.feedback}`;
 }
@@ -177,7 +185,7 @@ export async function postHooks(toolName: string, input: Record<string, unknown>
 		}
 		const call = toStormcoderCall('hook', toolName, input);
 		const text = typeof response === 'string' ? response : JSON.stringify(response ?? '');
-		const out = await runHooks(hooks, 'PostToolUse', { tool: call.name, args: call.args, result: text.slice(0, 4_000), isError }, ctx.root, ctx.signal);
+		const out = await runHooks(hooks, 'PostToolUse', { tool: call.name, args: call.args, result: text.slice(0, 4_000), isError }, ctx.root, ctx.signal, watchOf(ctx));
 		out.warnings.forEach(w => ctx.note?.(w));
 		return out.feedback === undefined ? undefined : `[PostToolUse hook]\n${out.feedback}`;
 	} catch {
@@ -265,16 +273,13 @@ async function decide(toolName: string, input: Record<string, unknown>, ctx: Bri
 				return deny(`The pattern "${pattern}" reaches outside the workspace folder and was blocked.`);
 			}
 		}
-		const raw = pathOf(input);
-		if (!raw) {
-			return { behavior: 'allow' }; // Glob and Grep default to the working directory, which is the workspace.
-		}
-		const rel = relativeToRoot(root, raw);
+		// Glob and Grep default to the working directory, which is the workspace.
+		const rel = relativeToRoot(root, pathOf(input) || '.');
 		if (!rel.ok) {
 			return deny(rel.error);
 		}
 		const check = checkPath(rootUri, rel.rel, false, g);
-		return check.ok ? { behavior: 'allow' } : deny(check.reason ?? 'Path blocked.');
+		return check.ok ? decidePrivateRead(toolName, input, rel.rel, root, ctx) : deny(check.reason ?? 'Path blocked.');
 	}
 
 	// Everything left changes something.
@@ -303,16 +308,19 @@ async function decide(toolName: string, input: Record<string, unknown>, ctx: Bri
 		// The harness's own timeout may be longer than the one the user set for commands.
 		const requested = typeof input.timeout === 'number' && input.timeout > 0 ? input.timeout : DEFAULT_BASH_TIMEOUT_MS;
 		const updatedInput = requested > g.commandTimeoutMs ? { ...input, timeout: g.commandTimeoutMs } : undefined;
-		if (autoApproves(g)) {
+		const caution = commandCaution(command, g, { branch: () => currentBranch(root) });
+		// The harness runs commands through a POSIX shell on every system.
+		if (!caution?.always && (autoApproves(g) || (!caution && await runsWithoutCard(command, g, root, [root], 'posix')))) {
 			return { behavior: 'allow', updatedInput };
 		}
 		const answer = await ask(ctx.approver, {
 			kind: 'command',
 			signature: `${commandSignature(command)}@${root}`,
 			title: 'Run a command?',
-			detail: `In ${root} (timeout ${Math.round(Math.min(requested, g.commandTimeoutMs) / 1000)}s).`,
+			detail: `${caution ? `Take care: ${caution.text.charAt(0).toLowerCase()}${caution.text.slice(1)}\n` : ''}In ${root} (timeout ${Math.round(Math.min(requested, g.commandTimeoutMs) / 1000)}s).`,
 			preview: command,
 			previewLanguage: 'shell',
+			...(caution ? {} : { saveable: { command: command.trim(), dir: '' } }),
 		}, 'command');
 		return answer.behavior === 'allow' ? { behavior: 'allow', updatedInput } : answer;
 	}
@@ -411,6 +419,31 @@ async function decideMcp(toolName: string, input: Record<string, unknown>, ctx: 
 	}, 'MCP tool call');
 }
 
+/**
+ * Reading private files (`.env`, keys) asks once per file and chat, as in the built-in loop. A search
+ * that shows lines is asked about when there are such files where it looks: what it prints cannot be
+ * held back afterwards.
+ */
+async function decidePrivateRead(toolName: string, input: Record<string, unknown>, rel: string, root: string, ctx: BridgeContext): Promise<ToolVerdict> {
+	if (autoApproves(ctx.guardrails) || toolName === 'Glob' || toolName === 'LS' || (toolName === 'Grep' && input.output_mode !== 'content')) {
+		return { behavior: 'allow' };
+	}
+	const { protectedPaths } = ctx.guardrails;
+	const at = path.resolve(root, rel);
+	const isFile = await fs.promises.stat(at).then(info => info.isFile(), () => undefined);
+	if (isFile === undefined) {
+		return { behavior: 'allow' }; // not there: the tool says so itself
+	}
+	const found = isFile ? [await privateRead(root, rel, protectedPaths)].filter(f => f !== undefined) : toolName === 'Grep' ? await privateFilesUnder(root, at, protectedPaths) : [];
+	for (const file of found) {
+		const answer = await ask(ctx.approver, privateReadRequest(file, isFile ? rel : file), 'read');
+		if (answer.behavior === 'deny') {
+			return isFile ? answer : deny(`${answer.message} The search would show lines of ${file}; search a narrower path, or use output_mode "files_with_matches".`);
+		}
+	}
+	return { behavior: 'allow' };
+}
+
 /** One line saying what a write will do. */
 function describeWrite(toolName: string, input: Record<string, unknown>): string {
 	if (toolName === 'Write') {
@@ -425,12 +458,12 @@ function describeWrite(toolName: string, input: Record<string, unknown>): string
 
 /** The text the approval card shows for a write: the new content, or the replaced and replacement text. */
 function previewWrite(toolName: string, input: Record<string, unknown>): string {
-	const clip = (text: string): string => (text.length > 4_000 ? `${text.slice(0, 4_000)}\n… [truncated]` : text);
+	const clip = previewText;
 	if (toolName === 'Write') {
 		return clip(str(input.content));
 	}
 	const edits = toolName === 'MultiEdit' && Array.isArray(input.edits) ? input.edits as Record<string, unknown>[] : [input];
-	return clip(edits.map(e => `- ${str(e.old_string).split('\n').join('\n- ')}\n+ ${str(e.new_string).split('\n').join('\n+ ')}`).join('\n'));
+	return edits.map(e => renderDiff(str(e.old_string), str(e.new_string)).replace(/^@@.*\n/, edits.length > 1 ? '@@ edit @@\n' : '')).join('\n');
 }
 
 /** A file's contents, or undefined when it does not exist or cannot be read. */
@@ -480,11 +513,20 @@ export function toStormcoderCall(id: string, name: string, input: Record<string,
  */
 export class FileTracker {
 	private readonly pending = new Map<string, { abs: string; rel: string; before: Buffer | undefined }>();
+	/** Commands under way; one may reformat a file the run wrote before. See `ToolApprover.watchStep`. */
+	private readonly steps = new Map<string, () => Promise<void>>();
 
 	constructor(private readonly root: string | undefined, private readonly approver: ToolApprover) { }
 
 	/** Captures the file's current contents for a write tool call. */
 	async before(toolUseId: string, toolName: string, input: Record<string, unknown>): Promise<void> {
+		if (toolName === 'Bash') {
+			const done = await this.approver.watchStep?.().catch(() => undefined);
+			if (done) {
+				this.steps.set(toolUseId, done);
+			}
+			return;
+		}
 		if (!this.root || !WRITE_TOOLS.has(toolName)) {
 			return;
 		}
@@ -498,6 +540,12 @@ export class FileTracker {
 
 	/** Records the write once the tool has run. A failed call that changed nothing records nothing. */
 	async after(toolUseId: string): Promise<void> {
+		const step = this.steps.get(toolUseId);
+		if (step) {
+			this.steps.delete(toolUseId);
+			await step().catch(() => undefined);
+			return;
+		}
 		const entry = this.pending.get(toolUseId);
 		this.pending.delete(toolUseId);
 		if (!entry) {

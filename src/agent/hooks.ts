@@ -29,6 +29,9 @@ export interface HookOutcome {
 	readonly warnings: string[];
 }
 
+/** Called before a hook runs; the function it returns, after. See `ToolApprover.watchStep`. */
+export type StepWatch = () => Promise<(() => Promise<void>) | undefined>;
+
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_FEEDBACK_CHARS = 4_000;
 
@@ -81,6 +84,7 @@ export async function runHooks(
 	payload: Record<string, unknown>,
 	cwd: string,
 	signal?: AbortSignal,
+	watch?: StepWatch,
 ): Promise<HookOutcome> {
 	const feedback: string[] = [];
 	const warnings: string[] = [];
@@ -88,7 +92,9 @@ export async function runHooks(
 	if (!vscode.workspace.isTrusted) {
 		return { warnings };
 	}
-	for (const hook of matchingHooks(hooks, event, String(payload.tool ?? ''))) {
+	const matching = matchingHooks(hooks, event, String(payload.tool ?? ''));
+	const watched = matching.length ? await watch?.().catch(() => undefined) : undefined;
+	for (const hook of matching) {
 		if (signal?.aborted) {
 			break;
 		}
@@ -99,6 +105,7 @@ export async function runHooks(
 			warnings.push(`${event} hook \`${hook.command}\` ${done.failure ?? `exited with code ${done.code}`}${done.output.trim() ? `: ${done.output.trim().slice(0, 200)}` : ''}`);
 		}
 	}
+	await watched?.().catch(() => undefined);
 	return {
 		feedback: feedback.length ? feedback.join('\n').slice(0, MAX_FEEDBACK_CHARS) : undefined,
 		warnings,

@@ -29,7 +29,7 @@
 	 * user switches chat tabs and back.
 	 * @typedef {{ id: string, type: string, sessionId?: string, title?: string, detail?: string,
 	 *   preview?: string, previewLanguage?: string, question?: string, options?: AskOption[],
-	 *   multiSelect?: boolean, chosen?: string[] }} PromptRequest
+	 *   multiSelect?: boolean, chosen?: string[], saveable?: boolean, once?: boolean }} PromptRequest
 	 */
 
 	/**
@@ -59,8 +59,6 @@
 
 	/** Preview lines drawn before "Show all"; a longer change is one click away, never silently cut. */
 	const PREVIEW_LINES = 40;
-	/** Where the host cuts a new file's preview (`write_file`), without a mark of its own. */
-	const HOST_PREVIEW_CHARS = 4000;
 
 	/**
 	 * What kind of diff line this is, as a class suffix.
@@ -107,8 +105,10 @@
 			});
 			box.appendChild(more);
 		}
-		if (!isDiff && String(text).length === HOST_PREVIEW_CHARS) {
-			box.appendChild(el('div', 'diff-cut', 'The preview stops here. The file is longer than this.'));
+		// The host's own last line when it had to cut a long file.
+		const cut = isDiff ? null : /\n… \[(\d+ more character\(s\)) are not shown here\]$/.exec(String(text));
+		if (cut) {
+			box.appendChild(el('div', 'diff-cut', `The preview stops here: ${cut[1]} are not shown.`));
 		}
 		return box;
 	}
@@ -145,7 +145,7 @@
 		 * DOM query.
 		 * `armedAt` is when the card starts taking answers; `decide` is an approval's own answer
 		 * function, for the keyboard.
-		 * @type {Map<string, { request: PromptRequest, card: any, armedAt?: number, decide?: (act: 'allow' | 'always' | 'deny') => void }>}
+		 * @type {Map<string, { request: PromptRequest, card: any, armedAt?: number, decide?: (act: 'allow' | 'always' | 'project' | 'deny') => void }>}
 		 */
 		const open = new Map();
 
@@ -274,27 +274,30 @@
 			const buttons = [];
 			const feedback = textInput('prompt-feedback', 'Optional: tell the agent what to do instead…');
 
-			/** @param {'allow'|'always'|'deny'} act */
+			/** @param {'allow'|'always'|'project'|'deny'} act */
 			const decide = act => {
 				if (!armed(request.id)) { return; }
 				answer(
 					request.id,
-					{ approved: act !== 'deny', always: act === 'always', feedback: String(feedback.value || '').trim() },
-					act === 'deny' ? 'Denied' : act === 'always' ? 'Allowed (and for the rest of this run)' : 'Allowed',
+					{ approved: act !== 'deny', always: act === 'always', ...(act === 'project' ? { project: true } : {}), feedback: String(feedback.value || '').trim() },
+					act === 'deny' ? 'Denied' : act === 'project' ? 'Allowed (always in this project)' : act === 'always' ? 'Allowed (and for the rest of this run)' : 'Allowed',
 				);
 			};
 			const entry = open.get(request.id);
 			if (entry) { entry.decide = decide; }
 
-			for (const [act, label, extra] of /** @type {[('allow'|'always'|'deny'), string, string][]} */ ([
+			for (const [act, label, extra] of /** @type {[('allow'|'always'|'project'|'deny'), string, string][]} */ ([
 				['allow', 'Allow', 'prompt-primary'],
-				['always', 'Allow for this run', ''],
+				// A yes to a private file holds for the chat as it is.
+				...(request.once ? [] : [['always', 'Allow for this run', '']]),
+				// This exact command. The host offers it only where it may be saved.
+				...(request.saveable ? [['project', 'Always allow in this project', '']] : []),
 				['deny', 'Deny', 'prompt-deny'],
 			])) {
 				const button = el('button', `prompt-btn ${extra}`.trim(), label);
 				button.setAttribute('data-act', act);
 				button.setAttribute('type', 'button');
-				if (act !== 'always') { button.setAttribute('aria-keyshortcuts', act === 'allow' ? 'Control+Enter' : 'Escape'); }
+				if (act === 'allow' || act === 'deny') { button.setAttribute('aria-keyshortcuts', act === 'allow' ? 'Control+Enter' : 'Escape'); }
 				button.addEventListener('click', () => decide(act));
 				buttons.push(button);
 				actions.appendChild(button);

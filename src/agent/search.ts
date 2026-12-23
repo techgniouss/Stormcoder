@@ -58,6 +58,13 @@ export interface SearchOptions {
 	readonly caseSensitive: boolean;
 	readonly context: number;
 	readonly filesOnly: boolean;
+	/** Files (by project-relative path) whose lines may not be shown. */
+	readonly withheld?: (rel: string) => boolean;
+}
+
+/** Names the private files a search left out, so their absence is not read as "no match there". */
+function withheldNote(left: ReadonlySet<string>): string[] {
+	return left.size ? [`private files are not searched: ${[...left].slice(0, 10).join(', ')}${left.size > 10 ? ` and ${left.size - 10} more` : ''} — read_file asks the user for one`] : [];
 }
 
 /** One line to report: a match, or a line near one. */
@@ -293,6 +300,7 @@ async function viaRipgrep(query: string, isRegex: boolean, where: { include: vsc
 		return undefined;
 	}
 	const report = new Report(opts);
+	const left = new Set<string>();
 	let limitHit = false;
 	try {
 		const done = await vscode.workspace.findTextInFiles(
@@ -305,8 +313,13 @@ async function viaRipgrep(query: string, isRegex: boolean, where: { include: vsc
 			result => {
 				// A hit outside every workspace folder is dropped rather than offered: the model could
 				// not open it, so naming it only costs a wasted step.
-				const file = describeWorkspaceUri(result.uri)?.display;
-				if (file === undefined) {
+				const found = describeWorkspaceUri(result.uri);
+				if (!found) {
+					return;
+				}
+				const file = found.display;
+				if (opts.withheld?.(found.relative)) {
+					left.add(file);
 					return;
 				}
 				const match = result as vscode.TextSearchMatch;
@@ -329,7 +342,10 @@ async function viaRipgrep(query: string, isRegex: boolean, where: { include: vsc
 	}
 	return {
 		lines: report.lines, searched: false,
-		notes: report.full() ? [`stopped at ${MAX_MATCHES} matches`] : limitHit ? ['the search was stopped before it had seen every file — narrow it with "path" or "glob"'] : [],
+		notes: [
+			...report.full() ? [`stopped at ${MAX_MATCHES} matches`] : limitHit ? ['the search was stopped before it had seen every file — narrow it with "path" or "glob"'] : [],
+			...withheldNote(left),
+		],
 	};
 }
 
@@ -442,6 +458,7 @@ async function scan(query: string, isRegex: boolean, where: { include: vscode.Gl
 		context: opts.filesOnly ? 0 : opts.context, filesOnly: opts.filesOnly, max: MAX_MATCHES + 1, lineChars: LINE_CHARS,
 	};
 	const large: string[] = [];
+	const left = new Set<string>();
 	const slow: string[] = [];
 	let searched = 0;
 	let bytesRead = 0;
@@ -511,8 +528,12 @@ async function scan(query: string, isRegex: boolean, where: { include: vscode.Gl
 				cut = true;
 				break;
 			}
-			const file = describeWorkspaceUri(uri)?.display;
-			if (file !== undefined && batch.push({ uri, file }) >= BATCH_FILES) {
+			const at = describeWorkspaceUri(uri);
+			if (at && opts.withheld?.(at.relative)) {
+				left.add(at.display);
+				continue;
+			}
+			if (at && batch.push({ uri, file: at.display }) >= BATCH_FILES) {
 				await searchBatch(batch);
 				batch = [];
 				if (report.full() || cut) {
@@ -541,5 +562,6 @@ async function scan(query: string, isRegex: boolean, where: { include: vscode.Gl
 	if (slow.length) {
 		notes.push(`the expression took too long on ${names(slow)}, so ${slow.length > 1 ? 'they were' : 'it was'} skipped — use a simpler one`);
 	}
-	return { lines: report.lines, notes, searched: searched > 0 || large.length > 0 };
+	notes.push(...withheldNote(left));
+	return { lines: report.lines, notes, searched: searched > 0 || large.length + left.size > 0 };
 }

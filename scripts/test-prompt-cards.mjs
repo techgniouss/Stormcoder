@@ -417,9 +417,9 @@ for (const request of [approvalRequest, askRequest]) {
 	assert.strictEqual(card.find('prompt-preview').textContent, long, 'the whole preview, in order');
 	assert.strictEqual(card.findAll('diff-note').length, 1, 'the host\'s own cut stands out');
 
-	h.api.render({ ...approvalRequest, id: 'p3', previewLanguage: '', preview: 'x'.repeat(4000) });
-	assert.ok(h.card().find('diff-cut'), 'a cut new file says so');
-	h.api.render({ ...approvalRequest, id: 'p4', previewLanguage: '', preview: 'x'.repeat(3999) });
+	h.api.render({ ...approvalRequest, id: 'p3', previewLanguage: '', preview: `${'x'.repeat(4000)}\n… [837 more character(s) are not shown here]` });
+	assert.match(h.card().find('diff-cut').textContent, /837 more character\(s\) are not shown/, 'a cut new file says so, below what is folded too');
+	h.api.render({ ...approvalRequest, id: 'p4', previewLanguage: '', preview: 'x'.repeat(4000) });
 	assert.ok(!h.card().find('diff-cut'));
 }
 
@@ -433,6 +433,24 @@ for (const request of [approvalRequest, askRequest]) {
 	h.api.render({ ...approvalRequest, id: 'p2' });
 	h.card().findAll('prompt-btn')[2].fire('click');
 	assert.strictEqual(h.card().find('prompt-record').find('prompt-preview').textContent, approvalRequest.preview);
+}
+
+// 17. "Always allow in this project" is there only when the host says the command may be saved, and
+// a private file offers no "for this run": its yes already holds for the chat.
+{
+	const labels = card => card.findAll('prompt-btn').map(b => b.textContent);
+	const h = harness();
+	h.api.render({ ...approvalRequest });
+	assert.deepStrictEqual(labels(h.card()), ['Allow', 'Allow for this run', 'Deny']);
+	h.api.render({ ...approvalRequest, id: 'p2', saveable: true });
+	assert.deepStrictEqual(labels(h.card()), ['Allow', 'Allow for this run', 'Always allow in this project', 'Deny']);
+	const card = h.card();
+	card.findAll('prompt-btn')[2].fire('click');
+	const last = h.posted.at(-1);
+	assert.deepStrictEqual([last.promptId, last.response.approved, last.response.always, last.response.project], ['p2', true, false, true]);
+	assert.match(card.find('prompt-resolved').textContent, /^Allowed \(always in this project\)/);
+	h.api.render({ ...approvalRequest, id: 'p3', once: true });
+	assert.deepStrictEqual(labels(h.card()), ['Allow', 'Deny']);
 }
 
 console.log('test-prompt-cards: all assertions passed');

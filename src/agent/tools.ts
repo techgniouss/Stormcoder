@@ -11,7 +11,11 @@ import { MALFORMED_ARGS } from '../providers/toolCalls';
 import { ChatImage, ToolCall, ToolSpec, isAbortError } from '../providers/types';
 import { FileWrite } from './checkpoint';
 import { MAX_KEPT_OUTPUT, OutputStore } from './outputStore';
-import { Guardrails, WorkspacePath, autoApproves, autoApprovesWrites, checkCommand, checkPath, loadGuardrails } from './guardrails';
+import { commandCaution, currentBranch } from './commandCaution';
+import { previewText, renderDiff } from './diffStat';
+import { ShellKind, isReadOnlyCommand, shellKind } from './readOnlyCommands';
+import { privateRead, privateReadSignature, privateToRead } from './protectedReads';
+import { Guardrails, WorkspacePath, autoApproves, autoApprovesWrites, checkCommand, checkPath, describeWorkspaceUri, loadGuardrails } from './guardrails';
 import { MAX_ENTRY_CHARS, MEMORY_TYPES, memoryEnabled, projectStore, recallAll, userStore } from '../memory/projectMemory';
 import { commandEnv, withheldNote } from './commandEnv';
 import { htmlToText } from './htmlText';
@@ -484,7 +488,7 @@ export const SEND_AGENT_MESSAGE_TOOL: ToolSpec = {
 };
 
 /** What kind of side effect an approval covers; also the granularity of "always allow". */
-export type ApprovalKind = 'write' | 'command' | 'mcp' | 'agent_message';
+export type ApprovalKind = 'read' | 'write' | 'command' | 'mcp' | 'agent_message';
 
 /** One request for the user's permission to take a side-effecting action. */
 export interface ApprovalRequest {
@@ -506,6 +510,10 @@ export interface ApprovalRequest {
 	 * the run without blanket-approving everything of the same kind (e.g. `run_command:git`).
 	 */
 	readonly signature: string;
+	/** A yes holds for the rest of the chat, not only this once: reading a private file is asked about once. */
+	readonly once?: boolean;
+	/** The command, when a yes to it may be saved for the project. Absent for one with a caution. */
+	readonly saveable?: { readonly command: string; readonly dir: string };
 }
 
 /** The user's answer to an {@link ApprovalRequest}. */
@@ -552,12 +560,19 @@ export interface ToolApprover {
 	showPage?(page: { title: string; html: string }): boolean;
 	/** The chat this run belongs to. See `AgentOptions.owner`. */
 	readonly owner?: string;
+	/** Whether the user already said yes to a request marked `once` with this signature, in this chat. */
+	allowedBefore?(signature: string): boolean;
 	/**
 	 * Called just before a command that may change files runs in `root`; the function it returns is
 	 * called when the command is over. Lets the host record what the command changed, for Undo.
 	 * The text returned, if any, tells the model which files those were. Optional, like the rest.
 	 */
 	watchCommand?(root: vscode.Uri): Promise<(() => Promise<string | undefined>) | undefined>;
+	/**
+	 * Called just before a step that may rewrite files the run has written (a formatting hook), and the
+	 * function it returns when the step is over, so Undo knows the change for the run's own.
+	 */
+	watchStep?(): Promise<(() => Promise<void>) | undefined>;
 	/** Called when a command goes on in the background, where nothing watches what it changes. */
 	commandUnwatched?(): void;
 }
@@ -850,6 +865,10 @@ export async function executeTool(rawCall: ToolCall, approver: ToolApprover, gua
 		switch (call.name) {
 			case 'read_file': {
 				const found = await pathArg(false);
+				const refused = found.ok ? await askPrivateRead(found.target, approver, g) : undefined;
+				if (refused) {
+					return { result: refused, isError: true };
+				}
 				return found.ok ? await readFile(found.target, asNumber(call.args.offset), asNumber(call.args.limit), limits?.maxReadChars, limits?.seen)
 					: { result: found.error, isError: true };
 			}
@@ -870,6 +889,7 @@ export async function executeTool(rawCall: ToolCall, approver: ToolApprover, gua
 					caseSensitive: asBoolean(call.args.caseSensitive),
 					context: Math.min(5, Math.max(0, Math.floor(asNumber(call.args.context) ?? 0))),
 					filesOnly: asBoolean(call.args.filesOnly) || asString(call.args.output_mode) === 'files_with_matches',
+					withheld: withheldFrom(approver, g),
 				}, path, signal);
 			}
 			case 'web_search':
@@ -916,6 +936,10 @@ export async function executeTool(rawCall: ToolCall, approver: ToolApprover, gua
 					return await runCommand(root, '', command, approver, g, signal, background, limits);
 				}
 				const found = await locate(raw, false, g);
+				const blocked = found.ok ? await commandFolderBlocked(found.target, g) : undefined;
+				if (blocked) {
+					return { result: blocked, isError: true };
+				}
 				return found.ok
 					? await runCommand(found.target.uri, found.target.display, command, approver, g, signal, background, limits)
 					: { result: found.error, isError: true };
@@ -1193,46 +1217,7 @@ async function listDir(target: WorkspacePath): Promise<ToolResult> {
 	return { result: entries.length ? header + lines.join('\n') : `${target.display}/ is an empty directory.`, isError: false };
 }
 
-/** Lines of unchanged context kept either side of a change in {@link renderDiff}. */
-const DIFF_CONTEXT_LINES = 2;
-/** Cap on the rendered diff — the approval card has to stay readable. */
-const DIFF_MAX_LINES = 60;
-
-/**
- * Renders a compact `-`/`+` diff of two texts by trimming their common leading and
- * trailing lines. Not a real LCS diff, but changes in practice are localized, so this
- * shows exactly what moves at a fraction of the cost — and a wrong-but-conservative
- * result (more lines shown) is harmless for a preview.
- */
-export function renderDiff(before: string, after: string): string {
-	const a = before.split('\n');
-	const b = after.split('\n');
-	let head = 0;
-	while (head < a.length && head < b.length && a[head] === b[head]) {
-		head++;
-	}
-	let tail = 0;
-	while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) {
-		tail++;
-	}
-	const from = Math.max(0, head - DIFF_CONTEXT_LINES);
-	const removed = a.slice(head, a.length - tail);
-	const added = b.slice(head, b.length - tail);
-	if (!removed.length && !added.length) {
-		return '(no textual change)';
-	}
-	const lines = [
-		`@@ line ${head + 1} @@`,
-		...a.slice(from, head).map(l => ` ${l}`),
-		...removed.map(l => `-${l}`),
-		...added.map(l => `+${l}`),
-		...a.slice(a.length - tail, a.length - tail + DIFF_CONTEXT_LINES).map(l => ` ${l}`),
-	];
-	if (lines.length > DIFF_MAX_LINES) {
-		return `${lines.slice(0, DIFF_MAX_LINES).join('\n')}\n… [${lines.length - DIFF_MAX_LINES} more diff line(s)]`;
-	}
-	return lines.join('\n');
-}
+export { renderDiff };
 
 /** Marker for {@link readIfExists}: the file exists but is not valid UTF-8 text. */
 class NotUtf8Error extends Error {}
@@ -1358,6 +1343,18 @@ function staleResult(path: string, when: string): ToolResult {
 	return { result: `${path} changed ${when} (the user, another chat or a command edited it), so nothing was written. Read it again first, then make your change on top of the newer version, with edit_file where you can.`, isError: true };
 }
 
+/** The topmost folder of a new file's path that is not there yet, which writing the file will make. */
+async function firstMissingFolder(uri: vscode.Uri): Promise<string | undefined> {
+	let missing: string | undefined;
+	for (let dir = nodePath.dirname(uri.fsPath); uri.scheme === 'file'; dir = nodePath.dirname(dir)) {
+		if (await fsp.access(dir).then(() => true, () => false) || nodePath.dirname(dir) === dir) {
+			break;
+		}
+		missing = dir;
+	}
+	return missing;
+}
+
 async function writeFile(target: WorkspacePath, content: string, approver: ToolApprover, g: Guardrails, seen?: SeenFiles): Promise<ToolResult> {
 	const path = target.display;
 	const escape = await linkEscape(target, g);
@@ -1403,7 +1400,7 @@ async function writeFile(target: WorkspacePath, content: string, approver: ToolA
 			detail: existing === undefined
 				? `New file, ${content.split('\n').length} line(s).${shrink}`
 				: `${existing.split('\n').length} line(s) → ${content.split('\n').length} line(s).${shrink}`,
-			preview: existing === undefined ? content.slice(0, 4_000) : renderDiff(existing, content),
+			preview: existing === undefined ? previewText(content) : renderDiff(existing, content),
 			previewLanguage: existing === undefined ? '' : 'diff',
 		});
 		if (!approved) {
@@ -1420,9 +1417,10 @@ async function writeFile(target: WorkspacePath, content: string, approver: ToolA
 		content = '\uFEFF' + content;
 	}
 	const bytes = new TextEncoder().encode(content);
+	const createdFolder = existing === undefined ? await firstMissingFolder(target.uri) : undefined;
 	await vscode.workspace.fs.writeFile(target.uri, bytes);
 	seen?.note(target.uri, bytes);
-	approver.recordWrite?.({ uri: target.uri, path, before: existing, after: content });
+	approver.recordWrite?.({ uri: target.uri, path, before: existing, after: content, ...(createdFolder ? { createdFolder } : {}) });
 	return { result: `Wrote ${content.length} characters to ${path}${keepCrlf ? ', keeping its CRLF line endings' : ''}.`, isError: false };
 }
 
@@ -2546,6 +2544,50 @@ const STOP_GRACE_MS = 3_000;
 /** Redirect hops `fetch_url` follows before giving up. */
 const MAX_FETCH_REDIRECTS = 5;
 
+/** Why a command may not start in `target`: a protected folder, or a link out of the project. Its own relative paths would write there. */
+async function commandFolderBlocked(target: WorkspacePath, g: Guardrails): Promise<string | undefined> {
+	const guard = checkPath(target.root, target.relative, true, g);
+	return guard.ok ? await linkEscape(target, g) : `Command blocked: it would run in "${target.display}", which is protected. ${guard.reason ?? ''}`.trim();
+}
+
+/**
+ * Whether the policy lets `command` run without a card though commands are asked about: it only
+ * looks at the project. Never under Always Ask, and never for a run started from a phone (see
+ * `Guardrails.readOnlyCommands`).
+ */
+export async function runsWithoutCard(command: string, g: Guardrails, cwd: string, roots: readonly string[], shell: ShellKind | undefined): Promise<boolean> {
+	return g.approval === 'auto-edits' && g.readOnlyCommands === true && shell !== undefined
+		&& isReadOnlyCommand(command, { cwd, roots, protectedPaths: g.protectedPaths, shell });
+}
+
+/** Asks before a private file (`.env`, a key) is read, once per file and chat; the refusal, or undefined to go on. Full Auto does not ask. */
+async function askPrivateRead(target: WorkspacePath, approver: ToolApprover, g: Guardrails): Promise<string | undefined> {
+	if (autoApproves(g) || target.uri.scheme !== 'file' || !await fsp.stat(target.uri.fsPath).then(info => info.isFile(), () => false)) {
+		return undefined;
+	}
+	const rel = await privateRead(target.root.fsPath, target.relative, g.protectedPaths);
+	if (rel === undefined) {
+		return undefined;
+	}
+	const { approved, feedback } = await approver.confirm(privateReadRequest(rel, target.display));
+	return approved ? undefined : denialMessage('read', feedback);
+}
+
+/** The card for reading a private file. Shared with the Claude Code engine. */
+export function privateReadRequest(rel: string, display: string): ApprovalRequest {
+	return {
+		kind: 'read', signature: privateReadSignature(rel), once: true,
+		title: `Let the agent read ${display}?`,
+		detail: `${display === rel ? 'This file' : `It leads to ${rel}, which`} may hold passwords or keys. What is in it is sent to the AI provider of this chat.`,
+	};
+}
+
+/** Tells `search_files` which files it may not show the lines of: private ones the user has not said yes to. */
+function withheldFrom(approver: ToolApprover, g: Guardrails): (rel: string) => boolean {
+	const isPrivate = privateToRead(g.protectedPaths);
+	return rel => !autoApproves(g) && isPrivate(rel) && !approver.allowedBefore?.(privateReadSignature(rel));
+}
+
 async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, approver: ToolApprover, g: Guardrails, signal?: AbortSignal, background = false, limits?: ToolLimits): Promise<ToolResult> {
 	if (!command.trim()) {
 		return { result: 'Empty command.', isError: true };
@@ -2559,26 +2601,30 @@ async function runCommand(dir: vscode.Uri, dirLabel: string, command: string, ap
 			isError: true,
 		};
 	}
-	const guard = checkCommand(command, g);
+	const inside = describeWorkspaceUri(dir)?.relative ?? '';
+	const guard = checkCommand(command, g, inside);
 	if (!guard.ok) {
 		return { result: guard.reason ?? 'Command blocked.', isError: true };
 	}
-	if (!autoApproves(g)) {
+	const caution = commandCaution(command, g, { dir: inside, branch: () => currentBranch(dir.fsPath) });
+	const shell = resolveAgentShell(g.shell);
+	const askFirst = caution?.always || (!autoApproves(g) && !(!caution && await runsWithoutCard(command, g, dir.fsPath, (vscode.workspace.workspaceFolders ?? []).map(f => f.uri.fsPath), shellKind(shell.path))));
+	if (askFirst) {
 		const { approved, feedback } = await approver.confirm({
 			kind: 'command',
 			// The directory is part of the identity: approving `npm run build` in one folder
 			// must not silently pre-approve it in another.
 			signature: `${commandSignature(command)}@${dirLabel}`,
 			title: 'Run a command?',
-			detail: `In ${dir.fsPath} (timeout ${Math.round(g.commandTimeoutMs / 1000)}s).`,
+			detail: `${caution ? `Take care: ${caution.text.charAt(0).toLowerCase()}${caution.text.slice(1)}\n` : ''}In ${dir.fsPath} (${background ? 'runs in the background until it ends or is stopped' : `timeout ${Math.round(g.commandTimeoutMs / 1000)}s`}).`,
 			preview: command,
 			previewLanguage: 'shell',
+			...(caution ? {} : { saveable: { command: command.trim(), dir: dirLabel } }),
 		});
 		if (!approved) {
 			return { result: denialMessage('command', feedback), isError: true };
 		}
 	}
-	const shell = resolveAgentShell(g.shell);
 	if (signal?.aborted) {
 		throw new DOMException('Aborted', 'AbortError');
 	}

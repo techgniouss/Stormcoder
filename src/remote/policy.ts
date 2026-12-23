@@ -137,6 +137,8 @@ export const REMOTE_DENIED: readonly string[] = [
 	'signIn',
 	'setRole',
 	'setApproval',
+	// The commands allowed for good in this project: read and changed at the desktop only.
+	'savedCommands',
 	// Engine choice: it can start a download and decides what runs the agent, and a restart ends the session.
 	'setEngine',
 	'installEngine',

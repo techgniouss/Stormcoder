@@ -150,8 +150,11 @@ export const CHAT_APP_HTML = `
 
 			<div class="area" data-area="permissions">
 						<div class="settings-header"><h2>Agent permissions</h2></div>
-			<p class="hint">When the agent stops to ask you. Reading, listing and searching never ask. The hard guardrails (protected paths, denied commands, staying inside the project) apply at every level.</p>
+			<p class="hint">Controls when Agent mode pauses for your approval. A stricter choice also counts for runs that are going on. Whatever you choose, blocked commands stay blocked, protected files cannot be written, and the file tools stay inside the project; commands can reach the rest of your computer unless the sandbox is on.</p>
 			<div id="approvalList"></div>
+			<div class="settings-header"><h2>Always allowed commands</h2></div>
+			<p class="hint">These exact commands run without asking in this project under Default. Runs started from a phone still ask.</p>
+			<div id="savedCommands"></div>
 			</div>
 
 			<div class="area" data-area="memory">

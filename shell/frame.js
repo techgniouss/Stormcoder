@@ -322,7 +322,7 @@
 			approvalSelect: {
 				always: 'Asks before every file write and command',
 				'auto-edits': 'Edits files freely, asks before running commands',
-				yolo: 'Never asks. Hard guardrails still apply',
+				yolo: 'Runs on its own. Commands can reach your whole computer',
 			},
 			effortSelect: {
 				auto: 'The model\'s own default',
