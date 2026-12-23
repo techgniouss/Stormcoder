@@ -227,6 +227,15 @@ const undo = async (root, ...results) => {
 	const found = await own.finish(watch);
 	assert.deepStrictEqual(found.changes.map(c => c.path), ['x.ts']);
 	own.dispose();
+	// Also when the app knows its folder by another name than git does.
+	const link = path.join(tmp, 'linked');
+	fs.symlinkSync(top, link, 'junction');
+	const viaLink = path.join(link, 'packages/app');
+	const other = new CommandTracker(path.join(viaLink, 'appdata/storage/undo2'), () => isSecret, path.join(viaLink, 'appdata'));
+	const again = await other.start(viaLink, 'c');
+	put(root, 'x.ts', '3'); put(root, 'appdata/storage/log', 'lll');
+	assert.deepStrictEqual((await other.finish(again)).changes.map(c => c.path), ['x.ts']);
+	other.dispose();
 }
 
 // 10. A file that cannot be read costs itself, not the folder; permissions come back with the bytes.

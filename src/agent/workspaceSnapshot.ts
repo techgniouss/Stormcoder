@@ -79,6 +79,16 @@ export function fingerprint(bytes: Uint8Array): string {
 /** Whether `rel` names something that must never be copied into the store (keys, `.env`). */
 export type IsSecret = (rel: string) => boolean;
 
+/** `p` without links or short names. The part that does not exist yet stays as it is. */
+function realPath(p: string): string {
+	try {
+		return fs.realpathSync.native(p);
+	} catch {
+		const parent = path.dirname(p);
+		return parent === p ? p : path.join(realPath(parent), path.basename(p));
+	}
+}
+
 /** A folder that is too big or too slow to track, as opposed to a step that failed this once. */
 class GiveUp extends Error { }
 
@@ -166,7 +176,9 @@ class Shadow {
 
 	/** The app's own files, when the open folder is above them (the home folder): never something a command changed. */
 	private appDataExclude(): string {
-		const rel = this.appData && path.relative(this.top, this.appData);
+		// Compared as the disk names them: git answers with the real path, while the app may know the
+		// same folder through a link or a Windows short name (RUNNER~1).
+		const rel = this.appData && path.relative(realPath(this.top), realPath(this.appData));
 		return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? `/${rel.split(path.sep).join('/').replace(/[*?[\]\\!# ]/g, '\\$&')}/\n` : '';
 	}
 
