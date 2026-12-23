@@ -15,6 +15,14 @@
  */
 
 /**
+ * The version of what the phone app and the desktop say to each other *inside* the encryption
+ * (docs/REMOTE-E2E.md, "Versions"). The phone states its own in `ready`, the desktop answers with
+ * this one in `remoteState`, and each side says so in plain words when the other is older.
+ * Version 2 added acknowledged messages; version 1 never stated a version at all.
+ */
+export const APP_PROTOCOL_VERSION = 2;
+
+/**
  * The envelope every frame is wrapped in:
  *  - `t: 'm'` — `p` is verbatim an existing extension↔webview message (`{ type: string, ... }`).
  *    The relay never parses these; they are relayed opaquely between host and client(s).

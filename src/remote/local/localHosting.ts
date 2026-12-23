@@ -8,7 +8,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { fileStore, LocalRelay } from './relayServer';
-import { checkTunnelDns, findCloudflared, installCloudflared, quickTunnelConfig, Tunnel } from './tunnel';
+import { checkTunnelDns, endLeftoverTunnel, explainTunnelFailure, findCloudflared, forgetTunnel, installCloudflared, quickTunnelConfig, recordTunnel, Tunnel } from './tunnel';
 
 /** SecretStorage key of the local relay's HMAC pepper — generated once, reused forever, or every paired device stops verifying. */
 const PEPPER_KEY = 'stormcoder.remote.localPepper';
@@ -18,6 +18,21 @@ export const TUNNEL_TOKEN_KEY = 'stormcoder.remote.tunnelToken';
 const NAMED_TUNNEL_DEFAULT_PORT = 8787;
 /** Restart delays after cloudflared dies unexpectedly — a flaky network shouldn't need a reload. */
 const RESTART_DELAYS_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
+
+/**
+ * Whether a phone can reach the local relay: the relay itself is up from the start, but only the
+ * tunnel makes it reachable, and that can be starting, up, or down with a `reason` to show.
+ */
+export interface TunnelState {
+	readonly tunnel: 'starting' | 'up' | 'down';
+	readonly reason?: string;
+}
+
+/** What starting a tunnel needs; the same for every attempt. */
+interface TunnelPlan {
+	readonly token?: string;
+	readonly hostname?: string;
+}
 
 /** `stormcoder.remote.relayMode`. */
 export type RelayMode = 'local' | 'hosted';
@@ -98,7 +113,10 @@ export class LocalHosting implements vscode.Disposable {
 	private tunnel?: Tunnel;
 	private current?: Promise<string>;
 	private lastUrl?: string;
-	private tunnelError?: string;
+	/** Settles {@link current} for an attempt still to be made; see {@link onTunnelExit}. */
+	private waiting?: { resolve: (url: string) => void; reject: (err: Error) => void };
+	private plan: TunnelPlan = {};
+	private state: TunnelState = { tunnel: 'starting' };
 	private restartAttempt = 0;
 	private restartTimer?: ReturnType<typeof setTimeout>;
 	private disposed = false;
@@ -113,7 +131,28 @@ export class LocalHosting implements vscode.Disposable {
 	/** `http://127.0.0.1:<port>` once {@link start} resolves. */
 	localUrl = '';
 
-	constructor(private readonly context: vscode.ExtensionContext, private readonly onUrlChanged: (url: string) => void) { }
+	constructor(
+		private readonly context: vscode.ExtensionContext,
+		private readonly onUrlChanged: (url: string) => void,
+		private readonly onState: (state: TunnelState) => void = () => { /* nobody shows it */ },
+	) { }
+
+	/** Whether a phone can reach the relay right now, and why not. */
+	getState(): TunnelState {
+		return this.state;
+	}
+
+	private setState(state: TunnelState): void {
+		this.state = state;
+		if (!this.disposed) {
+			this.onState(state);
+		}
+	}
+
+	/** Where the running `cloudflared` is written down, so a start after a crash can end it. */
+	private get recordFile(): string {
+		return path.join(this.context.globalStorageUri.fsPath, 'cloudflared-running.json');
+	}
 
 	/** Starts the relay for one room, then the tunnel in the background. Resolves as soon as the relay itself listens. */
 	async start(roomId: string, hostToken: string, askBeforeInstall: boolean): Promise<void> {
@@ -133,10 +172,53 @@ export class LocalHosting implements vscode.Disposable {
 		const port = await relay.start();
 		this.relay = relay;
 		this.localUrl = `http://127.0.0.1:${port}`;
-		this.current = this.startTunnel(askBeforeInstall, token, hostname);
+		this.plan = { token, hostname };
+		this.attempt(askBeforeInstall);
+	}
+
+	/**
+	 * Tries the tunnel once; {@link publicUrl} answers with the outcome. A failure is tried again
+	 * with the same growing delays as a tunnel that died, because the usual causes pass (the laptop
+	 * opened before the Wi-Fi, a VPN connecting), except when there is no `cloudflared` to run.
+	 */
+	private attempt(askBeforeInstall: boolean): void {
+		const waiting = this.waiting;
+		this.waiting = undefined;
+		// The last reason stays on show while it is tried again, instead of blinking in and out.
+		this.setState({ tunnel: 'starting', reason: this.state.reason });
+		const attempt = this.startTunnel(askBeforeInstall);
+		this.current = attempt;
 		// Settled here so an unwatched failure never surfaces as an unhandled rejection; callers
 		// that care (pairing) await `publicUrl()` and see the real error.
-		this.current.catch(() => { /* reported via status() and publicUrl() */ });
+		attempt.then(url => waiting?.resolve(url), (err: Error) => waiting?.reject(err));
+	}
+
+	/** Tries again now: `cloudflared` was just installed, or the person asked. A no-op while the tunnel is up or starting. */
+	retry(): void {
+		if (this.disposed || !this.relay || this.state.tunnel !== 'down') {
+			return;
+		}
+		if (this.restartTimer) {
+			clearTimeout(this.restartTimer);
+			this.restartTimer = undefined;
+		}
+		this.restartAttempt = 0;
+		this.attempt(false);
+	}
+
+	/** Plans the next attempt, unless one is planned already. */
+	private scheduleRestart(): void {
+		if (this.disposed || this.restartTimer) {
+			return;
+		}
+		const delay = RESTART_DELAYS_MS[Math.min(this.restartAttempt, RESTART_DELAYS_MS.length - 1)];
+		this.restartAttempt++;
+		this.restartTimer = setTimeout(() => {
+			this.restartTimer = undefined;
+			if (!this.disposed) {
+				this.attempt(false);
+			}
+		}, delay);
 	}
 
 	/** The public address, once the tunnel is up. Rejects with the reason it isn't. */
@@ -149,19 +231,21 @@ export class LocalHosting implements vscode.Disposable {
 		if (!this.relay) {
 			return 'local relay stopped';
 		}
-		if (this.tunnelError) {
-			return `local relay on ${this.localUrl}, but the tunnel is down: ${this.tunnelError}`;
+		if (this.state.tunnel === 'down') {
+			return `local relay on ${this.localUrl}, but the tunnel is down: ${this.state.reason ?? 'unknown reason'}`;
 		}
-		return this.lastUrl ? `local relay on ${this.localUrl}, reachable at ${this.lastUrl}` : `local relay on ${this.localUrl}, tunnel starting…`;
+		return this.state.tunnel === 'up' && this.lastUrl ? `local relay on ${this.localUrl}, reachable at ${this.lastUrl}` : `local relay on ${this.localUrl}, tunnel starting…`;
 	}
 
 	dispose(): void {
 		this.disposed = true;
 		if (this.restartTimer) {
 			clearTimeout(this.restartTimer);
+			this.restartTimer = undefined;
 		}
-		this.tunnel?.stop();
-		this.tunnel = undefined;
+		this.waiting?.reject(new Error('Local hosting stopped.'));
+		this.waiting = undefined;
+		this.stopTunnel();
 		void this.relay?.stop();
 		this.relay = undefined;
 	}
@@ -176,29 +260,56 @@ export class LocalHosting implements vscode.Disposable {
 		return pepper;
 	}
 
-	private async startTunnel(askBeforeInstall: boolean, token: string | undefined, hostname: string | undefined): Promise<string> {
+	/** Stops the running `cloudflared`, if any, and forgets it was running. */
+	private stopTunnel(): void {
+		const pid = this.tunnel?.pid;
+		this.tunnel?.stop();
+		this.tunnel = undefined;
+		if (pid !== undefined) {
+			forgetTunnel(this.recordFile, pid);
+		}
+	}
+
+	private async startTunnel(askBeforeInstall: boolean): Promise<string> {
+		const { token, hostname } = this.plan;
 		const binary = await ensureCloudflared(this.context, askBeforeInstall);
 		if (!binary) {
-			this.tunnelError = 'Cloudflare Tunnel (cloudflared) is not installed';
+			// Not tried again by itself: that would ask to install it over and over.
+			this.setState({ tunnel: 'down', reason: 'Cloudflare Tunnel (cloudflared) is not installed. Run "Remote: Install Cloudflare Tunnel".' });
 			throw new Error('Stormcoder Remote needs Cloudflare Tunnel (cloudflared) to reach your phone. Run "Remote: Install Cloudflare Tunnel", or set "stormcoder.remote.cloudflaredPath".');
+		}
+		if (await endLeftoverTunnel(this.recordFile)) {
+			console.warn('Stormcoder local relay: ended a cloudflared left running by an earlier crash.');
 		}
 		if (this.disposed) {
 			throw new Error('Local hosting stopped.');
 		}
+		let up = false;
 		const { tunnel, url } = Tunnel.start({
 			binary,
 			localUrl: this.localUrl,
 			token,
 			hostname,
 			configFile: token ? undefined : quickTunnelConfig(this.context.globalStorageUri.fsPath),
-		}, (code, log) => this.onTunnelExit(code, log, askBeforeInstall, token, hostname));
+		}, (code, log) => {
+			// Before it was up, an exit is a failed start: the promise below says so.
+			if (up) {
+				this.onTunnelExit(code, log);
+			}
+		});
 		this.tunnel = tunnel;
+		if (tunnel.pid !== undefined) {
+			recordTunnel(this.recordFile, { pid: tunnel.pid, startedAt: Date.now(), binary, owner: process.pid });
+		}
 		try {
 			const publicUrl = await url;
+			up = true;
 			if (!token) {
 				await this.checkDns(publicUrl);
 			}
-			this.tunnelError = undefined;
+			if (this.tunnel !== tunnel || this.disposed) {
+				throw new Error('Local hosting stopped.'); // it died, or was stopped, while its address was being checked
+			}
 			this.restartAttempt = 0;
 			// Compared against the last address this room was published at in *any* session: a
 			// quick tunnel gets a new address on every start (a VS Code restart, an idle
@@ -209,10 +320,19 @@ export class LocalHosting implements vscode.Disposable {
 			}
 			this.lastUrl = publicUrl;
 			void this.context.globalState.update(this.urlKey, publicUrl);
+			this.setState({ tunnel: 'up' });
 			return publicUrl;
 		} catch (err) {
-			this.tunnelError = err instanceof Error ? err.message : String(err);
-			throw err;
+			const raw = err instanceof Error ? err.message : String(err);
+			if (this.disposed || this.tunnel !== tunnel) {
+				throw err;
+			}
+			this.stopTunnel();
+			console.warn(`Stormcoder local relay: the tunnel did not start; trying again. ${raw}`);
+			const reason = explainTunnelFailure(raw, binary);
+			this.setState({ tunnel: 'down', reason });
+			this.scheduleRestart();
+			throw new Error(`Your phone cannot reach this computer yet. ${reason}`);
 		}
 	}
 
@@ -239,20 +359,16 @@ export class LocalHosting implements vscode.Disposable {
 	}
 
 	/** cloudflared died on its own (network change, sleep/resume): bring it back with backoff. */
-	private onTunnelExit(code: number | null, log: string, askBeforeInstall: boolean, token: string | undefined, hostname: string | undefined): void {
+	private onTunnelExit(code: number | null, log: string): void {
 		if (this.disposed) {
 			return;
 		}
 		console.warn(`Stormcoder local relay: cloudflared exited (code ${code}); restarting.\n${log}`);
-		this.tunnelError = `cloudflared exited (code ${code}), restarting`;
-		const delay = RESTART_DELAYS_MS[Math.min(this.restartAttempt, RESTART_DELAYS_MS.length - 1)];
-		this.restartAttempt++;
-		this.restartTimer = setTimeout(() => {
-			if (this.disposed) {
-				return;
-			}
-			this.current = this.startTunnel(askBeforeInstall, token, hostname);
-			this.current.catch(() => { /* reported via status() */ });
-		}, delay);
+		this.stopTunnel();
+		// The address it had is dead. Pairing now waits for the next one instead of handing it out.
+		this.current = new Promise<string>((resolve, reject) => { this.waiting = { resolve, reject }; });
+		this.current.catch(() => { /* reported via the state */ });
+		this.setState({ tunnel: 'starting', reason: 'The connection to Cloudflare dropped. Starting it again…' });
+		this.scheduleRestart();
 	}
 }

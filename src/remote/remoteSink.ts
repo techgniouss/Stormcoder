@@ -3,12 +3,15 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { RunActivityLog } from './activity';
 import { HostE2E } from './e2e';
 import { MessageSink } from '../session/bus';
+import { DEFAULT_TAIL_BYTES, DEFAULT_TAIL_TURNS } from '../session/store';
 import { CoalescedMessage, TokenCoalescer } from './coalescer';
 import { Envelope } from './protocol';
 import { shouldPush } from './push';
 import { RemoteSocket } from './socket';
+import { StreamScrubber } from './streamScrub';
 
 /**
  * Phase 5 of "remote control": the {@link MessageSink} a remote (relay-connected) client is
@@ -353,6 +356,49 @@ export function redactForRemote(message: Record<string, unknown> & { type: strin
 	return scrubDeep(clone) as Record<string, unknown> & { type: string };
 }
 
+/** The most one page of older messages (`fetchTranscript`) may carry, in bytes of text. */
+const PAGE_BYTES = 1024 * 1024;
+
+/** The largest message, as JSON, that is sent at all: sealed and base64-encoded it stays under the relay's 4 MB frame limit. */
+const MAX_MESSAGE_CHARS = 2_500_000;
+
+/**
+ * Cuts a `transcript` to what a phone should be sent. Switching, clearing or restoring a chat on
+ * the desktop broadcasts its whole text, which a phone does not need (it pages backwards on demand)
+ * and which, past the relay's frame limit, made the relay drop the desktop's connection. The end of
+ * a chat is cut to the usual catch-up window; a page of older messages keeps its end, so it still
+ * joins what the phone already shows. `from` moves with the cut.
+ */
+function windowTranscript(message: Record<string, unknown> & { type: string }): Record<string, unknown> & { type: string } {
+	const messages = message.messages;
+	if (message.type !== 'transcript' || !Array.isArray(messages)) {
+		return message;
+	}
+	const from = typeof message.from === 'number' ? message.from : 0;
+	const isTail = isTranscriptTail(message);
+	const maxTurns = isTail ? DEFAULT_TAIL_TURNS : Infinity;
+	const maxBytes = isTail ? DEFAULT_TAIL_BYTES : PAGE_BYTES;
+	let bytes = 0;
+	let start = messages.length;
+	while (start > 0 && messages.length - start < maxTurns) {
+		const content = (messages[start - 1] as { content?: unknown } | null)?.content;
+		const size = typeof content === 'string' ? Buffer.byteLength(content, 'utf8') : 0;
+		if (start < messages.length && bytes + size > maxBytes) {
+			break;
+		}
+		bytes += size;
+		start--;
+	}
+	return start === 0 ? message : { ...message, messages: messages.slice(start), from: from + start, truncated: true };
+}
+
+/** Whether a `transcript` reaches the end of its chat (as opposed to a page of older messages). */
+function isTranscriptTail(message: Record<string, unknown>): boolean {
+	const messages = Array.isArray(message.messages) ? message.messages : [];
+	const from = typeof message.from === 'number' ? message.from : 0;
+	return typeof message.total !== 'number' || from + messages.length >= message.total;
+}
+
 /** Longest {@link RemoteSink.dispose} waits for the final frames to be sealed and sent before closing the socket. */
 const DISPOSE_FLUSH_MS = 2_000;
 
@@ -388,15 +434,77 @@ export class RemoteSink implements MessageSink {
 
 	/** Sealing is asynchronous; frames are chained so they leave in the order they were posted. */
 	private sending: Promise<void> = Promise.resolve();
+	/** Session id -> the reply being streamed, scrubbed across its pieces; see {@link StreamScrubber}. */
+	private readonly streams = new Map<string, { scrubber: StreamScrubber; last: CoalescedMessage }>();
 
-	constructor(readonly id: string, private readonly socket: RemoteSocket, private readonly e2e: HostE2E) {
-		this.coalescer = new TokenCoalescer(message => this.transmit(message));
+	/**
+	 * `activity`, when given, is fed every message and answers what a chat's latest run did, which is
+	 * attached to the transcripts sent out; `count` tells how many entries a chat's transcript has.
+	 */
+	constructor(
+		readonly id: string,
+		private readonly socket: RemoteSocket,
+		private readonly e2e: HostE2E,
+		private readonly activity?: { log: RunActivityLog; count: (sessionId: string) => number },
+	) {
+		this.coalescer = new TokenCoalescer(message => this.emit(message));
 		this.socket.onRtt(rttMs => this.coalescer.setRttMs(rttMs));
 	}
 
 	post(message: Record<string, unknown> & { type: string }): void {
 		this.maybeRaisePush(message);
-		this.coalescer.feed(redactForRemote(message) as CoalescedMessage);
+		const safe = redactForRemote(windowTranscript(message));
+		if (this.activity) {
+			this.activity.log.observe(safe, this.activity.count);
+			if (safe.type === 'transcript' && typeof safe.sessionId === 'string' && isTranscriptTail(safe)) {
+				safe.activity = this.activity.log.snapshot(safe.sessionId);
+			}
+		}
+		this.coalescer.feed(safe as CoalescedMessage);
+	}
+
+	/**
+	 * Sends one message to one paired phone only: an acknowledgement or an answer about what that
+	 * phone sent, which would mean nothing to another. Sealed like everything else, and in order with it.
+	 */
+	postToDevice(deviceId: string, message: Record<string, unknown> & { type: string }): void {
+		const safe = redactForRemote(message);
+		this.sending = this.sending.then(async () => {
+			const frame = await this.e2e.sealFor(deviceId, safe);
+			if (frame) {
+				this.socket.send({ v: 1, t: 'm', seq: ++this.seq, p: frame });
+			}
+		}).catch(() => { /* dropped, never sent in the clear */ });
+	}
+
+	/**
+	 * What the coalescer lets out. A batch of streamed text goes through the chat's scrubber, which
+	 * may hold back its end; anything else for that chat first releases what was held, so the text
+	 * before a tool call or the end of a run always arrives before it.
+	 */
+	private emit(message: CoalescedMessage): void {
+		const key = typeof message.sessionId === 'string' ? message.sessionId : '';
+		let stream = this.streams.get(key);
+		if (message.type !== 'token') {
+			if (stream) {
+				this.streams.delete(key);
+				this.sendToken(stream.last, stream.scrubber.flush());
+			}
+			this.transmit(message);
+			return;
+		}
+		if (!stream) {
+			stream = { scrubber: new StreamScrubber(scrubSecrets), last: message };
+			this.streams.set(key, stream);
+		}
+		stream.last = message;
+		this.sendToken(message, stream.scrubber.push(typeof message.delta === 'string' ? message.delta : ''));
+	}
+
+	private sendToken(message: CoalescedMessage, delta: string): void {
+		if (delta) {
+			this.transmit({ ...message, delta });
+		}
 	}
 
 	/**
@@ -412,6 +520,10 @@ export class RemoteSink implements MessageSink {
 		// Anything still buffered when the sink tears down is worth sending — a disconnect
 		// arriving mid-batch should not silently drop the tail of a streamed reply.
 		this.coalescer.flushAll();
+		for (const { scrubber, last } of this.streams.values()) {
+			this.sendToken(last, scrubber.flush());
+		}
+		this.streams.clear();
 		// Sealing is asynchronous, so the flushed frames are not on the wire yet: closing the
 		// socket now would send `bye` first and drop them. Close once the send chain drains, or
 		// after a short bound if sealing hangs. The call itself still returns immediately.
@@ -435,6 +547,12 @@ export class RemoteSink implements MessageSink {
 	 * sent at all, and the relay only ever carries ciphertext (`docs/REMOTE-E2E.md`).
 	 */
 	private transmit(message: Record<string, unknown> & { type: string }): void {
+		if (JSON.stringify(message).length > MAX_MESSAGE_CHARS) {
+			// The relay answers an oversized frame by closing the desktop's connection, which costs
+			// far more than this one message.
+			console.warn(`Stormcoder remote: a "${message.type}" message was too large to send to a phone.`);
+			return;
+		}
 		this.sending = this.sending.then(async () => {
 			for (const frame of await this.e2e.sealForAll(message)) {
 				const envelope: Envelope = { v: 1, t: 'm', seq: ++this.seq, p: frame };

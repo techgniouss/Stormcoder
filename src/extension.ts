@@ -138,7 +138,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		vscode.commands.registerCommand('stormcoder.mcpAdd', () => mcpAdd(mcp, context.workspaceState, viewProvider.engineActive)),
 		vscode.commands.registerCommand('stormcoder.mcpOpenConfig', () => mcpOpenConfig()),
 		vscode.commands.registerCommand('stormcoder.remoteEnable', (options?: { quiet?: boolean }) => remoteEnable(remoteService, options?.quiet === true)),
-		vscode.commands.registerCommand('stormcoder.remoteInstallCloudflared', () => remoteInstallCloudflared(context)),
+		vscode.commands.registerCommand('stormcoder.remoteInstallCloudflared', () => remoteInstallCloudflared(context, remoteService)),
 		vscode.commands.registerCommand('stormcoder.remoteSetTunnel', () => remoteSetTunnel(context)),
 		vscode.commands.registerCommand('stormcoder.remoteStatus', () => remoteStatus(remoteService)),
 		vscode.commands.registerCommand('stormcoder.remoteDeployRelay', () => remoteDeployRelay(context, registry)),
@@ -663,9 +663,11 @@ async function remoteEnable(remoteService: RemoteService, quiet = false): Promis
  * extension's storage (or reports the one already on the machine) — the manual path to what
  * local hosting otherwise does on its own the first time remote is turned on.
  */
-async function remoteInstallCloudflared(context: vscode.ExtensionContext): Promise<void> {
+async function remoteInstallCloudflared(context: vscode.ExtensionContext, remoteService: RemoteService): Promise<void> {
 	const binary = await ensureCloudflared(context, false);
 	if (binary) {
+		// Remote may be on and waiting for exactly this.
+		remoteService.retryTunnel();
 		vscode.window.showInformationMessage(`Cloudflare Tunnel is ready: ${binary}`);
 	}
 }
@@ -854,7 +856,6 @@ async function remoteDeployRelay(context: vscode.ExtensionContext, registry: Pro
 
 	await vscode.workspace.getConfiguration('stormcoder').update('remote.relayUrl', result.url, vscode.ConfigurationTarget.Global);
 	channel.appendLine(`\nRelay deployed: ${result.url}`);
-	channel.appendLine('Note: push notifications need VAPID_PUBLIC/VAPID_PRIVATE/VAPID_SUBJECT secrets set separately (see openvs-relay/wrangler.jsonc) — remote control itself works without them.');
 
 	const choice = await vscode.window.showInformationMessage(
 		`Stormcoder relay deployed at ${result.url}. Enable remote control now?`, 'Enable Remote Control');

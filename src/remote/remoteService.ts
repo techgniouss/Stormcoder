@@ -5,6 +5,7 @@
 
 import * as vscode from 'vscode';
 import { ChatViewProvider } from '../chatViewProvider';
+import { RunActivityLog } from './activity';
 import {
 	deriveHostToken, derivePublicRoomId, getDeviceTokenDays, getIdleDisableHours, getOrCreateRoomSecret, getRelayUrl,
 	getWorkspaceKey, isRemoteEnabled,
@@ -14,10 +15,11 @@ import { getRelayMode, LocalHosting } from './local/localHosting';
 import { groupSecret, HostE2E } from './e2e';
 import { buildPairingUrl, PairingResult, requestPairing, revokeDevice } from './pairing';
 import { isRemoteAllowed } from './policy';
-import { Envelope, isControlFrame } from './protocol';
+import { APP_PROTOCOL_VERSION, Envelope, isControlFrame } from './protocol';
+import { asMessageId, ReceivedMessages } from './received';
 import { RemoteSink } from './remoteSink';
 import { buildCatchUpMessages } from './snapshot';
-import { RemoteSocket, RemoteSocketStatus, Unsubscribe } from './socket';
+import { normalizeRelayUrl, RemoteSocket, RemoteSocketStatus, Unsubscribe } from './socket';
 
 /** {@link import('../session/bus').MessageSink} id this service registers its one relay-backed sink under. */
 const REMOTE_SINK_ID = 'remote';
@@ -29,6 +31,9 @@ const REMOTE_SINK_ID = 'remote';
  * {@link RemoteService.runSweep}'s own doc for why the same interval covers both checks.
  */
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+
+/** How long to wait before trying a start again after it failed for a reason that can pass (a busy port). */
+const START_RETRY_MS = [10_000, 30_000, 60_000, 300_000];
 
 /**
  * Phase 5 of "remote control": the lifecycle owner tying `config.ts`, `socket.ts`,
@@ -65,14 +70,34 @@ export class RemoteService implements vscode.Disposable {
 	private sweepTimer?: ReturnType<typeof setInterval>;
 	/**
 	 * The last time *local* host activity was observed — any message from the desktop webview
-	 * sink reaching `ChatViewProvider`, via {@link onLocalActivity}. Deliberately not updated by
-	 * remote traffic: an active remote session counting as "the host is present" would defeat
-	 * the point of `idleDisableHours`, which per the plan is about the desktop user, not the
-	 * connection's own traffic. Seeded at construction (extension activation), not left at 0/
+	 * sink reaching `ChatViewProvider`, via {@link onLocalActivity}. Seeded at construction (extension activation), not left at 0/
 	 * `undefined`, so a freshly started connection is never immediately flagged idle because no
 	 * activity has been recorded yet.
 	 */
 	private lastHostActivityAt = Date.now();
+	/**
+	 * The last time a paired phone sent a message that authenticated. `idleDisableHours` guards
+	 * against a connection nobody remembers, and a sealed message from a phone is proof that this
+	 * one is remembered: without counting it, a phone in daily use was cut off after half a day away
+	 * from the desk and could not get back in.
+	 */
+	private lastPhoneActivityAt = 0;
+	/** Set by {@link disconnectForIdle}: the next thing done at the desktop brings the connection back. */
+	private idlePaused = false;
+	/** Which relay {@link socket} was started for; see {@link relayTarget}. */
+	private runningTarget = '';
+	/** Why the last start failed, shown in Settings until one works. Said in a notification once. */
+	private startFailure?: string;
+	private startRetries = 0;
+	private startRetryTimer?: ReturnType<typeof setTimeout>;
+	/** What each chat's latest run did, for a phone that catches up. Outlives a reconnect. */
+	private readonly activity = new RunActivityLog();
+	/** The messages already taken from each phone, so none is acted on twice. */
+	private readonly received: ReceivedMessages;
+	/** Whether a tunnel failure was already said in a notification, over this connection. */
+	private warnedTunnel = false;
+	/** Phones told, over this connection, that their copy of the app is older than the desktop. */
+	private readonly toldOutdated = new Set<string>();
 	/** Set while running in local-hosting mode (`stormcoder.remote.relayMode`): the relay and tunnel this machine runs itself. */
 	private local?: LocalHosting;
 	/**
@@ -82,6 +107,8 @@ export class RemoteService implements vscode.Disposable {
 	private installConsent = false;
 	/** Guards {@link start} against overlapping calls. */
 	private starting = false;
+	/** Set by {@link dispose}: a start still under way must not connect afterwards. */
+	private disposed = false;
 	/** The keys and stream counters of the paired phones; alive while a connection is. */
 	private e2e?: HostE2E;
 	/** Inbound frames are opened one at a time, so they reach the host in the order they arrived. */
@@ -95,6 +122,7 @@ export class RemoteService implements vscode.Disposable {
 		private readonly context: vscode.ExtensionContext,
 		private readonly view: ChatViewProvider,
 	) {
+		this.received = new ReceivedMessages(context.workspaceState);
 		this.configListener = vscode.workspace.onDidChangeConfiguration(e => {
 			if (e.affectsConfiguration('stormcoder.remote.enabled') || e.affectsConfiguration('stormcoder.remote.relayUrl')) {
 				void this.sync();
@@ -119,9 +147,17 @@ export class RemoteService implements vscode.Disposable {
 	 */
 	private onLocalActivity(): void {
 		this.lastHostActivityAt = Date.now();
-		if (!this.socket && this.canRun()) {
+		// Only an idle pause ends here. A start that failed (no folder open, the port taken) has its
+		// own retry; trying again on every message from the window repeated its error on each click.
+		if (this.idlePaused && !this.socket && this.canRun()) {
+			this.idlePaused = false;
 			void this.start();
 		}
+	}
+
+	/** Tries the tunnel again now: called once `cloudflared` has been installed. */
+	retryTunnel(): void {
+		this.local?.retry();
 	}
 
 	/**
@@ -179,6 +215,14 @@ export class RemoteService implements vscode.Disposable {
 		return isRemoteEnabled() && (getRelayMode() === 'local' || !!getRelayUrl());
 	}
 
+	/** The relay the current settings point at: a changed one means the running connection is to the wrong place. */
+	private relayTarget(): string {
+		const cfg = vscode.workspace.getConfiguration('stormcoder');
+		return getRelayMode() === 'local'
+			? ['local', ...['tunnelHostname', 'localPort', 'cloudflaredPath'].map(key => String(cfg.get(`remote.${key}`) ?? ''))].join(' ')
+			: `hosted ${getRelayUrl()}`;
+	}
+
 	/** Tears the connection down and starts it again with the current settings. */
 	private restart(): void {
 		this.stop();
@@ -193,11 +237,15 @@ export class RemoteService implements vscode.Disposable {
 		if (getRelayMode() === 'hosted' && !getRelayUrl()) {
 			return 'enabled, but no relay URL is configured (set stormcoder.remote.relayUrl)';
 		}
+		if (!this.socket && this.startFailure) {
+			return `not connected: ${this.startFailure}`;
+		}
 		const connection = this.socket?.getStatus() ?? 'not connected';
 		return this.local ? `${connection} — ${this.local.status()}` : connection;
 	}
 
 	dispose(): void {
+		this.disposed = true;
 		this.configListener.dispose();
 		this.view.setLocalActivityHandler(undefined);
 		this.stop();
@@ -206,11 +254,51 @@ export class RemoteService implements vscode.Disposable {
 	/** Starts or stops the relay connection to match current settings. Idempotent — safe to call whenever settings might have changed. */
 	private async sync(): Promise<void> {
 		const shouldRun = this.canRun();
-		if (shouldRun && !this.socket) {
-			await this.start();
-		} else if (!shouldRun && this.socket) {
+		if (shouldRun && this.socket && this.runningTarget !== this.relayTarget()) {
+			// "Deploy Your Own Relay" and an edited address: the old connection would go on, and
+			// pairing would keep handing out the old address.
 			this.stop();
 		}
+		if (!this.socket) {
+			this.clearStartFailure();
+		}
+		if (shouldRun && !this.socket) {
+			await this.start();
+		} else if (!shouldRun) {
+			this.stop();
+		}
+	}
+
+	/**
+	 * A start that could not even get as far as dialling. Says why once, keeps it on show in
+	 * Settings, and tries again by itself when `retry` says the reason can pass.
+	 */
+	private failStart(reason: string, retry: boolean): void {
+		if (this.startFailure !== reason) {
+			this.startFailure = reason;
+			void vscode.window.showWarningMessage(`Remote control could not start. ${reason}`);
+		}
+		this.view.setRemoteStatus(true, false, false, { reason });
+		if (retry && this.startRetryTimer === undefined) {
+			const delay = START_RETRY_MS[Math.min(this.startRetries, START_RETRY_MS.length - 1)];
+			this.startRetries++;
+			this.startRetryTimer = setTimeout(() => {
+				this.startRetryTimer = undefined;
+				if (!this.socket && this.canRun()) {
+					void this.start();
+				}
+			}, delay);
+			this.startRetryTimer.unref?.();
+		}
+	}
+
+	private clearStartFailure(): void {
+		if (this.startRetryTimer !== undefined) {
+			clearTimeout(this.startRetryTimer);
+			this.startRetryTimer = undefined;
+		}
+		this.startFailure = undefined;
+		this.startRetries = 0;
 	}
 
 	private async start(): Promise<void> {
@@ -221,7 +309,17 @@ export class RemoteService implements vscode.Disposable {
 		}
 		this.starting = true;
 		try {
-			await this.startConnection();
+			for (;;) {
+				const target = this.relayTarget();
+				await this.startConnection();
+				if (this.disposed || target === this.relayTarget() || !this.canRun()) {
+					break;
+				}
+				// The settings changed while it was starting: this went to the wrong relay.
+				if (this.socket) {
+					this.stop();
+				}
+			}
 		} finally {
 			this.starting = false;
 		}
@@ -230,13 +328,18 @@ export class RemoteService implements vscode.Disposable {
 	private async startConnection(): Promise<void> {
 		const workspaceKey = getWorkspaceKey();
 		if (!workspaceKey) {
-			vscode.window.showWarningMessage('Stormcoder remote control needs an open folder or workspace to pair a room to — open one first.');
+			this.failStart('Open a project folder first: a phone is paired to a project.', false);
 			return;
 		}
 		const roomSecret = await getOrCreateRoomSecret(this.context, workspaceKey);
 		const publicRoomId = derivePublicRoomId(roomSecret);
 		const hostToken = deriveHostToken(roomSecret);
 		let relayUrl = getRelayUrl();
+		const target = this.relayTarget();
+		if (getRelayMode() !== 'local' && !normalizeRelayUrl(relayUrl)) {
+			this.failStart(`The relay address must start with https:// (it is set to "${relayUrl.slice(0, 120)}").`, false);
+			return;
+		}
 		if (getRelayMode() === 'local') {
 			const local = new LocalHosting(this.context, () => {
 				void vscode.window.showWarningMessage(
@@ -246,17 +349,32 @@ export class RemoteService implements vscode.Disposable {
 						void vscode.commands.executeCommand('stormcoder.openSettings');
 					}
 				});
+			}, () => {
+				if (this.local === local) {
+					this.pushStatus();
+				}
+				const { tunnel, reason } = local.getState();
+				if (tunnel === 'down' && reason && !this.warnedTunnel) {
+					// Once: it is tried again by itself, and Settings shows how that is going.
+					this.warnedTunnel = true;
+					void vscode.window.showWarningMessage(`Your phone cannot reach Stormcoder yet. ${reason}`);
+				}
 			});
+			this.warnedTunnel = false;
 			const askFirst = !this.installConsent;
 			this.installConsent = false;
 			try {
 				await local.start(publicRoomId, hostToken, askFirst);
 			} catch (err) {
 				local.dispose();
-				void vscode.window.showErrorMessage(`Stormcoder Remote couldn't start its local relay: ${err instanceof Error ? err.message : String(err)}`);
+				const busy = (err as NodeJS.ErrnoException)?.code === 'EADDRINUSE';
+				const port = vscode.workspace.getConfiguration('stormcoder').get<number>('remote.localPort') || 8787;
+				this.failStart(busy
+					? `Port ${port} on this computer is used by another program. Close that program, or set "stormcoder.remote.localPort" to a free port.`
+					: `The local relay did not start: ${err instanceof Error ? err.message : String(err)}`, true);
 				return;
 			}
-			if (this.socket || !this.canRun()) {
+			if (this.disposed || this.socket || !this.canRun() || target !== this.relayTarget()) {
 				// Settings flipped while the relay was starting: either another start won, or
 				// remote control was turned off — which must not be answered by connecting anyway.
 				local.dispose();
@@ -264,17 +382,19 @@ export class RemoteService implements vscode.Disposable {
 			}
 			this.local = local;
 			relayUrl = local.localUrl;
-			local.publicUrl().catch(err => {
-				void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
-			});
 		}
 
-		if (!this.canRun()) {
+		if (this.disposed || !this.canRun()) {
+			this.local?.dispose();
+			this.local = undefined;
 			return; // turned off while the room secret was being read
 		}
 		const socket = new RemoteSocket({ relayUrl, publicRoomId, hostToken });
 		const e2e = new HostE2E(this.context.secrets, this.context.workspaceState);
-		const sink = new RemoteSink(REMOTE_SINK_ID, socket, e2e);
+		const sink = new RemoteSink(REMOTE_SINK_ID, socket, e2e, {
+			log: this.activity,
+			count: sessionId => this.view.getSessionStore().getSession(sessionId)?.messages.length ?? 0,
+		});
 		this.e2e = e2e;
 		this.socket = socket;
 		this.sink = sink;
@@ -282,6 +402,9 @@ export class RemoteService implements vscode.Disposable {
 		this.publicRoomId = publicRoomId;
 		this.hostToken = hostToken;
 		this.reportedUnavailable = false;
+		this.runningTarget = target;
+		this.idlePaused = false;
+		this.clearStartFailure();
 		// A freshly (re)started connection should not be judged idle against activity recorded
 		// hours or days ago (e.g. remote control was off overnight) — see the field's own doc.
 		this.lastHostActivityAt = Date.now();
@@ -298,7 +421,7 @@ export class RemoteService implements vscode.Disposable {
 				return confirmed;
 			},
 		});
-		this.view.setRemoteStatus(true, false);
+		this.pushStatus();
 		socket.connect();
 
 		// Catch up immediately rather than waiting a full SWEEP_INTERVAL_MS — a long-idle
@@ -316,6 +439,9 @@ export class RemoteService implements vscode.Disposable {
 		}
 		this.messageSubscription?.dispose();
 		this.messageSubscription = undefined;
+		// The socket finishes closing a moment later and reports it. Nobody must be listening by then:
+		// that late "disconnected" used to flip Settings back to "on, connecting…" after a switch-off.
+		this.socket?.onStatusChange(() => { /* torn down on purpose */ });
 		if (this.sink) {
 			this.view.detachRemoteSink(this.sink.id);
 			// RemoteSink.dispose() also disposes the RemoteSocket it wraps.
@@ -326,6 +452,8 @@ export class RemoteService implements vscode.Disposable {
 		this.e2e = undefined;
 		this.claims.clear();
 		this.warnedLegacy = false;
+		this.toldOutdated.clear();
+		this.runningTarget = '';
 		this.relayUrl = undefined;
 		this.publicRoomId = undefined;
 		this.hostToken = undefined;
@@ -336,6 +464,8 @@ export class RemoteService implements vscode.Disposable {
 	}
 
 	private stop(): void {
+		this.idlePaused = false;
+		this.clearStartFailure();
 		this.teardownConnection();
 		this.view.setRemoteStatus(false, false);
 	}
@@ -356,9 +486,22 @@ export class RemoteService implements vscode.Disposable {
 	 */
 	private disconnectForIdle(): void {
 		const hours = getIdleDisableHours();
-		console.log(`Stormcoder remote: auto-disconnecting — no local host activity for over ${hours}h.`);
+		console.log(`Stormcoder remote: auto-disconnecting — nothing from the desktop or a phone for over ${hours}h.`);
+		this.idlePaused = true;
 		this.teardownConnection();
 		this.view.setRemoteStatus(true, false, true);
+	}
+
+	/**
+	 * Tells Settings how things are: connected to the relay, and, when this computer hosts it,
+	 * whether a phone can reach it (the tunnel), since the first says nothing about the second.
+	 */
+	private pushStatus(reason?: string): void {
+		const local = this.local;
+		this.view.setRemoteStatus(true, this.socket?.getStatus() === 'connected', false, {
+			...(local ? { ...local.getState(), temporaryAddress: local.quickTunnel } : {}),
+			...(reason ? { reason } : {}),
+		});
 	}
 
 	/**
@@ -375,7 +518,8 @@ export class RemoteService implements vscode.Disposable {
 		// `connected: true`; everything else — including a *displaced* or *unavailable* socket,
 		// which are technically still "enabled" — reports not-connected, since none of them can
 		// currently carry chat traffic.
-		this.view.setRemoteStatus(true, status === 'connected');
+		this.pushStatus(status === 'displaced' ? 'Another Stormcoder window took over remote control for this project. Turn Remote off and on to take it back.'
+			: status === 'unavailable' ? 'This version of Stormcoder cannot open the connection to the relay.' : undefined);
 		if (status === 'connected') {
 			this.sendCatchUp();
 			void this.reconcileDevices();
@@ -383,11 +527,11 @@ export class RemoteService implements vscode.Disposable {
 			if (!this.reportedUnavailable) {
 				this.reportedUnavailable = true;
 				vscode.window.showErrorMessage(
-					'Stormcoder remote control isn\'t available in this VS Code build: no WebSocket implementation was found in the extension host.');
+					'Remote control isn\'t available: this version of Stormcoder has no way to open the connection to the relay. Update Stormcoder and try again.');
 			}
 		} else if (status === 'displaced') {
 			vscode.window.showWarningMessage(
-				'Stormcoder remote control was disconnected: another VS Code window took over this workspace\'s room.');
+				'Remote control was disconnected here: another Stormcoder window took over this project\'s connection.');
 		}
 		// 'connecting' / 'disconnected': nothing to do beyond what the status getter already reports.
 	}
@@ -397,7 +541,7 @@ export class RemoteService implements vscode.Disposable {
 		if (!this.sink) {
 			return;
 		}
-		for (const message of buildCatchUpMessages(this.view.getSessionStore())) {
+		for (const message of buildCatchUpMessages(this.view.getSessionStore(), id => this.view.isQueuePaused(id))) {
 			this.view.postToSink(this.sink.id, message);
 		}
 	}
@@ -445,12 +589,63 @@ export class RemoteService implements vscode.Disposable {
 		if (typeof message !== 'object' || message === null || typeof (message as Record<string, unknown>).type !== 'string') {
 			return;
 		}
-		const typed = message as Record<string, unknown> & { type: string };
+		this.lastPhoneActivityAt = Date.now();
+		// `cid`, `unacked` and `protocol` are between the phone and this service; the rest goes on.
+		const { cid, unacked, protocol, ...rest } = message as Record<string, unknown> & { type: string };
+		const typed = rest as Record<string, unknown> & { type: string };
 		if (!isRemoteAllowed(typed.type)) {
 			this.view.postToSink(sink.id, { type: 'error', message: `"${typed.type}" is not permitted from a remote client.` });
 			return;
 		}
+		if (typed.type === 'ready' || typed.type === 'sync') {
+			this.answerCatchUp(sink, opened.deviceId, typed.type, unacked, protocol);
+		}
+		if (!this.acknowledge(sink, opened.deviceId, typed, asMessageId(cid))) {
+			return;
+		}
 		this.view.dispatchRemoteMessage(typed, sink.id);
+	}
+
+	/**
+	 * What a phone that is catching up needs to know before the chats themselves: which version this
+	 * desktop speaks, which of the messages it is unsure about arrived, and which prompts still wait
+	 * for an answer (a card for any other one is out of date).
+	 */
+	private answerCatchUp(sink: RemoteSink, deviceId: string, type: string, unacked: unknown, protocol: unknown): void {
+		sink.postToDevice(deviceId, {
+			type: 'remoteState',
+			protocol: APP_PROTOCOL_VERSION,
+			prompts: this.view.pendingPromptIds(),
+			...this.received.answer(deviceId, unacked),
+		});
+		const version = typeof protocol === 'number' ? protocol : 1;
+		if (type === 'ready' && version < APP_PROTOCOL_VERSION && !this.toldOutdated.has(deviceId)) {
+			this.toldOutdated.add(deviceId);
+			sink.postToDevice(deviceId, {
+				type: 'info',
+				message: 'This phone is running an older copy of the Stormcoder app than your computer, so it cannot tell you when a message is lost. '
+					+ 'Reload the page (or close the app and open it again). If you installed the Android app, update it.',
+			});
+		}
+	}
+
+	/**
+	 * Confirms a message that carries an id, before acting on it, and answers whether to act: not
+	 * when the same id was already taken. For an approval or answer the confirmation also says whether
+	 * it counted, since the prompt may have been settled elsewhere first.
+	 */
+	private acknowledge(sink: RemoteSink, deviceId: string, message: Record<string, unknown> & { type: string }, id: string | undefined): boolean {
+		if (!id) {
+			return true;
+		}
+		const earlier = this.received.find(deviceId, id);
+		const applied = earlier ? earlier.applied
+			: message.type !== 'promptResponse' || this.view.pendingPromptIds().includes(String(message.promptId ?? ''));
+		if (!earlier) {
+			this.received.add(deviceId, id, applied);
+		}
+		sink.postToDevice(deviceId, { type: 'ack', id, applied });
+		return !earlier;
 	}
 
 	/**
@@ -635,20 +830,24 @@ export class RemoteService implements vscode.Disposable {
 			if (device.revokedAt !== null) {
 				continue;
 			}
-			if (shouldRevokeForTokenAge(device.createdAt, deviceTokenDays, now)) {
-				console.log(`Stormcoder remote: revoking device "${device.name}" (${device.id}) — its token is older than ${deviceTokenDays}d.`);
+			if (shouldRevokeForTokenAge(Math.max(device.createdAt, device.lastSeenAt ?? 0), deviceTokenDays, now)) {
+				console.log(`Stormcoder remote: revoking device "${device.name}" (${device.id}) — it has not connected for over ${deviceTokenDays}d.`);
 				// The next sweep retries whatever this one could not revoke.
 				revokeDevice(socket, device.id).then(() => this.e2e?.remove(device.id), err => console.warn(`Stormcoder remote: could not revoke "${device.name}".`, err));
 			}
 		}
 	}
 
-	/** Disconnects (see {@link disconnectForIdle}) once no local host activity has been seen for over `stormcoder.remote.idleDisableHours`. */
+	/**
+	 * Disconnects (see {@link disconnectForIdle}) once neither the desktop nor a phone has been used for
+	 * over `stormcoder.remote.idleDisableHours`. Never while an agent is working: that is when a
+	 * phone is most likely to be picked up.
+	 */
 	private sweepIdle(): void {
-		if (!this.socket) {
+		if (!this.socket || this.view.getSessionStore().getSessions().some(s => s.streaming)) {
 			return;
 		}
-		if (shouldDisconnectForIdle(this.lastHostActivityAt, getIdleDisableHours(), Date.now())) {
+		if (shouldDisconnectForIdle(Math.max(this.lastHostActivityAt, this.lastPhoneActivityAt), getIdleDisableHours(), Date.now())) {
 			this.disconnectForIdle();
 		}
 	}

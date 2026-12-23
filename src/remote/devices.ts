@@ -67,20 +67,19 @@ export async function fetchDevices(relayUrl: string, publicRoomId: string, hostT
 }
 
 /**
- * Whether a device's token has aged past `deviceTokenDays` and should be revoked by
- * `RemoteService`'s periodic sweep. The boundary is exclusive — a device exactly
+ * Whether a device has gone unused for longer than `deviceTokenDays` and should be revoked by
+ * `RemoteService`'s periodic sweep. `lastUsedAt` is when it last connected, or when it was paired if
+ * it never did: the setting promises a window that use refreshes, so a phone used every day stays. The boundary is exclusive — a device exactly
  * `deviceTokenDays` old is not yet revoked, only one that has gone strictly past it, matching
  * the plan's own `Date.now() - device.createdAt > deviceTokenDays * 86_400_000` phrasing.
  */
-export function shouldRevokeForTokenAge(createdAt: number, deviceTokenDays: number, now: number): boolean {
-	return now - createdAt > deviceTokenDays * 86_400_000;
+export function shouldRevokeForTokenAge(lastUsedAt: number, deviceTokenDays: number, now: number): boolean {
+	return now - lastUsedAt > deviceTokenDays * 86_400_000;
 }
 
 /**
- * Whether the live connection should be auto-disconnected because no *local* host activity
- * (the desktop webview reaching `ChatViewProvider`, never remote traffic — see
- * `RemoteService`'s own doc on why that specific signal is the right one) has been seen for
- * over `idleDisableHours`. Same exclusive-boundary convention as {@link shouldRevokeForTokenAge}.
+ * Whether the live connection should be auto-disconnected because nothing has been
+ * done at the desktop or from a paired phone for over `idleDisableHours`. Same exclusive-boundary convention as {@link shouldRevokeForTokenAge}.
  */
 export function shouldDisconnectForIdle(lastActivityAt: number, idleDisableHours: number, now: number): boolean {
 	return now - lastActivityAt > idleDisableHours * 3_600_000;

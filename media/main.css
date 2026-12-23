@@ -1189,6 +1189,7 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 .remote-status-dot.remote-status-connected { background: var(--positive); }
 .remote-actions { margin: 0; flex-direction: row-reverse; justify-content: flex-end; }
 .remote-pair-hint { font-size: 12.5px; }
+.remote-status-note { margin: 0 2px 8px; }
 .remote-actions .mini-button:not(:disabled) { background: var(--accent-fill); color: var(--accent-ink); } /* taste-skill-ignore: the one primary action */
 .remote-card-mount:empty { display: none; }
 .remote-pairing-card {
