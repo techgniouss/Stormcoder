@@ -341,7 +341,10 @@ const run = async (name, args) => tools.executeTool({ id: '1', name, args }, app
 	assert.ok(!a.includes('--unshare-net'), 'network allowed in workspace mode');
 	assert.ok(a.endsWith('--chdir /w -- /bin/sh -c npm test'));
 	assert.ok(sandboxedSpawn({ ...base, mode: 'workspace-offline', platform: 'linux', exists: () => false, which: n => n }).args.includes('--unshare-net'));
+	const hooked = sandboxedSpawn({ ...base, platform: 'linux', exists: p => present.has(p) || p === '/w/.git/hooks', which: n => n }).args.join(' ');
+	assert.match(hooked, /--bind \/w \/w .*--ro-bind \/w\/\.git\/hooks \/w\/\.git\/hooks/, 'a hook planted from inside would run outside later');
 	const mac = sandboxedSpawn({ ...base, mode: 'workspace-offline', platform: 'darwin', exists: p => present.has(p), which: n => n });
+	assert.match(mac.args[1], /\(deny file-write\* \(subpath "\/w\/\.git\/hooks"\)\)/);
 	assert.strictEqual(mac.file, 'sandbox-exec');
 	assert.match(mac.args[1], /\(deny file-write\*\)[\s\S]*\(subpath "\/w"\)[\s\S]*\(deny network\*\)/);
 	for (const platform of ['linux', 'darwin']) {

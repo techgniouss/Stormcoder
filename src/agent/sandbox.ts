@@ -100,6 +100,11 @@ export function sandboxedSpawn(req: SandboxRequest): SandboxLaunch {
 					args.push('--ro-bind', path, path);
 				}
 			}
+			// Programs git starts by itself, outside the sandbox: a hook left here would run with the user's next commit.
+			const hooks = posix.join(root, '.git', 'hooks');
+			if (exists(hooks)) {
+				args.push('--ro-bind', hooks, hooks);
+			}
 		}
 		args.push('--chdir', req.cwd, '--', shell, '-c', req.command);
 		return { ok: true, file: bwrap, args };
@@ -120,6 +125,7 @@ export function sandboxedSpawn(req: SandboxRequest): SandboxLaunch {
 			...req.writable.flatMap(root => req.protectedNames
 				.filter(n => !n.includes('*') && n !== '.git')
 				.map(n => `(deny file-write* (literal ${quote(posix.join(root, n))}))`)),
+			...req.writable.map(root => `(deny file-write* (subpath ${quote(posix.join(root, '.git', 'hooks'))}))`),
 			...(offline ? ['(deny network*)', '(allow network* (local ip "localhost:*"))'] : []),
 		].join('\n');
 		return { ok: true, file: exec, args: ['-p', profile, shell, '-c', req.command] };
