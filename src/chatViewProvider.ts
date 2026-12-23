@@ -9,7 +9,7 @@ import { AgentA2A, AgentMessageDelivery, AgentOptions, AgentRunner, AgentSession
 import { MEMORY_TYPES, MemoryScope, MemoryStore, appendMemory, buildPromptBlock, buildProposalPrompt, configureMemory, goalOf, memoryEnabled, parseProposals, projectStore, searchTranscripts, userStore } from './memory/projectMemory';
 import { WorkLog } from './agent/workLog';
 import { streamBudgeted } from './agent/budgetedStream';
-import { describeRestore, FileWrite, RunCheckpoint, undoneForModel } from './agent/checkpoint';
+import { behindLink, describeRestore, FileWrite, realFile, RunCheckpoint, undoneForModel } from './agent/checkpoint';
 import { UndoStore } from './agent/undoStore';
 import { CommandTracker } from './agent/workspaceSnapshot';
 import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, compactionThreshold, hasTurnsToCompact, shouldCompact } from './agent/compaction';
@@ -1749,9 +1749,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		if (this.writeDiffs.size > 50) {
 			this.writeDiffs.delete(this.writeDiffs.keys().next().value as string);
 		}
-		this.recentWrites.push({ sessionId, file: write.uri.fsPath, at: Date.now() });
-		this.recentWrites.splice(0, Math.max(0, this.recentWrites.length - 500));
+		this.noteWrite(sessionId, write.uri);
 		this.runRecord(sessionId, runId).checkpoint.record(write);
+	}
+
+	/** Remembers that a chat changed a file itself, so that a command another chat has running is not taken for the cause. */
+	private noteWrite(sessionId: string, uri: vscode.Uri): void {
+		this.recentWrites.push({ sessionId, file: realFile(behindLink(uri).fsPath), at: Date.now() });
+		this.recentWrites.splice(0, Math.max(0, this.recentWrites.length - 500));
+	}
+
+	/** Whether another chat changed `uri` itself since `since`. */
+	private changedByOther(sessionId: string, uri: vscode.Uri, since: number): boolean {
+		const theirs = this.recentWrites.filter(w => w.sessionId !== sessionId && w.at >= since);
+		const file = theirs.length ? realFile(uri.fsPath) : '';
+		return theirs.some(w => w.file === file);
 	}
 
 	/** The undo record of one run, created the first time the run changes something. Asked for only to add to it, so it is saved soon after. */
@@ -1827,10 +1839,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		}
 		return async () => {
 			const found = await tracker.finish(watch);
-			const mine = found.changes.filter(c => {
-				const file = vscode.Uri.joinPath(root, c.path).fsPath;
-				return !this.recentWrites.some(w => w.sessionId !== sessionId && w.file === file && w.at >= watch.startedAt);
-			});
+			const mine = found.changes.filter(c => !this.changedByOther(sessionId, vscode.Uri.joinPath(root, c.path), watch.startedAt));
 			for (const c of mine) {
 				this.runRecord(sessionId, runId).checkpoint.recordCommand({ uri: vscode.Uri.joinPath(root, c.path), path: c.path, before: c.before, after: c.after, mode: c.mode });
 			}
@@ -1862,8 +1871,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		const startedAt = Date.now();
 		const untouched = await checkpoint.untouched();
 		return async () => {
-			const foreign = (uri: vscode.Uri) => this.recentWrites.some(w => w.sessionId !== sessionId && w.file === uri.fsPath && w.at >= startedAt);
-			if (await checkpoint.absorb(untouched, foreign)) {
+			if (await checkpoint.absorb(untouched, uri => this.changedByOther(sessionId, uri, startedAt))) {
 				this.runRecord(sessionId, runId);
 			}
 		};
@@ -2014,7 +2022,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		}
 		let report: Awaited<ReturnType<RunCheckpoint['restore']>>;
 		try {
-			report = await entry.checkpoint.restore();
+			report = await entry.checkpoint.restore(undefined, uri => this.noteWrite(sessionId, uri));
 		} catch (err) {
 			reply(`Undo failed: ${err instanceof Error ? err.message : String(err)}. The changes are still available to undo.`);
 			return;

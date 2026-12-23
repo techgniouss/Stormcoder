@@ -3,11 +3,11 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { promises as fsp, readFileSync } from 'fs';
+import { lstatSync, promises as fsp, readFileSync, realpathSync } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { lineStat } from './diffStat';
-import { fingerprint } from './workspaceSnapshot';
+import { fingerprint, linkFingerprint } from './workspaceSnapshot';
 
 /** One successful `write_file`/`edit_file`: the file, and its text either side of the write. */
 export interface FileWrite {
@@ -101,14 +101,15 @@ export class RunCheckpoint {
 	 * before the run would throw their work away without a word.
 	 */
 	record(write: FileWrite): void {
-		const key = write.uri.toString();
+		const uri = behindLink(write.uri);
+		const key = keyOf(uri);
 		const earlier = this.files.get(key);
 		const before = write.before === undefined ? undefined : write.beforeBytes ?? new TextEncoder().encode(write.before);
 		const was = before && fingerprint(before);
 		const ours = earlier !== undefined && was === earlier.after;
 		const shared = earlier !== undefined && (!ours || earlier.shared);
 		this.files.set(key, {
-			uri: write.uri,
+			uri,
 			path: write.path,
 			before: ours ? earlier.before : was,
 			bytes: ours ? earlier.bytes : before,
@@ -124,7 +125,7 @@ export class RunCheckpoint {
 
 	/** Records what a command did to a file. Which "before" is kept follows {@link record}. */
 	recordCommand(write: CommandWrite): void {
-		const key = write.uri.toString();
+		const key = keyOf(write.uri);
 		const earlier = this.files.get(key);
 		const was = write.before && fingerprint(write.before);
 		const ours = earlier !== undefined && was === earlier.after;
@@ -218,7 +219,7 @@ export class RunCheckpoint {
 		const checkpoint = new RunCheckpoint();
 		for (const f of files) {
 			const uri = vscode.Uri.file(f.file);
-			checkpoint.files.set(uri.toString(), {
+			checkpoint.files.set(keyOf(uri), {
 				uri, path: f.path, before: f.before, after: f.after, byCommand: f.byCommand === true, shared: f.shared === true, mode: f.mode, createdFolder: f.createdFolder,
 				load: f.before === undefined ? undefined : () => load(f.before!),
 			});
@@ -233,26 +234,27 @@ export class RunCheckpoint {
 	 * by the user, or by a later run — and is left alone: restoring it would silently throw that
 	 * work away, which is the one thing an undo must never do. Files the run created go to the
 	 * trash rather than being deleted, so even this step is recoverable.
+	 *
+	 * `touched` is told of each file just before and just after it is written or removed, so that a
+	 * command another chat has running is not taken for the one that changed it.
 	 */
-	async restore(fs: CheckpointFs = vscode.workspace.fs): Promise<RestoreReport> {
+	async restore(fs: CheckpointFs = vscode.workspace.fs, touched: (uri: vscode.Uri) => void = () => undefined): Promise<RestoreReport> {
 		const report = { restored: [] as string[], removed: [] as string[], skipped: [] as string[], failed: [] as string[] };
 		const shared: string[] = [];
-		for (const [key, file] of [...this.files]) {
+		const order = [...this.files.values()].map(f => f.path);
+		// New files first: one may lie in a folder that stands where another file was, or be in the way of a folder.
+		for (const [key, file] of [...this.files].sort(([, a], [, b]) => Number(a.before !== undefined) - Number(b.before !== undefined))) {
 			try {
-				let current: string | undefined;
-				try {
-					current = fingerprint(await fs.readFile(file.uri));
-				} catch (err) {
-					// Only "not there" says something about the file. One another program holds may well be
-					// what the run left, and trying again in a moment works.
-					if (!isMissing(err)) {
-						throw err;
-					}
+				if (file.after === undefined && file.before !== undefined && isFolder(file.uri) && !await clearFolder(file.uri.fsPath)) {
+					throw new Error('a folder of that name is there now, with files in it');
 				}
-				if (current !== file.after) {
+				// Only "not there" says something about the file. One another program holds may well be
+				// what the run left, and trying again in a moment works.
+				if (await readState(fs, file.uri) !== file.after) {
 					report.skipped.push(file.path);
 					continue;
 				}
+				touched(file.uri);
 				if (file.before === undefined) {
 					await fs.delete(file.uri, { useTrash: true });
 					await removeEmptyFolders(file.uri, file.createdFolder);
@@ -265,7 +267,11 @@ export class RunCheckpoint {
 							throw new Error('the saved copy of its earlier text is gone');
 						}
 						if ((file.byCommand || file.shared) && file.after !== undefined) {
-							await fs.delete(file.uri, { useTrash: true });
+							if (isLink(file.uri)) {
+								await fsp.unlink(file.uri.fsPath); // only a link the run made: what it leads to is not touched
+							} else {
+								await fs.delete(file.uri, { useTrash: true });
+							}
 							// Should the write fail (a full disk), trying again has to find the file gone, not "changed".
 							file.after = undefined;
 						}
@@ -279,12 +285,14 @@ export class RunCheckpoint {
 						shared.push(file.path);
 					}
 				}
+				touched(file.uri);
 				// Done with: a second try, after another file failed, must not take this one for changed since.
 				this.files.delete(key);
 			} catch (err) {
 				report.failed.push(`${file.path} (${err instanceof Error ? err.message : String(err)})`);
 			}
 		}
+		report.skipped.sort((a, b) => order.indexOf(a) - order.indexOf(b));
 		return shared.length ? { ...report, shared } : report;
 	}
 }
@@ -313,13 +321,64 @@ interface FileState {
 /** Stands for a file that exists but could not be read. Equal to no fingerprint. */
 const UNREADABLE = 'unreadable';
 
-/** The fingerprint of a file now; undefined when it is not there. */
-async function stateOf(fs: CheckpointFs, uri: vscode.Uri): Promise<string | undefined> {
+/** The fingerprint of a file now, of a link by where it leads; undefined when it is not there. Throws when it cannot be read. */
+async function readState(fs: CheckpointFs, uri: vscode.Uri): Promise<string | undefined> {
 	try {
-		return fingerprint(await fs.readFile(uri));
+		const link = uri.scheme === 'file' ? await fsp.readlink(uri.fsPath).catch(() => undefined) : undefined;
+		return link === undefined ? fingerprint(await fs.readFile(uri)) : linkFingerprint(link);
 	} catch (err) {
-		return isMissing(err) ? undefined : UNREADABLE;
+		if (isMissing(err)) {
+			return undefined;
+		}
+		throw err;
 	}
+}
+
+/** {@link readState}, for a file that may well be unreadable. */
+function stateOf(fs: CheckpointFs, uri: vscode.Uri): Promise<string | undefined> {
+	return readState(fs, uri).catch(() => UNREADABLE);
+}
+
+/** What a write to `uri` really changes: the file a link leads to. Kept as it is when that cannot be told. */
+export function behindLink(uri: vscode.Uri): vscode.Uri {
+	try {
+		return isLink(uri) ? vscode.Uri.file(realpathSync.native(uri.fsPath)) : uri;
+	} catch {
+		return uri;
+	}
+}
+
+/** `file` by its real folder, so that it is one file whichever linked folder it was reached through. */
+export function realFile(file: string): string {
+	try {
+		return path.join(realpathSync.native(path.dirname(file)), path.basename(file));
+	} catch {
+		return file;
+	}
+}
+
+function keyOf(uri: vscode.Uri): string {
+	return uri.scheme === 'file' ? realFile(uri.fsPath) : uri.toString();
+}
+
+function isLink(uri: vscode.Uri): boolean {
+	return uri.scheme === 'file' && lstatSync(uri.fsPath, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+}
+
+function isFolder(uri: vscode.Uri): boolean {
+	return uri.scheme === 'file' && lstatSync(uri.fsPath, { throwIfNoEntry: false })?.isDirectory() === true;
+}
+
+/** Takes a folder away that holds nothing but folders. False, with every file in place, when it holds more. */
+async function clearFolder(dir: string): Promise<boolean> {
+	const entries = await fsp.readdir(dir, { withFileTypes: true });
+	for (const entry of entries) {
+		if (!entry.isDirectory() || !await clearFolder(path.join(dir, entry.name))) {
+			return false;
+		}
+	}
+	await fsp.rmdir(dir);
+	return true;
 }
 
 /** Whether reading failed because there is no such file, as opposed to one that is locked or not ours to read. */

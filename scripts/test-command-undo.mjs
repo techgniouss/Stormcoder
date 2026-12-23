@@ -12,7 +12,7 @@ import Module from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 
-const vscodeStub = { workspace: {}, Uri: {} };
+const vscodeStub = { workspace: {}, Uri: { file: p => uri(p) } };
 const load = Module._load;
 Module._load = function (request, ...rest) {
 	return request === 'vscode' ? vscodeStub : load.apply(this, [request, ...rest]);
@@ -274,6 +274,77 @@ if (process.platform !== 'win32') {
 	assert.deepStrictEqual((await again.restore(full)).failed.length, 1);
 	assert.deepStrictEqual((await again.restore(diskFs)).restored, ['between.txt']);
 	assert.strictEqual(fs.readFileSync(file, 'utf8'), 'old');
+}
+
+// 12. A name that stood for a file and stands for something else after the command.
+{
+	const root = path.join(tmp, 'swapped');
+	put(root, 'a', 'file\n'); put(root, 'b.txt', 'b\n'); put(root, 'd/x', 'X'); put(root, 'd/y', 'Y');
+	const found = await around(root, () => {
+		fs.rmSync(path.join(root, 'a')); put(root, 'a/deep/in.txt', 'in\n');
+		fs.rmSync(path.join(root, 'd'), { recursive: true }); put(root, 'd', 'flat\n');
+	});
+	assert.equal(found.untracked, 0);
+	const { report } = await undo(root, found);
+	assert.deepEqual([report.failed, report.skipped], [[], []]);
+	assert.equal(String(read(root, 'a')), 'file\n', 'the file is back where the folder was');
+	assert.deepEqual([String(read(root, 'd/x')), String(read(root, 'd/y'))], ['X', 'Y']);
+
+	// With something in that folder that is not the run's, nothing of it is touched and the file is named.
+	const again = await around(root, () => { fs.rmSync(path.join(root, 'a')); put(root, 'a/in.txt', 'in\n'); });
+	put(root, 'a/mine.txt', 'mine\n');
+	const second = await undo(root, again);
+	assert.deepEqual(second.report.failed.map(f => f.replace(/ .*/, '')), ['a']);
+	assert.equal(String(read(root, 'a/mine.txt')), 'mine\n');
+	fs.rmSync(path.join(root, 'a'), { recursive: true });
+	put(root, 'a', 'file\n');
+
+	let links = true;
+	try { fs.symlinkSync('b.txt', path.join(root, 'probe')); fs.rmSync(path.join(root, 'probe')); } catch { links = false; }
+	if (links) {
+		const linked = await around(root, () => { fs.rmSync(path.join(root, 'a')); fs.symlinkSync('b.txt', path.join(root, 'a')); });
+		assert.deepEqual((await undo(root, linked)).report.restored, ['a']);
+		assert.ok(fs.lstatSync(path.join(root, 'a')).isFile(), 'a file again, not the link to another one');
+		assert.deepEqual([String(read(root, 'a')), String(read(root, 'b.txt'))], ['file\n', 'b\n']);
+
+		// Edited through a link, then changed under its real name by a command: one file, with one text to go back to.
+		fs.symlinkSync('b.txt', path.join(root, 'link.txt'));
+		const cp = new RunCheckpoint();
+		fs.writeFileSync(path.join(root, 'link.txt'), 'b1\n');
+		cp.record({ uri: uri(path.join(root, 'link.txt')), path: 'link.txt', before: 'b\n', after: 'b1\n' });
+		const mine = await cp.untouched(diskFs);
+		const appended = await around(root, () => fs.appendFileSync(path.join(root, 'link.txt'), 'two'));
+		for (const c of appended.changes) { cp.recordCommand({ uri: uri(path.join(root, c.path)), path: c.path, before: c.before, after: c.after, mode: c.mode }); }
+		await cp.absorb(mine, undefined, diskFs);
+		assert.equal((await cp.restore(diskFs)).restored.length, 1);
+		assert.equal(fs.readlinkSync(path.join(root, 'link.txt')), 'b.txt', 'the link is still one');
+		assert.equal(String(read(root, 'b.txt')), 'b\n');
+
+		// The user put a link where the run had written a file: it is theirs, and so is what it leads to.
+		const own = new RunCheckpoint();
+		put(root, 'a', 'run\n');
+		own.record({ uri: uri(path.join(root, 'a')), path: 'a', before: 'file\n', after: 'run\n' });
+		fs.renameSync(path.join(root, 'a'), path.join(root, 'moved')); fs.symlinkSync('moved', path.join(root, 'a'));
+		assert.deepEqual((await own.restore(diskFs)).skipped, ['a']);
+		assert.equal(String(read(root, 'moved')), 'run\n');
+	}
+}
+
+// 13. Moved and edited by one command: it goes, and the first one comes back.
+{
+	const root = path.join(tmp, 'moved');
+	put(root, 'c.txt', 'C'); put(root, '.gitignore', 'old.log\n'); put(root, 'old.log', 'theirs');
+	await new Promise(r => setTimeout(r, 120));
+	const found = await around(root, () => {
+		fs.appendFileSync(path.join(root, 'c.txt'), 'zz');
+		fs.mkdirSync(path.join(root, 'd')); fs.renameSync(path.join(root, 'c.txt'), path.join(root, 'd/c.txt'));
+		fs.writeFileSync(path.join(root, '.gitignore'), '');
+	});
+	assert.match(found.note, /ignored or private before \(old\.log\)/, 'what is left alone is named');
+	const { report } = await undo(root, found);
+	assert.deepEqual(report.removed, ['d/c.txt']);
+	assert.equal(String(read(root, 'c.txt')), 'C');
+	assert.equal(String(read(root, 'old.log')), 'theirs', 'a file that only became visible stays');
 }
 
 // 7. A folder is only watched where git exists, and the store goes when the app does.
