@@ -1142,7 +1142,7 @@
 		}
 
 		const acts = el('div', 'ch-actions');
-		const info = busy ? busyText() : stagedCount ? `${stagedCount} staged` : !st.unpushed.length ? '0 staged' : st.upstream ? `${st.ahead || st.unpushed.length} ahead of ${st.upstream}` : commitCount(st.unpushed.length) + (noRemote() ? ', no remote to publish to' : ' not published');
+		const info = busy ? busyText() : stagedCount ? `${stagedCount} staged` : !st.unpushed.length ? '0 staged' : st.upstream ? `${st.ahead || st.unpushed.length} ahead of ${st.upstream}` : commitCount(st.unpushed.length) + (noRemote() ? ', no remote set up' : ' not published');
 		const infoEl = el('span', 'ch-info', info);
 		if (busy) { infoEl.setAttribute('role', 'status'); }
 		acts.append(infoEl);
@@ -1164,8 +1164,9 @@
 		commitBtn.disabled = !canCommit();
 		if ((st.files.length || st.merging) && (!st.operation || st.merging)) { acts.append(commitBtn); }
 		if (!st.operation) {
-			if (noRemote()) { /* nowhere to publish to: the line on the left says so */ } else if ((!st.upstream || st.tracksOther) && st.branch) {
-				acts.append(button('Publish branch', stagedCount ? '' : 'btn-primary', () => askPush(), !!busy));
+			if ((!st.upstream || st.tracksOther) && st.branch) {
+				// Without a remote it only leads to git's explanation, so it is not the suggested step.
+				acts.append(button('Publish branch', stagedCount || noRemote() ? '' : 'btn-primary', () => askPush(), !!busy));
 			} else if (st.unpushed.length) {
 				acts.append(button(`Push ${st.unpushed.length}`, stagedCount ? '' : 'btn-primary', () => askPush(), !!busy));
 			}
