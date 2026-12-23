@@ -661,7 +661,7 @@ async function remoteEnable(remoteService: RemoteService, quiet = false): Promis
 	}
 	await vscode.workspace.getConfiguration('stormcoder').update('remote.enabled', true, vscode.ConfigurationTarget.Global);
 	vscode.window.showInformationMessage(
-		'Stormcoder remote control is enabled. Open ⚙ Providers & settings → Remote control to pair a device.');
+		'Stormcoder remote control is enabled. Open Settings, Remote control to pair a device.');
 }
 
 /**
@@ -799,7 +799,7 @@ async function remoteDeployRelay(context: vscode.ExtensionContext, registry: Pro
 			: !cloudflareToken ? 'API token' : 'Account ID';
 		const action = await vscode.window.showWarningMessage(
 			`Deploying your own relay needs a Cloudflare ${missing} first — add ${missing === 'API token and Account ID' ? 'both' : 'it'} `
-			+ 'under ⚙ Providers & settings → Providers → Cloudflare, then retry this command.',
+			+ 'under Settings, Providers, Cloudflare, then retry this command.',
 			'Open Settings');
 		if (action) {
 			await vscode.commands.executeCommand('stormcoder.openSettings');
@@ -840,7 +840,7 @@ async function remoteDeployRelay(context: vscode.ExtensionContext, registry: Pro
 		}
 		channel.appendLine(`\n[FAILED at step: ${result.step ?? 'unknown'}]`);
 		const stepHint = result.step === 'install' ? 'npm install failed — check your network connection and retry.'
-			: result.step === 'secret' ? 'Check that the Cloudflare API token under ⚙ Providers & settings → Providers → Cloudflare has "Edit Cloudflare Workers" permission, then retry.'
+			: result.step === 'secret' ? 'Check that the Cloudflare API token under Settings, Providers, Cloudflare has "Edit Cloudflare Workers" permission, then retry.'
 			: 'wrangler deploy failed, or its output did not contain a *.workers.dev URL — see the output for the real reason.';
 		const action = await vscode.window.showErrorMessage(`Relay deploy failed. ${stepHint}`, 'Show Output');
 		if (action) {

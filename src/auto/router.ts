@@ -449,7 +449,7 @@ export class RoleRouter {
 		if (provider.info.requiresApiKey && !await this.credentials(providerId, memo)) {
 			return {
 				role, roleLabel, providerId, providerLabel, model, source, ready: false,
-				problem: `No API key for ${providerLabel}. Add a key or sign in (⚙ Providers) to use it for ${roleLabel.toLowerCase()}.`,
+				problem: `No API key for ${providerLabel}. Add a key or sign in under Settings, Providers to use it for ${roleLabel.toLowerCase()}.`,
 			};
 		}
 		return { role, roleLabel, providerId, providerLabel, model, source, ready: true };
@@ -469,7 +469,7 @@ export class RoleRouter {
 			model: '',
 			source: 'inferred',
 			ready: false,
-			problem: `No configured provider can serve ${ROLE_LABELS[role].toLowerCase()}${requirement}. Add an API key (⚙ Providers) or pin a model in settings.`,
+			problem: `No configured provider can serve ${ROLE_LABELS[role].toLowerCase()}${requirement}. Add an API key under Settings, Providers, or pin a model under Auto routing.`,
 		};
 	}
 }

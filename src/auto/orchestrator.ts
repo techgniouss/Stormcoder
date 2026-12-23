@@ -951,7 +951,7 @@ export function describePinnedModelError(a: RoleAssignment, err: unknown): Error
 	const detail = err instanceof Error ? err.message : String(err);
 	return new Error(
 		`The model pinned for ${a.roleLabel.toLowerCase()} — ${a.providerLabel} "${a.model}" — was rejected by the provider. ` +
-		`Check that this model belongs to ${a.providerLabel} (⚙ Providers → Auto routing), or set the role back to Auto-select. ${detail}`,
+		`Check that this model belongs to ${a.providerLabel} (Settings, Auto routing), or set the role back to Auto-select. ${detail}`,
 	);
 }
 
