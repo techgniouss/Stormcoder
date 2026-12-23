@@ -6,11 +6,12 @@
 import {
 	AgentRequest, AgentStep, ApiFetchOptions, ChatMessage, ChatProvider, ChatRequest, COMPLETION_FETCH_OPTS,
 	FimRequest, FinishReason, ModelEntry, ProviderInfo, RetryInfo, STREAM_FETCH_OPTS, StreamChatResult, ToolCall,
-	apiFetch, describeHttpError, modelSupportsFim, normalizeFinishReason, readSSE, retryNotice,
+	MAX_REPLAYED_REASONING, apiFetch, describeHttpError, modelSupportsFim, normalizeFinishReason, readSSE, retryNotice,
 } from './types';
 import { normalizeToolCallId, parseToolArgs } from './toolCalls';
 import { RateLimitSnapshot, RateLimitTracker } from './rateLimits';
 import { CLOSE_MARK, OPEN_MARK } from '../persona/thinking';
+import { sliceText } from '../textSlice';
 import { reportUsage, TokenUsage, usageFromOpenAI } from '../usage/usageLog';
 
 /**
@@ -184,9 +185,14 @@ export abstract class OpenAICompatibleProvider implements ChatProvider {
 	 * Models that refused a step because an earlier tool-calling turn came back without its
 	 * reasoning. From then on theirs is replayed. Learned rather than listed: which gateway asks
 	 * for it is not predictable from the name, and sending it to one that does not costs tokens or
-	 * a refusal of its own.
+	 * a refusal of its own. By address as well as by model: two custom endpoints can serve the same one.
 	 */
 	private readonly wantsReasoning = new Set<string>();
+
+	/** Whether `model` is now sent its earlier reasoning, at any address. */
+	replaysReasoning(model: string): boolean {
+		return [...this.wantsReasoning].some(key => key.endsWith(`|${model}`));
+	}
 
 	/**
 	 * Fields a replayed tool call carries beyond the standard ones. Google's endpoint overrides
@@ -363,7 +369,7 @@ export abstract class OpenAICompatibleProvider implements ChatProvider {
 				model: request.model,
 				messages: serializeMessages(request.messages, mode, this.wantsCacheBreakpoints(request.model), id => this.toolCallId(id, request.model), {
 					extras: call => this.toolCallExtras(call, request.model),
-					reasoning: this.wantsReasoning.has(request.model),
+					reasoning: this.wantsReasoning.has(reasoningKey(request)),
 				}),
 				[this.tokenLimitField(request.model)]: request.maxTokens,
 				stream: true,
@@ -456,7 +462,7 @@ export abstract class OpenAICompatibleProvider implements ChatProvider {
 				model: request.model,
 				messages: serializeMessages(request.messages, mode, this.wantsCacheBreakpoints(request.model), id => this.toolCallId(id, request.model), {
 					extras: call => this.toolCallExtras(call, request.model),
-					reasoning: this.wantsReasoning.has(request.model),
+					reasoning: this.wantsReasoning.has(reasoningKey(request)),
 				}),
 				[this.tokenLimitField(request.model)]: request.maxTokens,
 				tools: request.tools.map(t => ({
@@ -473,9 +479,12 @@ export abstract class OpenAICompatibleProvider implements ChatProvider {
 		);
 		let response = await send();
 		// The one refusal of this kind that has a remedy: the reasoning was kept for exactly this.
-		if (response.status === 400 && !this.wantsReasoning.has(request.model)
-			&& /reasoning_content/i.test(await response.clone().text().catch(() => ''))) {
-			this.wantsReasoning.add(request.model);
+		// The other way round too: a server that was updated, or one that wants it from some models only.
+		if (response.status === 400 && /reasoning_content/i.test(await response.clone().text().catch(() => ''))) {
+			const key = reasoningKey(request);
+			if (!this.wantsReasoning.delete(key)) {
+				this.wantsReasoning.add(key);
+			}
 			await response.body?.cancel().catch(() => { /* already closed */ });
 			response = await send();
 		}
@@ -599,10 +608,28 @@ function throwStreamError(label: string, json: unknown): void {
 		// The code is the only thing that says whether trying again can help: "Provider returned error"
 		// is a 502 one time and a refusal the next. Written the way an HTTP failure is, so the same
 		// rules apply to both.
-		const code = (error as { code?: unknown } | undefined)?.code ?? (payload as { code?: unknown }).code;
-		const status = /^[45]\d\d$/.test(String(code)) ? ` (HTTP ${String(code)})` : '';
-		throw new Error(`${label}: ${message || 'the provider reported an error mid-stream.'}${message?.includes(String(code)) ? '' : status}`);
+		const status = streamErrorStatus(error, payload);
+		const text = message || 'the provider reported an error mid-stream.';
+		// Only the full form counts as already said: a bare "429" in the text is not what the rules read.
+		throw new Error(`${label}: ${text}${status === undefined || text.includes(`HTTP ${status}`) ? '' : ` (HTTP ${status})`}`);
 	}
+}
+
+/** The HTTP status an in-band error stands for: its `code` or `status`, or the one its `type` names. */
+function streamErrorStatus(error: unknown, payload: unknown): string | undefined {
+	const fields = [error, payload].flatMap(o => o && typeof o === 'object'
+		? [(o as { code?: unknown }).code, (o as { status?: unknown }).status] : []);
+	const stated = fields.map(String).find(v => /^[45]\d\d$/.test(v));
+	if (stated) {
+		return stated;
+	}
+	const named = [...fields, (error as { type?: unknown } | undefined)?.type].map(String);
+	return named.includes('server_error') || named.includes('internal_server_error') ? '500' : undefined;
+}
+
+/** What {@link OpenAICompatibleProvider} remembers a backend's wish for reasoning by. */
+function reasoningKey(request: { readonly baseUrl: string; readonly model: string }): string {
+	return `${request.baseUrl}|${request.model}`;
 }
 
 /**
@@ -641,9 +668,6 @@ interface Replay {
 	/** Include {@link ChatMessage.reasoning} as `reasoning_content`. */
 	readonly reasoning?: boolean;
 }
-
-/** Most reasoning replayed per turn: its presence is what is checked, and it is paid for on every step. */
-const MAX_REPLAYED_REASONING = 4_000;
 
 /** Serializes the conversation into the OpenAI Chat Completions wire format. */
 function serializeMessages(
@@ -713,7 +737,7 @@ function serializeMessage(
 		return {
 			role: 'assistant',
 			content: contentWithToolCalls ? (m.content || null) : null,
-			...(replay.reasoning ? { reasoning_content: (m.reasoning ?? '').slice(0, MAX_REPLAYED_REASONING) || '(not recorded)' } : {}),
+			...(replay.reasoning ? { reasoning_content: sliceText(m.reasoning ?? '', 0, MAX_REPLAYED_REASONING) || '(not recorded)' } : {}),
 			tool_calls: m.toolCalls.map(tc => ({
 				id: toolCallId(tc.id),
 				type: 'function',

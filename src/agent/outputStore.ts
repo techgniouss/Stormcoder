@@ -13,6 +13,8 @@
  * not outlive the run and no path outside the workspace has to be readable.
  */
 
+import { sliceText } from '../textSlice';
+
 /** Most characters kept of one output; the oldest part goes first, since errors land at the end. */
 export const MAX_KEPT_OUTPUT = 4_000_000;
 /** Most characters kept across a run; the oldest outputs go first. */
@@ -45,7 +47,7 @@ export class OutputStore {
 
 	/** Keeps `text` and returns its id. */
 	save(text: string): string {
-		const body = text.length > MAX_KEPT_OUTPUT ? text.slice(-MAX_KEPT_OUTPUT) : text;
+		const body = text.length > MAX_KEPT_OUTPUT ? sliceText(text, -MAX_KEPT_OUTPUT) : text;
 		const id = `out${this.next++}`;
 		this.kept.set(id, body);
 		this.total += body.length;
@@ -59,10 +61,10 @@ export class OutputStore {
 		return id;
 	}
 
-	/** The id for the result of one tool call, saving it the first time it is asked for. */
+	/** The id for the result of one tool call, saving it the first time it is asked for, or when it was dropped since. */
 	forCall(callId: string, text: string): string {
 		const known = this.byCall.get(callId);
-		if (known !== undefined) {
+		if (known !== undefined && this.kept.has(known)) {
 			return known;
 		}
 		const id = this.save(text);
@@ -85,12 +87,23 @@ export class OutputStore {
 				isError: true,
 			};
 		}
-		const lines = text.split('\n').flatMap(splitLongLine);
+		const lines: string[] = [];
+		/** Lines that are only a piece: the next one goes on where it stops. */
+		const goesOn = new Set<number>();
+		for (const line of text.split('\n')) {
+			const pieces = splitLongLine(line);
+			for (let i = 0; i < pieces.length - 1; i++) {
+				goesOn.add(lines.length + i);
+			}
+			for (const piece of pieces) {
+				lines.push(piece);
+			}
+		}
 		const max = Math.max(400, q.maxChars && q.maxChars > 0 ? q.maxChars : DEFAULT_PAGE_CHARS);
 		const first = Math.max(1, Math.floor(q.offset ?? 1));
 		const limit = q.limit !== undefined && q.limit > 0 ? Math.floor(q.limit) : lines.length;
 		return q.query?.trim()
-			? { result: search(id, lines, q.query.trim(), first, limit, max), isError: false }
+			? { result: search(id, lines, goesOn, q.query.trim(), first, limit, max), isError: false }
 			: page(id, lines, first, limit, max);
 	}
 }
@@ -100,8 +113,10 @@ function splitLongLine(line: string): string[] {
 		return [line];
 	}
 	const parts: string[] = [];
-	for (let at = 0; at < line.length; at += MAX_LINE_CHARS) {
-		parts.push(line.slice(at, at + MAX_LINE_CHARS));
+	for (let at = 0; at < line.length;) {
+		const part = sliceText(line, at, at + MAX_LINE_CHARS);
+		parts.push(part);
+		at += part.length;
 	}
 	return parts;
 }
@@ -118,7 +133,7 @@ function page(id: string, lines: string[], first: number, limit: number, max: nu
 		if (used + line.length + 1 > max && shown.length) {
 			break;
 		}
-		shown.push(line.length > max ? line.slice(0, max) : line);
+		shown.push(line.length > max ? `${sliceText(line, 0, max)} [… ${line.length - max} more characters; search with "query" to see them …]` : line);
 		used += line.length + 1;
 		at++;
 	}
@@ -126,11 +141,25 @@ function page(id: string, lines: string[], first: number, limit: number, max: nu
 	return { result: `[${id}: lines ${first}-${at} of ${lines.length}.${more}]\n${shown.join('\n')}`, isError: false };
 }
 
-function search(id: string, lines: string[], query: string, first: number, limit: number, max: number): string {
+/** The part of `line` around its first match, when the whole of it does not fit. */
+function aroundMatch(line: string, needle: string, max: number): string {
+	if (line.length <= max) {
+		return line;
+	}
+	// Not found means that it runs on into the next piece, so it starts at the end of this one.
+	const found = line.toLowerCase().indexOf(needle);
+	const at = found < 0 ? line.length : found;
+	const from = Math.min(Math.max(0, at - Math.floor((max - needle.length) / 2)), line.length - max);
+	return `${from > 0 ? '…' : ''}${sliceText(line, from, from + max)}${from + max < line.length ? '…' : ''}`;
+}
+
+function search(id: string, lines: string[], goesOn: ReadonlySet<number>, query: string, first: number, limit: number, max: number): string {
 	const needle = query.toLowerCase();
 	const hits: number[] = [];
 	for (let i = first - 1; i < lines.length; i++) {
-		if (lines[i].toLowerCase().includes(needle)) {
+		// A match may lie across the cut between two pieces of one long line.
+		const rest = goesOn.has(i) ? lines[i + 1].slice(0, needle.length - 1) : '';
+		if ((lines[i] + rest).toLowerCase().includes(needle)) {
 			hits.push(i);
 		}
 	}
@@ -154,9 +183,15 @@ function search(id: string, lines: string[], query: string, first: number, limit
 		for (let i = from; i <= to; i++) {
 			block.push(`${i + 1}: ${lines[i]}`);
 		}
-		const size = block.reduce((n, l) => n + l.length + 1, 0);
-		if (used + size > max && out.length) {
-			break;
+		let size = block.reduce((n, l) => n + l.length + 1, 0);
+		if (used + size > max) {
+			if (out.length) {
+				break;
+			}
+			// The first match always fits: without what is around it, and cut to the part that matched.
+			const label = `${hit + 1}: `;
+			block.splice(0, block.length, label + aroundMatch(lines[hit], needle, max - label.length - 2));
+			size = block[0].length + 1;
 		}
 		out.push(...block);
 		used += size;
@@ -164,5 +199,5 @@ function search(id: string, lines: string[], query: string, first: number, limit
 		count++;
 	}
 	const next = count < hits.length ? ` Showing ${count}; continue with offset ${hits[count] + 1}.` : '';
-	return `[${id}: ${hits.length} matching line(s) for "${query}".${next}]\n${out.join('\n').slice(0, Math.max(max, 400))}`;
+	return `[${id}: ${hits.length} matching line(s) for "${query}".${next}]\n${out.join('\n')}`;
 }

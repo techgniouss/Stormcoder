@@ -3,7 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { ChatMessage, ToolCall, ToolSpec } from '../providers/types';
+import { ChatMessage, MAX_REPLAYED_REASONING, ToolCall, ToolSpec } from '../providers/types';
+import { sliceText } from '../textSlice';
 
 /**
  * Conversation-window management. A long agent run accumulates every file it read and
@@ -52,9 +53,16 @@ export function stepStart(messages: readonly ChatMessage[], index: number): numb
 /**
  * Shortens one old tool result to its head plus {@link TRIM_MARKER}. Idempotent: a result that
  * already carries the marker is returned as is, never trimmed again with a second marker.
+ *
+ * `outputId` names where the whole text is kept. Without it a trimmed build log can only be had
+ * back by running the build again.
  */
-function shortenToolContent(content: string): string {
-	return content.endsWith(TRIM_MARKER) ? content : `${content.slice(0, 200)}\n\n${TRIM_MARKER}`;
+function shortenToolContent(content: string, outputId?: string): string {
+	if (content.endsWith(TRIM_MARKER)) {
+		return content;
+	}
+	const where = outputId ? `[read_output {id:"${outputId}"} has all of it]\n` : '';
+	return `${sliceText(content, 0, 200)}\n\n${where}${TRIM_MARKER}`;
 }
 
 /** Leads the turn that carries attached files/selection ahead of the conversation. */
@@ -92,16 +100,20 @@ export function estimateTokens(text: string): number {
 	return Math.ceil(text.length / 4);
 }
 
+/** The most a provider charges for one picture, whatever its size: larger ones are scaled down first. */
+const MAX_IMAGE_TOKENS = 1_600;
+
 /** Estimated token cost of one message, including its per-message overhead. */
 function estimateMessageTokens(m: ChatMessage): number {
 	let total = estimateTokens(m.content) + 4;
 	for (const call of m.toolCalls ?? []) {
 		total += estimateTokens(call.name) + estimateTokens(JSON.stringify(call.args)) + 4;
 	}
-	// A base64 image is bulky on the wire; count it so a chat full of screenshots
-	// doesn't sail past the budget undetected.
+	// Counted, so a chat full of screenshots does not sail past the budget undetected, but at
+	// what a provider charges for one. By its encoded length a single pasted screenshot was
+	// larger than most windows, and every tool result in the run was trimmed to make room for it.
 	for (const img of m.images ?? []) {
-		total += img.estimatedTokens ?? estimateTokens(img.data);
+		total += img.estimatedTokens ?? Math.min(estimateTokens(img.data), MAX_IMAGE_TOKENS);
 	}
 	return total;
 }
@@ -214,8 +226,7 @@ export interface RequestFloor {
  * Edit mode must see and hand back the entire file, so cutting it would return the file with
  * its tail missing. Sending any of these anyway only buys a provider refusal.
  *
- * Text only: the estimator counts an image's base64 length, which overstates what providers
- * bill for it by orders of magnitude — judged that way, any screenshot would be refused.
+ * Text only: what providers bill for a picture is a guess, and a guess is no reason to refuse one.
  */
 export function unfittableRequest(req: RequestFloor): string | undefined {
 	if (req.budget <= 0) {
@@ -259,7 +270,21 @@ export function capToolOutput(text: string, maxChars: number, outputId?: () => s
 	const omitted = text.length - head - tail;
 	const id = outputId?.();
 	const how = id ? `read them with read_output {id:"${id}"}, or search them with its "query"` : 'narrow the call (a glob, a path, a smaller range) to see them';
-	return `${text.slice(0, head)}\n\n[… ${omitted} characters omitted to fit this model's request budget — ${how} …]\n\n${text.slice(text.length - tail)}`;
+	return `${sliceText(text, 0, head)}\n\n[… ${omitted} characters omitted to fit this model's request budget — ${how} …]\n\n${sliceText(text, text.length - tail)}`;
+}
+
+/**
+ * Estimated tokens of the reasoning replayed with earlier tool calls. Apart from
+ * {@link estimateMessagesTokens} because only some backends are sent it.
+ */
+export function replayedReasoningTokens(messages: ChatMessage[]): number {
+	let total = 0;
+	for (const m of messages) {
+		if (m.toolCalls?.length) {
+			total += Math.ceil(Math.min(m.reasoning?.length ?? 0, MAX_REPLAYED_REASONING) / 4);
+		}
+	}
+	return total;
 }
 
 /** Estimated token cost of a whole conversation, including per-message overhead. */
@@ -283,13 +308,17 @@ export function estimateMessagesTokens(messages: ChatMessage[]): number {
  * `pin` is a turn that is never dropped: the request the run is working on, which in a chat
  * with earlier turns is not the first user turn this function protects by itself.
  *
+ * `keepOutput` keeps the full text of a result that should not simply be asked for again (a
+ * command, a sub-agent's report) and returns the id it can be read back by.
+ *
  * Returns the original array unchanged when it already fits, so the common case is free.
  */
-export function trimMessages(messages: ChatMessage[], budget: number, pin?: ChatMessage): ChatMessage[] {
+export function trimMessages(messages: ChatMessage[], budget: number, pin?: ChatMessage, keepOutput?: KeepOutput): ChatMessage[] {
 	if (budget <= 0 || estimateMessagesTokens(messages) <= budget) {
 		return messages;
 	}
 	const trimmed = [...messages];
+	const shorten = outputShortener(messages, keepOutput);
 	// Never touch the system prompt or the first user turn: they carry the task itself.
 	const firstUser = trimmed.findIndex(m => m.role === 'user');
 	const start = Math.max(firstUser + 1, trimmed.findIndex(m => m.role !== 'system'));
@@ -319,7 +348,7 @@ export function trimMessages(messages: ChatMessage[], budget: number, pin?: Chat
 		}
 		const before = estimateMessageTokens(trimmed[i]);
 		// Keep the head: the start of a file or command output usually identifies it.
-		trimmed[i] = { ...trimmed[i], content: shortenToolContent(trimmed[i].content) };
+		trimmed[i] = { ...trimmed[i], content: shorten(trimmed[i]) };
 		total += estimateMessageTokens(trimmed[i]) - before;
 	}
 
@@ -386,7 +415,7 @@ export function trimMessages(messages: ChatMessage[], budget: number, pin?: Chat
 				continue;
 			}
 			const before = estimateMessageTokens(trimmed[i]);
-			trimmed[i] = { ...trimmed[i], content: shortenToolContent(trimmed[i].content) };
+			trimmed[i] = { ...trimmed[i], content: shorten(trimmed[i]) };
 			total += estimateMessageTokens(trimmed[i]) - before;
 		}
 	}
@@ -406,7 +435,7 @@ export function trimMessages(messages: ChatMessage[], budget: number, pin?: Chat
 				continue;
 			}
 			const before = estimateMessageTokens(m);
-			trimmed[i] = { ...m, content: `${m.content.slice(0, keep)}\n\n${CONTEXT_CUT_MARKER}` };
+			trimmed[i] = { ...m, content: `${sliceText(m.content, 0, keep)}\n\n${CONTEXT_CUT_MARKER}` };
 			total += estimateMessageTokens(trimmed[i]) - before;
 		}
 	}
@@ -414,6 +443,26 @@ export function trimMessages(messages: ChatMessage[], budget: number, pin?: Chat
 	// survive the trim (e.g. it fell just inside the protected recent tail). An orphaned
 	// tool message makes providers reject the whole request with HTTP 400.
 	return dropOrphanToolResults(trimmed);
+}
+
+/** Keeps the full text of `call`'s result and returns its id, or undefined where asking again is fine. */
+export type KeepOutput = (call: ToolCall, text: string) => string | undefined;
+
+/** {@link shortenToolContent} for a turn of `messages`, naming where the whole text is kept. */
+function outputShortener(messages: ChatMessage[], keepOutput?: KeepOutput): (m: ChatMessage) => string {
+	if (!keepOutput) {
+		return m => shortenToolContent(m.content);
+	}
+	const callOf = new Map<string, ToolCall>();
+	for (const m of messages) {
+		for (const call of m.toolCalls ?? []) {
+			callOf.set(call.id, call);
+		}
+	}
+	return m => {
+		const call = toolCallFor(m, callOf);
+		return shortenToolContent(m.content, call && keepOutput(call, m.content));
+	};
 }
 
 /** Left where a tool result was elided because later output replaced it outright. */
@@ -531,13 +580,13 @@ export function pruneToolOutput(messages: ChatMessage[], options: PruneOptions):
 			}
 			changed = true;
 			const id = options.keepOutput?.(call.id, m.content);
-			return { ...m, content: `${m.content.slice(0, DECAY_HEAD_CHARS)}\n\n${agedMarker(id)}\n\n${m.content.slice(-DECAY_TAIL_CHARS)}` };
+			return { ...m, content: `${sliceText(m.content, 0, DECAY_HEAD_CHARS)}\n\n${agedMarker(id)}\n\n${sliceText(m.content, -DECAY_TAIL_CHARS)}` };
 		}
 		changed = true;
 		// The head is kept for the same reason trimming keeps it: the first line of a file
 		// dump or a command's output is usually what identifies it, and a model that can see
 		// *what* was elided asks for the right thing back.
-		return { ...m, content: `${m.content.slice(0, 200)}\n\n${marker}` };
+		return { ...m, content: `${sliceText(m.content, 0, 200)}\n\n${marker}` };
 	});
 	return changed ? out : messages;
 }

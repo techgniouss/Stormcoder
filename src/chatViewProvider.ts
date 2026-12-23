@@ -4284,23 +4284,24 @@ ${context.content}` }
 		};
 		const trimBudget = this.configuredContextTokens(model, params.maxTokens, providerId);
 		if (!canCompact(assembled, 2)) {
-			say('Not enough conversation to compact yet.');
+			say('This conversation is already short, so there is nothing to compact yet.');
 			return;
 		}
 		say('Compacting this conversation…');
 		const res = await compactMessages(assembled, async (toSummarize, maxTokens) => {
 			let text = '';
+			let truncated = false;
 			await withProviderResilience(this.registry, providerId, model, async apiKey => {
 				text = '';
-				await provider.streamChat({ ...params, apiKey, messages: toSummarize, maxTokens, onToken: delta => { text += delta; } });
+				truncated = (await provider.streamChat({ ...params, apiKey, messages: toSummarize, maxTokens, onToken: delta => { text += delta; } }))?.truncated === true;
 			});
-			return stripThinking(text);
+			return { text: stripThinking(text), truncated };
 		}, 2, Math.max(1_000, trimBudget - SUMMARY_MAX_TOKENS));
 		if (!res) {
 			say('Could not compact the conversation (the summarizer failed). Nothing was changed.');
 			return;
 		}
-		const summary = res.messages.find(m => m.content.startsWith(COMPACT_MARKER))?.content ?? '';
+		const summary = res.summary.content;
 		this.sessionStore.applyCompaction(sessionId, summary, res.replaced);
 		this.persistSessionState();
 		this.bus.postTo(origin, { type: 'compacted', sessionId, summary, replaced: res.replaced });
@@ -5271,17 +5272,18 @@ ${context.content}` }
 		// Same provider-derived trigger the agent loop uses: compacting early pays only where
 		// a long prompt is expensive, and on a caching backend it throws the cache away.
 		const trigger = provider.info.cachesPrompts ? CACHED_COMPACT_TRIGGER : COMPACT_TRIGGER;
-		if (!shouldCompact(messages, this.windowFor(provider.info.id, params.model), trimBudget, trigger)) {
+		if (!shouldCompact(messages, this.windowFor(provider.info.id, params.model), trimBudget, trigger) || !canCompact(messages, keepHead)) {
 			return original;
 		}
 		const res = await compactMessages(messages, async (toSummarize, maxTokens) => {
 			let text = '';
+			let truncated = false;
 			// Best-effort: compactMessages swallows a thrown summarizer failure and degrades
 			// to the lossy trim, so a rotated key here is a pure win with no new failure mode
 			// to guard — the surrounding try/catch already existed.
 			await withProviderResilience(this.registry, provider.info.id, params.model, async apiKey => {
 				text = '';
-				await provider.streamChat({
+				truncated = (await provider.streamChat({
 					messages: toSummarize,
 					model: params.model,
 					apiKey,
@@ -5289,9 +5291,9 @@ ${context.content}` }
 					maxTokens,
 					signal: params.signal,
 					onToken: delta => { text += delta; },
-				});
+				}))?.truncated === true;
 			});
-			return stripThinking(text);
+			return { text: stripThinking(text), truncated };
 			// Bounded by the same budget the conversation itself is trimmed to, less the
 			// summary. Unbounded, this was the largest request the chat ever sent — and the
 			// one most likely to be refused, on the providers that most need compacting.
@@ -5299,15 +5301,17 @@ ${context.content}` }
 		if (!res) {
 			return original;
 		}
-		const summaryMsg = res.messages.find(m => m.content.startsWith(COMPACT_MARKER));
-		const summary = summaryMsg?.content ?? '';
+		const summary = res.summary.content;
 		post({ type: 'compacted', summary, replaced: res.replaced });
 		post({ type: 'info', message: `Compacted ${res.replaced} earlier message(s) (~${Math.round(res.before / 1000)}k → ~${Math.round(res.after / 1000)}k tokens).` });
 		// Records the same values just posted to the webview into the store, which is what
 		// actually applies them on this send's next turn — see SessionStore.applyCompaction's
 		// doc for why this exact arithmetic is the subtlest thing the port had to get right.
 		this.sessionStore.applyCompaction(sessionId, summary, res.replaced);
-		return withSystemPrompt(res.messages, system);
+		// The summary of an earlier round is the head's last turn, and the new one was written from it.
+		// Left in, the model is told an older state of the work first; dropped here as the store drops it.
+		const superseded = messages.slice(0, keepHead).find(m => m.role === 'user' && m.content.startsWith(COMPACT_MARKER));
+		return withSystemPrompt(res.messages.filter(m => m !== superseded), system);
 	}
 
 	/**

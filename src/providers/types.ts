@@ -61,6 +61,9 @@ export interface ChatMessage {
 	readonly reasoning?: string;
 }
 
+/** Most characters of {@link ChatMessage.reasoning} replayed per turn: its presence is what is checked, and it is paid for on every step. */
+export const MAX_REPLAYED_REASONING = 4_000;
+
 /** A provider reasoning block as it must be replayed: signed thinking, or redacted thinking. */
 export type ThinkingBlock =
 	| { readonly type: 'thinking'; readonly thinking: string; readonly signature: string }
@@ -556,6 +559,8 @@ export interface ChatProvider {
 	 * callers fall back to learning a ceiling from the rejection when one arrives.
 	 */
 	rateLimit?(model: string): RateLimitSnapshot | undefined;
+	/** Whether `model` is now sent the reasoning of its earlier tool-calling turns, so it can be budgeted for. */
+	replaysReasoning?(model: string): boolean;
 	/**
 	 * Complete the text between `prefix` and `suffix` using a real fill-in-the-middle
 	 * endpoint. Only defined by providers that have one; callers fall back to a chat prompt.
@@ -1155,11 +1160,8 @@ export async function describeHttpError(provider: string, response: Response): P
 		return `${provider}: request too large (HTTP 413) — it exceeded the per-request or per-minute token allowance for this model. ${detail}`.trim();
 	}
 	if (response.status === 429) {
-		const retryAfter = response.headers.get('retry-after');
-		const headerSeconds = retryAfter ? Number(retryAfter) : NaN;
-		const headerDate = retryAfter && !Number.isFinite(headerSeconds) ? Date.parse(retryAfter) : NaN;
-		const seconds = Number.isFinite(headerSeconds) ? Math.max(0, headerSeconds)
-			: Number.isFinite(headerDate) ? Math.max(0, (headerDate - Date.now()) / 1000) : resetSeconds ?? NaN;
+		const stated = statedWaitMs(response);
+		const seconds = stated !== undefined ? Math.max(0, stated / 1000) : resetSeconds ?? NaN;
 		const wait = Number.isFinite(seconds) ? `try again in ~${Math.ceil(seconds)}s` : 'try again shortly';
 		return `${provider}: rate limited (HTTP 429) — the model's free-tier quota is spent or requests came too fast. Please ${wait}, switch to a less busy model, or add your own API key for higher limits. ${detail}`.trim();
 	}

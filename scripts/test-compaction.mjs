@@ -257,7 +257,7 @@ assert.strictEqual(await m.compactMessages(convo(20, 4_000), async () => '   '),
 		request, ...Array.from({ length: 16 }, (_, i) => ({ role: i % 2 ? 'user' : 'assistant', content: big(2_000) + i })),
 	];
 	const res = await m.compactMessages(msgs, async () => 'S', 2, undefined, request);
-	assert.strictEqual(res.messages[3], request);
+	assert.deepStrictEqual(res.messages.slice(2, 4), [request, res.summary], 'before the summary, which may hold a newer instruction');
 	assert.strictEqual((await m.compactMessages(msgs, async () => 'S', 2)).messages.includes(request), false, 'only when asked');
 }
 
@@ -270,9 +270,18 @@ assert.strictEqual(await m.compactMessages(convo(20, 4_000), async () => '   '),
 	let n = 0;
 	const whole = await m.compactMessages(convo(20, 4_000), async () => ({ text: n++ ? 'WHOLE' : 'WHO', truncated: n === 1 }));
 	assert.ok(whole.messages[2].content.endsWith('WHOLE'));
+	// No more room to give: asking again would be cut at the same place.
+	let calls = 0;
+	const capped = await m.compactMessages(convo(20, 4_000), async () => { calls++; return { text: 'half', truncated: true, atLimit: true }; });
+	assert.strictEqual(calls, 1);
+	assert.match(capped.summary.content, /cut off by the output limit/);
 	// Nothing but reasoning came back, twice: that is a failure, not an empty summary.
 	assert.strictEqual(await m.compactMessages(convo(20, 4_000), async () => ({ text: '', truncated: true })), undefined);
 }
+
+// Turns no longer than a summary may be are left alone, before the model is asked.
+assert.strictEqual(m.canCompact(convo(20, 100)), false);
+assert.strictEqual(m.canCompact(convo(20, 2_000)), true);
 
 // A "summary" longer than what it replaces is refused.
 assert.strictEqual(await m.compactMessages(convo(10, 200), async () => big(20_000)), undefined);

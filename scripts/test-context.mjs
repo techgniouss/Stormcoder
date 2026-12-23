@@ -108,7 +108,8 @@ assert.strictEqual(m.estimateTokens(big(4000)), 1000);
 	}
 }
 
-// Image payloads count toward the budget so a screenshot-heavy chat still gets trimmed.
+// Pictures count toward the budget, at what a provider charges: by encoded length one pasted
+// screenshot was larger than most windows, and everything else was trimmed to make room for it.
 {
 	const msgs = [
 		{ role: 'system', content: 'sys' },
@@ -117,7 +118,40 @@ assert.strictEqual(m.estimateTokens(big(4000)), 1000);
 		{ role: 'tool', content: big(20_000), toolCallId: 'x' },
 		{ role: 'user', content: 'LAST' },
 	];
-	assert.ok(m.estimateMessagesTokens(msgs) > 50_000, 'image bulk is counted');
+	const text = msgs.map(({ images, ...rest }) => rest);
+	assert.strictEqual(m.estimateMessagesTokens(msgs) - m.estimateMessagesTokens(text), 1_600);
+	assert.strictEqual(m.trimMessages(msgs, 8_000), msgs, 'nothing is trimmed over one screenshot');
+}
+
+// A trimmed command says where its whole output is; a trimmed read, which can be made again, does not.
+{
+	const kept = [];
+	const msgs = [
+		{ role: 'system', content: 'S' }, { role: 'user', content: 'go' },
+		{ role: 'assistant', content: '', toolCalls: [{ id: 'a', name: 'run_command', args: { command: 'build' } }, { id: 'b', name: 'read_file', args: { path: 'x' } }] },
+		{ role: 'tool', toolCallId: 'a', content: big(20_000) }, { role: 'tool', toolCallId: 'b', content: big(20_000) },
+		{ role: 'assistant', content: 'one' }, { role: 'user', content: 'two' }, { role: 'assistant', content: 'three' },
+	];
+	const out = m.trimMessages(msgs, 1_000, undefined, (call, text) => { kept.push(text.length); return call.name === 'run_command' ? 'out7' : undefined; });
+	assert.match(out[3].content, /read_output \{id:"out7"\} has all of it/);
+	assert.ok(out[3].content.endsWith(m.TRIM_MARKER) && out[4].content.endsWith(m.TRIM_MARKER));
+	assert.doesNotMatch(out[4].content, /read_output/);
+	assert.deepStrictEqual(kept, [20_000, 20_000], 'the whole text is what is kept');
+	assert.strictEqual(m.trimMessages(out, 1_000, undefined, () => { throw new Error('asked again'); }), out, 'and only once');
+}
+
+// Only some providers are sent earlier reasoning, so it is counted apart, and as it is sent.
+assert.strictEqual(m.replayedReasoningTokens([
+	{ role: 'assistant', content: 'x', reasoning: big(400), toolCalls: [{ id: 'a', name: 'n', args: {} }] },
+	{ role: 'assistant', content: 'x', reasoning: big(90_000), toolCalls: [{ id: 'b', name: 'n', args: {} }] },
+	{ role: 'assistant', content: 'x', reasoning: big(400) },
+]), 1_100);
+
+// A cut never leaves half an emoji behind: some providers refuse the whole request over one.
+{
+	const { sliceText } = await import('../out/textSlice.js');
+	assert.deepStrictEqual([sliceText('a😀b', 0, 2), sliceText('a😀b', 2), sliceText('a😀b', -2), sliceText('a😀b', 0, 3), sliceText('ab', 0, 9)], ['a', 'b', 'b', 'a😀', 'ab']);
+	assert.ok(m.capToolOutput('😀'.repeat(900), 601).isWellFormed());
 }
 
 // isContextLengthError recognizes how each backend words the rejection.

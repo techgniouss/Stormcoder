@@ -50,12 +50,15 @@ async function play(steps, opts = {}, approver = {}) {
 	const results = [];
 	const requests = [];
 	const notes = [];
+	let summaries = 0;
 	const provider = {
 		info: { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatterns: [], visionModelPatterns: opts.blind ? [/vision/] : [], cachesPrompts: opts.caches ?? false },
 		async listModels() { return []; },
-		async streamChat(req) { req.onToken('SUMMARY OF THE OLD TURNS'); return { truncated: false }; },
+		async streamChat(req) { summaries++; req.onToken('SUMMARY OF THE OLD TURNS'); return { truncated: false }; },
 		async runAgentStep(req) {
 			requests.push(req.messages.map(m => ({ ...m })));
+			opts.onStep?.(req);
+			if (opts.stream) { req.onToken('half an answer'); }
 			const next = steps.shift() ?? says('Done.');
 			return typeof next === 'function' ? next() : next;
 		},
@@ -64,7 +67,7 @@ async function play(steps, opts = {}, approver = {}) {
 	const outcome = await runner.run(opts.seed ?? [{ role: 'system', content: 'S' }, { role: 'user', content: 'do it' }],
 		{ model: 'm', apiKey: 'k', baseUrl: '', maxTokens: 1_000, signal: new AbortController().signal },
 		{ onStepStart() { }, onToken() { }, onStepEnd() { }, onToolStart() { }, onToolEnd: (c, result, isError) => results.push({ name: c.name, result, isError }), onNote: t => notes.push(t) });
-	return { outcome, results, requests, notes };
+	return { outcome, results, requests, notes, summaries };
 }
 
 // 1. The user edits a file the agent has read. The agent's full rewrite is refused until it has
@@ -215,6 +218,7 @@ async function play(steps, opts = {}, approver = {}) {
 	const last = requests.at(-1);
 	assert.ok(last.some(m => m.content === 'INDEX THE PAGES, and never touch page 3'), 'the request is still there');
 	const summary = last.find(m => m.content.includes('SUMMARY OF THE OLD TURNS'));
+	assert.strictEqual(last.filter(m => /## Your checklist \(current\)/.test(m.content)).length, 1);
 	assert.match(summary.content, /## Your checklist \(current\)\n- \[in_progress\] read the pages\n- \[pending\] write the index/);
 }
 
@@ -249,6 +253,95 @@ async function play(steps, opts = {}, approver = {}) {
 	assert.strictEqual(refused.outcome.reason, 'done', JSON.stringify(refused.outcome));
 	assert.ok(refused.requests.slice(2).every(r => r.every(m => !m.images)), 'and no more are sent');
 	assert.ok(refused.notes.some(t => /did not accept the pictures/.test(t)));
+
+	// A local server says it as a 500. A refusal that names something else costs these pictures only.
+	const local = await play([shots()[0], () => { throw new Error('Fake: request failed (HTTP 500). image input is not supported - hint: you may need to provide the mmproj'); }, says('Done.')], { mcp });
+	assert.strictEqual(local.outcome.reason, 'done', JSON.stringify(local.outcome));
+	assert.ok(local.requests[2].every(m => !m.images));
+	const other = await play([shots()[0], () => { throw new Error('Fake: request failed (HTTP 400). invalid request'); }, shots()[1], says('Done.')], { mcp });
+	assert.strictEqual(other.outcome.reason, 'done', JSON.stringify(other.outcome));
+	assert.deepStrictEqual(other.requests.at(-1).flatMap(m => (m.images ?? []).map(i => i.data)), ['P2'], 'the next picture is still shown');
+
+	// Too large to send: the pictures go before the conversation does.
+	const large = await play([shots()[0], () => { throw new Error('Fake: request too large (HTTP 413) — it exceeded the per-request allowance.'); }, says('Done.')], { mcp });
+	assert.strictEqual(large.outcome.reason, 'done', JSON.stringify(large.outcome));
+	assert.ok(!large.notes.some(t => /budget cut/.test(t)) && large.requests[2].every(m => !m.images));
+
+	// Many at once: the last ones are sent, and the model is told there were more.
+	const many = await play([does(...Array.from({ length: 9 }, (_, i) => call('mcp__web__shot', { n: i + 1 }))), says('Done.')], { mcp });
+	const turn = many.requests[1].find(m => m.images);
+	assert.deepStrictEqual(turn.images.map(i => i.data), ['P4', 'P5', 'P6', 'P7', 'P8', 'P9']);
+	assert.match(turn.content, /The last 6 of 9/);
+}
+
+// 6a. A key that runs out in the middle of an answer is replaced like one refused at the start.
+{
+	const keys = [];
+	const used = await play([() => { throw new Error('Fake: rate limited (HTTP 429)'); }, says('Done.')], { onKeyFailure: () => 'k2', onStep: r => keys.push(r.apiKey), stream: true });
+	assert.strictEqual(used.outcome.reason, 'done');
+	assert.deepStrictEqual(keys, ['k', 'k2']);
+}
+
+// 6b. A file that changed after the model was told to stop re-reading it can be read again.
+{
+	put('watch.txt', 'one\n');
+	const again = () => does(call('read_file', { path: 'watch.txt' }));
+	const { results } = await play([again(), again(), again(), again(), again(), () => { put('watch.txt', 'one\ntwo\n'); return again(); }, says('Done.')]);
+	assert.match(results.at(-1).result, /two/, JSON.stringify(results.map(r => r.result.slice(0, 60))));
+}
+
+// 6c. A summary that would not be shorter is not asked for, so it never counts as a failing summarizer.
+{
+	fs.mkdirSync(path.join(root, 'small'));
+	for (let i = 0; i < 8; i++) { put(`small/${i}.txt`, `s${i}`); }
+	const { notes, summaries } = await play([
+		...Array.from({ length: 8 }, (_, i) => does(call('read_file', { path: `small/${i}.txt` }))), says('Done.'),
+	], { caches: true, contextWindow: 32_000, maxContextTokens: 24_000, keepHead: 2, seed: [{ role: 'system', content: 'S' }, { role: 'user', content: 'x'.repeat(95_000) }] });
+	assert.strictEqual(summaries, 0, notes.join('\n'));
+}
+
+// 6d. Compacting a chat a second time: the store gets the new summary, and the request no longer
+//     carries the old one.
+{
+	const { ChatViewProvider } = await import('../out/chatViewProvider.js');
+	const { COMPACT_MARKER } = await import('../out/agent/compaction.js');
+	const applied = [];
+	const host = {
+		registry: { getApiKey: async () => 'k', noteApiKeySuccess() { }, cooldowns: { clear() { } } },
+		configuredContextTokens: () => 24_000, windowFor: () => 32_000,
+		sessionStore: { applyCompaction: (_id, summary, replaced) => applied.push({ summary, replaced }) },
+	};
+	const provider = { info: { id: 'fake', label: 'Fake' }, async streamChat(req) { req.onToken('NEW SUMMARY'); return { truncated: false }; } };
+	const old = { role: 'user', content: `${COMPACT_MARKER}\n\nOLD SUMMARY` };
+	const turns = Array.from({ length: 20 }, (_, i) => ({ role: i % 2 ? 'user' : 'assistant', content: `${i} ${'x'.repeat(4_000)}` }));
+	const posts = [];
+	const sent = await ChatViewProvider.prototype.compactHistory.call(host, provider, [{ role: 'system', content: 'S' }, old, ...turns], 2,
+		{ model: 'm', apiKey: 'k', baseUrl: '', maxTokens: 1_000, signal: new AbortController().signal }, p => posts.push(p), 'chat');
+	assert.strictEqual(applied.length, 1);
+	assert.match(applied[0].summary, /NEW SUMMARY/);
+	assert.strictEqual(posts.find(p => p.type === 'compacted').summary, applied[0].summary);
+	assert.ok(!sent.includes(old), 'the old summary is not sent as well');
+	assert.match(sent[1].content, /NEW SUMMARY/, 'the new one stands where it did, in the protected head');
+	assert.strictEqual(sent.at(-1), turns.at(-1));
+}
+
+// 6e. Searching kept output: the match itself always shows, also inside one very long line.
+{
+	const { OutputStore } = await import('../out/agent/outputStore.js');
+	const store = new OutputStore();
+	const wide = 'w'.repeat(1_900);
+	const id = store.save([wide, wide, `${'a'.repeat(1_500)}NEEDLE${'b'.repeat(400)}`, wide].join('\n'));
+	assert.match(store.read(id, { query: 'needle', maxChars: 600 }).result, /3: .*NEEDLE/);
+	const cut = store.save(`${'a'.repeat(1_997)}NEEDLE${'😀'.repeat(3_000)}`);
+	assert.match(store.read(cut, { query: 'needle' }).result, /1 matching line/);
+	assert.match(store.read(cut, { query: 'needle', maxChars: 600 }).result, /aNEE/);
+	assert.ok([1, 2, 3, 4].every(offset => store.read(cut, { offset, limit: 1 }).result.isWellFormed()));
+	assert.match(store.read(id, { offset: 1, limit: 1, maxChars: 600 }).result, /1300 more characters/);
+	// Dropped to save memory since: kept again rather than named by an id that leads nowhere.
+	const first = store.forCall('c1', 'the text');
+	for (let i = 0; i < 7; i++) { store.save('z'.repeat(4_000_000)); }
+	assert.strictEqual(store.read(first, {}).isError, true);
+	assert.strictEqual(store.read(store.forCall('c1', 'the text'), {}).isError, false);
 }
 
 // 7. Nothing the runs started is still there.

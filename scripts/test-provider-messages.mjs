@@ -476,6 +476,29 @@ const toolDelta = (index, id, extra = {}) => ({ tool_calls: [{ index, id, functi
 	await kimi.runAgentStep({ ...request(), messages: after(step) });
 	assert.strictEqual(bodies.length, 4, 'asked for once per model, not once per step');
 	assert.ok(JSON.stringify(bodies[3]).includes('reasoning_content'));
+	assert.deepStrictEqual([kimi.replaysReasoning(request().model), kimi.replaysReasoning('another')], [true, false]);
+
+	// Another address with the same model is not sent it, and one that refuses it stops getting it.
+	const later = stubFetch([
+		streamed([{ content: 'done' }], 'stop'),
+		() => new Response(JSON.stringify({ error: { message: 'unknown field reasoning_content' } }), { status: 400 }),
+		streamed([{ content: 'done' }], 'stop'), streamed([{ content: 'done' }], 'stop'),
+	]);
+	await kimi.runAgentStep({ ...request(), baseUrl: 'https://elsewhere/v1', messages: after(step) });
+	assert.ok(!JSON.stringify(later[0]).includes('reasoning_content'));
+	assert.strictEqual((await kimi.runAgentStep({ ...request(), messages: after(step) })).content, 'done');
+	assert.ok(JSON.stringify(later[1]).includes('reasoning_content') && !JSON.stringify(later[2]).includes('reasoning_content'));
+	await kimi.runAgentStep({ ...request(), messages: after(step) });
+	assert.ok(!JSON.stringify(later[3]).includes('reasoning_content'));
+}
+
+// The wait a provider names in milliseconds is the one passed on.
+{
+	const { describeHttpError } = await import('../out/providers/types.js');
+	const wait = headers => describeHttpError('P', new Response('{}', { status: 429, headers }));
+	assert.match(await wait({ 'retry-after-ms': '7000' }), /try again in ~7s/);
+	assert.match(await wait({ 'retry-after': '12' }), /try again in ~12s/);
+	assert.match(await wait({}), /try again shortly/);
 }
 
 // A catalog that reports context windows is believed, within reason.
@@ -500,7 +523,10 @@ const toolDelta = (index, id, extra = {}) => ({ tool_calls: [{ index, id, functi
 	assert.strictEqual(isTransientProviderError(down), true);
 	const bad = await inBand({ code: 400, message: 'Provider returned error' })();
 	assert.strictEqual(isTransientProviderError(bad), false);
-	assert.doesNotMatch(await inBand({ code: 'server_error', message: 'odd' })(), /HTTP/);
+	assert.match(await inBand({ code: 'server_error', message: 'odd' })(), /odd \(HTTP 500\)$/);
+	assert.match(await inBand({ status: 429, message: 'error 429 from upstream' })(), /\(HTTP 429\)$/, 'a bare number in the text is not enough');
+	assert.match(await inBand({ code: 503, message: 'upstream said HTTP 503' })(), /said HTTP 503$/);
+	assert.doesNotMatch(await inBand({ code: 'odd', message: 'odd' })(), /HTTP/);
 }
 
 console.log('test-provider-messages.mjs: all assertions passed');

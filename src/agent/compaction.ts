@@ -79,6 +79,19 @@ const SUMMARY_PROMPT =
 export interface SummaryReply {
 	readonly text: string;
 	readonly truncated: boolean;
+	/** The caller could not give the reply more room than it had, so asking again would end the same way. */
+	readonly atLimit?: boolean;
+}
+
+/** What {@link compactMessages} made of a conversation. */
+export interface Compacted {
+	readonly messages: ChatMessage[];
+	/** The turn that holds the new summary. An earlier one may still stand in the head. */
+	readonly summary: ChatMessage;
+	readonly before: number;
+	readonly after: number;
+	/** How many turns the summary stands for. */
+	readonly replaced: number;
 }
 
 /**
@@ -119,10 +132,16 @@ export function shouldCompact(
  * Whether there is currently enough middle to be worth summarizing. Distinct from a
  * compaction *failure*: this is transient — a run that has not yet accumulated enough
  * turns will qualify a few steps later — so callers must not treat it as terminal.
+ *
+ * Judged on size as well as on the number of turns: turns that together are no longer than the
+ * summary may be cannot get shorter by summarizing, and asking anyway cost a model call on every
+ * step, each one ending in a summary that had to be thrown away. `pin` stays, so it is not counted.
  */
-export function canCompact(messages: ChatMessage[], keepHead?: number): boolean {
+export function canCompact(messages: ChatMessage[], keepHead?: number, pin?: ChatMessage): boolean {
 	const start = keepHead === undefined ? firstTurnEnd(messages) : Math.min(Math.max(keepHead, 0), messages.length);
-	return start >= 0 && compactableEnd(messages) - start >= MIN_COMPACTABLE;
+	const end = compactableEnd(messages);
+	return start >= 0 && end - start >= MIN_COMPACTABLE
+		&& estimateMessagesTokens(messages.slice(start, end).filter(m => m !== pin)) > SUMMARY_MAX_TOKENS;
 }
 
 /**
@@ -199,7 +218,9 @@ function firstTurnEnd(messages: ChatMessage[]): number {
  * bulky tool output and blank it, keeping the narration a summary is actually made of.
  *
  * `pin` is the request the run is working on. In a chat with earlier turns it is not in the
- * head, so it is kept verbatim after the summary instead of being summarized away.
+ * head, so it is kept verbatim instead of being summarized away. It goes before the summary,
+ * which covers what came after it too: placed last, it read as newer than a later "stop, do it
+ * the other way" that the summary had already taken in.
  *
  * A summary cut off by the reply limit is asked for once more with twice the room, since what
  * goes missing is its end: the verification state and the pending work.
@@ -210,7 +231,7 @@ export async function compactMessages(
 	keepHead?: number,
 	maxInputTokens?: number,
 	pin?: ChatMessage,
-): Promise<{ messages: ChatMessage[]; before: number; after: number; replaced: number } | undefined> {
+): Promise<Compacted | undefined> {
 	const start = keepHead === undefined ? firstTurnEnd(messages) : Math.min(Math.max(keepHead, 0), messages.length);
 	if (start < 0) {
 		return undefined;
@@ -235,12 +256,12 @@ export async function compactMessages(
 	const ask = async (reply: number): Promise<SummaryReply> => {
 		const room = bounded ? Math.max(1, maxInputTokens - (reply - SUMMARY_MAX_TOKENS)) : 0;
 		const out = await summarize(bounded ? trimMessages(payload, room) : payload, reply);
-		return typeof out === 'string' ? { text: out.trim(), truncated: false } : { text: out.text.trim(), truncated: out.truncated };
+		return typeof out === 'string' ? { text: out.trim(), truncated: false } : { ...out, text: out.text.trim() };
 	};
 	let summary: string;
 	try {
 		let got = await ask(SUMMARY_MAX_TOKENS);
-		if (got.truncated) {
+		if (got.truncated && !got.atLimit) {
 			const again = await ask(SUMMARY_MAX_TOKENS * 2).catch(() => undefined);
 			got = again?.text ? again : got;
 		}
@@ -251,10 +272,11 @@ export async function compactMessages(
 	if (!summary) {
 		return undefined;
 	}
+	const summaryTurn: ChatMessage = { role: 'user', content: `${COMPACT_MARKER}\n\n${summary}` };
 	const compacted = dropOrphanToolResults([
 		...messages.slice(0, start),
-		{ role: 'user', content: `${COMPACT_MARKER}\n\n${summary}` },
 		...(pin && messages.slice(start, end).includes(pin) ? [pin] : []),
+		summaryTurn,
 		...messages.slice(end),
 	]);
 	const before = estimateMessagesTokens(messages);
@@ -266,6 +288,7 @@ export async function compactMessages(
 	}
 	return {
 		messages: compacted,
+		summary: summaryTurn,
 		before,
 		after,
 		replaced: end - start,
