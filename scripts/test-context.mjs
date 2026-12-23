@@ -9,6 +9,8 @@ import assert from 'node:assert/strict';
 
 const m = await import(new URL('../out/agent/context.js', import.meta.url));
 
+const { contextTurn, estimateMessagesTokens, isContextLengthError, parseTokenLimit, pruneToolOutput, trimMessages } = m;
+
 const big = n => 'x'.repeat(n);
 
 // estimateTokens: ~4 chars per token.
@@ -490,6 +492,77 @@ assert.strictEqual(m.parseTokenLimit('Rate limit reached, retry limit 3 exceeded
 	assert.deepStrictEqual(kept.map(k => k[0]), ['cmd']);
 	assert.ok(of('todo').endsWith('last item'));
 	assert.ok(of('read').endsWith(m.DECAY_MARKER), 'a read is still simply made again');
+}
+
+// The wording and the stated limit of providers whose refusals used to end the run.
+for (const [text, limit] of [
+	['prompt is too long: 208310 tokens > 200000 maximum', 200_000],
+	['input length and `max_tokens` exceed context limit: 190000 + 16384 > 200000, decrease input length', 200_000],
+	["This model's maximum prompt length is 131072 but the request contains 180000 tokens.", 131_072],
+	['Please reduce the length of the messages or completion.', undefined],
+	['request (9000 tokens) exceeds the available context size (8192 tokens), try increasing it', 8_192],
+	['Prompt exceeds max length', undefined],
+	['Range of input length should be [1, 129024]', 129_024],
+	['The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).', 1_048_576],
+]) {
+	assert.equal(isContextLengthError(text), true, text);
+	assert.equal(parseTokenLimit(text), limit, text);
+}
+
+// A big attachment gives way to what the agent reads, in one cut that stays the same from step to step.
+{
+	const file = 'f'.repeat(600_000);
+	const convo = n => [
+		{ role: 'system', content: 'S' }, contextTurn(file), { role: 'user', content: 'the request' },
+		...Array.from({ length: n }, (_, i) => [
+			{ role: 'assistant', content: '', toolCalls: [{ id: `c${i}`, name: 'read_file', args: { path: `${i}` } }] },
+			{ role: 'tool', content: String(i).repeat(20_000), toolCallId: `c${i}` },
+		]).flat(),
+	];
+	const one = trimMessages(convo(1), 100_000, undefined);
+	assert.ok(one.at(-1).content.length === 20_000, 'the newest read is whole');
+	assert.ok(one.some(x => x.content === 'the request'));
+	assert.equal(trimMessages(convo(3), 100_000)[1].content, one[1].content, 'the same cut on a later step');
+	assert.ok(estimateMessagesTokens(trimMessages(convo(20), 60_000)) <= 60_000);
+}
+
+// Old attachments of a chat give way too, once the caller has said which turn is the request.
+{
+	const pin = { role: 'user', content: 'now this' };
+	const msgs = [
+		{ role: 'system', content: 'S' }, { role: 'user', content: `first\n\n${'a'.repeat(400_000)}` }, { role: 'assistant', content: 'ok' }, pin,
+		{ role: 'assistant', content: '', toolCalls: [{ id: 'c', name: 'read_file', args: { path: 'x' } }] }, { role: 'tool', content: 'r'.repeat(24_000), toolCallId: 'c' },
+	];
+	const out = trimMessages(msgs, 60_000, pin);
+	assert.equal(out.at(-1).content.length, 24_000);
+	assert.ok(out.includes(pin) && out[1].content.startsWith('first'));
+}
+
+// The newest result is cut by what is missing, not blanked for the sake of a few tokens.
+{
+	const msgs = [
+		{ role: 'system', content: 'S' }, { role: 'user', content: 'go' },
+		{ role: 'assistant', content: '', toolCalls: [{ id: 'c', name: 'read_file', args: { path: 'x' } }] }, { role: 'tool', content: 'r'.repeat(24_000), toolCallId: 'c' },
+	];
+	const budget = estimateMessagesTokens(msgs) - 30;
+	const out = trimMessages(msgs, budget);
+	assert.ok(out.at(-1).content.length > 23_000, String(out.at(-1).content.length));
+	assert.ok(estimateMessagesTokens(out) <= budget);
+}
+
+// Only a call that succeeded replaces what came before it.
+{
+	const read = (id, content, extra) => [{ role: 'assistant', content: '', toolCalls: [{ id, name: 'read_file', args: { path: 'a.ts' } }] }, { role: 'tool', content, toolCallId: id, ...extra }];
+	const options = { readTools: ['read_file'], wholeFileWriteTool: 'write_file' };
+	const good = 'code '.repeat(200);
+	const denied = [{ role: 'assistant', content: '', toolCalls: [{ id: 'w', name: 'write_file', args: { path: 'a.ts', content: 'x' } }] }, { role: 'tool', content: 'The user denied', toolCallId: 'w', failed: true }];
+	assert.equal(pruneToolOutput([...read('1', good), ...read('2', 'already read, see above', { failed: true })], options)[1].content, good);
+	assert.equal(pruneToolOutput([...read('1', good), ...denied], options)[1].content, good);
+	assert.notEqual(pruneToolOutput([...read('1', good), ...read('2', good)], options)[1].content, good);
+	// A folder's rules stay when the result they came with is shortened.
+	const rules = '\n\n[Instructions for src/]\nuse tabs';
+	const kept = pruneToolOutput([...read('1', good + rules, { keepTail: rules }), ...read('2', good)], options)[1].content;
+	assert.ok(kept.endsWith(rules) && kept.length < 400, kept);
 }
 
 console.log('test-context: all assertions passed');

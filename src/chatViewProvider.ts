@@ -13,7 +13,8 @@ import { describeRestore, FileWrite, RunCheckpoint } from './agent/checkpoint';
 import { CommandTracker } from './agent/workspaceSnapshot';
 import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, hasTurnsToCompact, shouldCompact } from './agent/compaction';
 import { contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
-import { contextWindowFor, outputFloorFor, replyHeadroom, requestBudgets } from './agent/contextWindow';
+import { compactionWindowFor, outputFloorFor, replyHeadroom, requestBudgets, summaryThinkingRoom } from './agent/contextWindow';
+import { inEstimate } from './agent/tokenRatio';
 import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, resolveWorkspacePath, RunOrigin } from './agent/guardrails';
 import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, renameCommandOwner, renderDiff, stopBackgroundCommands, stopOwnerCommands } from './agent/tools';
 import { lineStat } from './agent/diffStat';
@@ -5806,7 +5807,7 @@ ${context.content}` }
 	 * and other gateways report it) over the name-pattern guess.
 	 */
 	private windowFor(providerId: string, model: string): number {
-		return contextWindowFor(model, this.modelCache.get(providerId), vscode.workspace.getConfiguration('stormcoder').get<number>('agent.maxContextTokens'));
+		return compactionWindowFor(model, this.modelCache.get(providerId), vscode.workspace.getConfiguration('stormcoder').get<number>('agent.maxContextTokens'));
 	}
 
 	/** History arrives from the webview with rendered thinking blocks still in past assistant turns; never re-send those. */
@@ -6041,7 +6042,9 @@ ${context.content}` }
 		compactSystem?: string,
 	): Promise<ChatMessage[]> {
 		// The trim budget is passed too, so compaction always precedes the lossy trim.
-		const trimBudget = this.configuredContextTokens(params.model, params.maxTokens, provider.info.id);
+		// In the units of our estimate, like the messages it is held against.
+		const trimBudget = inEstimate(provider.info.id, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id));
+		const window = inEstimate(provider.info.id, params.model, this.windowFor(provider.info.id, params.model));
 		// Judged, and summarized, on the prompt that will actually be sent: a full system
 		// prompt the dispatch will swap for the compact one would otherwise make the request
 		// look over the threshold, and ride along to the summarizer, where trimming cannot
@@ -6054,7 +6057,7 @@ ${context.content}` }
 		// Same provider-derived trigger the agent loop uses: compacting early pays only where
 		// a long prompt is expensive, and on a caching backend it throws the cache away.
 		const trigger = provider.info.cachesPrompts ? CACHED_COMPACT_TRIGGER : COMPACT_TRIGGER;
-		if (!shouldCompact(messages, this.windowFor(provider.info.id, params.model), trimBudget, trigger) || !canCompact(messages, keepHead)) {
+		if (!shouldCompact(messages, window, trimBudget, trigger) || !canCompact(messages, keepHead)) {
 			return original;
 		}
 		const basis = this.sessionStore.compactionBasis(sessionId);
@@ -6071,7 +6074,7 @@ ${context.content}` }
 					model: params.model,
 					apiKey,
 					baseUrl: params.baseUrl,
-					maxTokens,
+					maxTokens: maxTokens + summaryThinkingRoom(provider.info.id, params.model),
 					signal: params.signal,
 					onToken: delta => { text += delta; },
 				}))?.truncated === true;

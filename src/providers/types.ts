@@ -60,6 +60,10 @@ export interface ChatMessage {
 	readonly thinkingBlocks?: ThinkingBlock[];
 	/** The same, for the providers that hand reasoning back in another form. See {@link ReasoningReplay}. */
 	readonly reasoning?: ReasoningReplay;
+	/** This tool result reports a failed or refused call. Never sent; it says that nothing earlier was replaced by it. */
+	readonly failed?: boolean;
+	/** The end of this tool result that stays when the rest is shortened: rules of the folder it came from. */
+	readonly keepTail?: string;
 }
 
 /**

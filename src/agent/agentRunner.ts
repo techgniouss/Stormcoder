@@ -12,17 +12,22 @@ import { TodoItem, UPDATE_TODOS_TOOL, parseTodoUpdate } from '../persona/todos';
 import { isKeyFailure } from '../providers/resilience';
 import { ArgTypes, MALFORMED_ARGS, extractTextToolCalls } from '../providers/toolCalls';
 import { MAX_WORTHWHILE_WAIT_MS } from '../providers/errors';
-import { AgentStep, CONTINUE_PROMPT, ChatImage, ChatProvider, ChatMessage, ToolCall, ToolSpec, endsInRepeatLoop, isAbortError, isFirstByteTimeout, isTransientProviderError, ProviderError, ReasoningEffort, retryAfterMsOf, modelSupportsVision } from '../providers/types';
-import { budgetsForCeiling } from './contextWindow';
+import { AgentRequest, AgentStep, CONTINUE_PROMPT, ChatImage, ChatProvider, ChatMessage, ToolCall, ToolSpec, endsInRepeatLoop, isAbortError, isFirstByteTimeout, isTransientProviderError, ProviderError, ReasoningEffort, retryAfterMsOf, modelSupportsVision } from '../providers/types';
+import { promptTokens, withUsage } from '../usage/usageLog';
+import { budgetsForCeiling, summaryThinkingRoom } from './contextWindow';
 import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, compactionThreshold, shouldCompact } from './compaction';
 import { capToolOutput, compactToolSpecs, elidedToolCallIds, estimateMessagesTokens, estimateTokens, estimateToolsTokens, isContextLengthError, needsCompactPrompt, parseTokenLimit, pruneToolOutput, replayedReasoningTokens, trimMessages, withSystemPrompt } from './context';
 import { runHooks } from './hooks';
+import { inEstimate, noteTokens } from './tokenRatio';
 import { NestedRules } from './nestedRules';
 import { OutputStore } from './outputStore';
 import { Guardrails, autoApproves, loadGuardrails, resolveWorkspacePath } from './guardrails';
 import { AGENT_TOOLS, ASK_USER_TOOL, AskOption, LIST_AGENT_SESSIONS_TOOL, MAX_ASK_OPTIONS, READ_ONLY_TOOL_NAMES, SEND_AGENT_MESSAGE_TOOL, SPAWN_SUBAGENT_TOOL, ToolApprover, SeenFiles, ToolLimits, ToolResult, VerifyCommand, asBoolean, asString, commandTextOf, detectVerificationCommands, executeTool, isVerificationCommand, stopCommands, takeFinishedCommands } from './tools';
 
 const MCP_PREFIX = 'mcp__';
+
+/** The tools whose `path` is a file they changed. */
+const WRITE_TOOLS = ['write_file', 'edit_file', 'edit_notebook'];
 
 /**
  * Why a run ended. Every terminal path maps onto one of these so the UI can always
@@ -38,6 +43,8 @@ interface ToolOutcome {
 	readonly isError: boolean;
 	/** Pictures to show the model after the step's tool results. */
 	readonly images?: ChatImage[];
+	/** The folder rules at its end; see `ChatMessage.keepTail`. */
+	readonly keepTail?: string;
 }
 
 /** Most pictures one run may look at: each stays in the conversation for the rest of it. */
@@ -441,15 +448,6 @@ export interface AgentOptions {
 	owner?: string;
 	/** Read-only sub-agents get only inspection tools and can't spawn or write. */
 	readOnly?: boolean;
-	/**
-	 * This run was handed work to do, so prose with no tool call is always pushed back on
-	 * — the completion gate does not first ask whether the run was a conversation.
-	 *
-	 * For the Auto pipeline's implementer, which is given a plan and told to carry it out:
-	 * there, unlike a chat turn, "already done" with nothing to show for it is exactly the
-	 * claim worth one more round trip to test.
-	 */
-	expectsWork?: boolean;
 	/** Connected MCP servers whose tools are offered alongside the built-ins. */
 	mcp?: McpToolset;
 	/**
@@ -561,6 +559,32 @@ function seenByChat(owner: string): SeenFiles {
 	return seen;
 }
 
+/** Most chats whose cut-off output stays readable in the next message; each may hold megabytes. */
+const MAX_OUTPUT_CHATS = 6;
+const OUTPUTS_BY_CHAT = new Map<string, OutputStore>();
+
+/** The output kept for a chat, across its messages: earlier results name it by id. */
+function outputsByChat(owner: string): OutputStore {
+	const store = OUTPUTS_BY_CHAT.get(owner) ?? new OutputStore();
+	OUTPUTS_BY_CHAT.delete(owner);
+	OUTPUTS_BY_CHAT.set(owner, store);
+	for (const old of [...OUTPUTS_BY_CHAT.keys()].slice(0, Math.max(0, OUTPUTS_BY_CHAT.size - MAX_OUTPUT_CHATS))) {
+		OUTPUTS_BY_CHAT.delete(old);
+	}
+	return store;
+}
+
+/** The highest output number a conversation mentions. */
+function lastOutputId(messages: readonly ChatMessage[]): number {
+	return Math.max(0, ...messages.filter(m => m.role === 'tool').flatMap(m => [...m.content.matchAll(/\bid:"out(\d+)"/g)].map(found => Number(found[1]))));
+}
+
+/** Most changed files listed under a summary. */
+const MAX_LISTED_CHANGES = 80;
+
+/** Told to a read-only run on its last step, so that what it found becomes an answer. */
+const LAST_READ_STEP_PROMPT = 'This is the last step of this turn: call no more tools. Answer now from what you have read, and say what you could not check.';
+
 /**
  * Runs the autonomous agent loop: repeatedly asks the model what to do, executes any
  * requested tools (with approval + guardrails for side effects), and feeds the results
@@ -580,7 +604,7 @@ export class AgentRunner {
 	/** The request being worked on: the last user turn of the seed. Never trimmed or summarized away. */
 	private request?: ChatMessage;
 	/** Tool output the model was shown only part of. */
-	private readonly outputs = new OutputStore();
+	private readonly outputs: OutputStore;
 	/** The version of each file this chat last read or wrote. A delegate keeps its own: it has not seen what its parent has. */
 	private readonly seen: SeenFiles;
 	/** When each file in {@link answeredReads} was read, so a change made outside the run is noticed. */
@@ -594,8 +618,6 @@ export class AgentRunner {
 	/** Every command this runner started that went on after its call. */
 	private readonly startedCommands = new Set<string>();
 	private writes = 0;
-	/** Whether this run was handed work, so the completion gate never treats it as chat. */
-	private readonly expectsWork: boolean;
 	private readonly mcp?: McpToolset;
 	private readonly steering?: () => string[];
 	private readonly contextWindow: number;
@@ -643,6 +665,14 @@ export class AgentRunner {
 	/** Consecutive compactions that ran but left the request still over the threshold. */
 	private compactionsWithoutRelief = 0;
 	private contextBudget: number;
+	/** The run's own conversation, for {@link transcript}. */
+	private conversation: ChatMessage[] = [];
+	/** Turns the loop wrote to keep the model going; they say nothing to a later message. */
+	private readonly injected = new Set<ChatMessage>();
+	/** Files this run or its delegates changed, in the order they were first changed. */
+	private readonly changedFiles = new Set<string>();
+	/** Results whose folder rules were lost with them and have been let go for delivery again. */
+	private readonly rulesLost = new Set<string>();
 	/** The model's latest checklist, so completion can be checked against its own plan. */
 	private todos: TodoItem[] = [];
 	/** True once this run wrote to the workspace with no successful verification run since. */
@@ -754,7 +784,6 @@ export class AgentRunner {
 		this.depth = opts?.depth ?? 0;
 		this.budget = opts?.budget ?? { spawned: 0 };
 		this.readOnly = opts?.readOnly ?? false;
-		this.expectsWork = opts?.expectsWork ?? false;
 		this.mcp = opts?.mcp;
 		this.steering = opts?.steering;
 		this.contextBudget = opts?.maxContextTokens ?? DEFAULT_CONTEXT_TOKENS;
@@ -774,6 +803,7 @@ export class AgentRunner {
 		this.maxRunMs = opts?.maxRunMs ?? DEFAULT_MAX_RUN_MS;
 		this.owner = opts?.owner ?? approver.owner ?? `run-${++anonymousRuns}`;
 		this.seen = this.depth ? new SeenFiles() : seenByChat(this.owner);
+		this.outputs = this.depth ? new OutputStore() : outputsByChat(this.owner);
 		this.traceTiming = opts?.traceTiming ?? false;
 		this.now = opts?.now ?? Date.now;
 		this.onKeyFailure = opts?.onKeyFailure;
@@ -858,6 +888,15 @@ export class AgentRunner {
 		}
 	}
 
+	/**
+	 * What this run added after the request, for the next message to be told again: the model's
+	 * turns, the calls it made and what came back. Empty when the request is no longer in it.
+	 */
+	transcript(): ChatMessage[] {
+		const at = this.request ? this.conversation.indexOf(this.request) : -1;
+		return at < 0 ? [] : this.conversation.slice(at + 1).filter(m => !this.injected.has(m));
+	}
+
 	/** One line of run accounting: how long it took, and what it cost to send. */
 	private runSummary(): string {
 		const seconds = Math.round((this.now() - this.startedAt) / 1_000);
@@ -885,7 +924,9 @@ export class AgentRunner {
 
 	private async loop(seed: ChatMessage[], params: AgentParams, callbacks: AgentCallbacks): Promise<RunResult> {
 		const messages: ChatMessage[] = [...seed];
+		this.conversation = messages;
 		this.request = [...seed].reverse().find(m => m.role === 'user');
+		this.outputs.nextRun(lastOutputId(seed));
 		for (const m of seed) {
 			for (const call of m.toolCalls ?? []) {
 				this.usedCallIds.add(call.id);
@@ -941,6 +982,17 @@ export class AgentRunner {
 				callbacks.onNote(`Past the ${this.maxSteps}-step budget (${step} steps in, extension ${extensions} of ${AUTO_EXTEND_FACTOR - 1}) — Full Auto keeps going. Press Stop to end the run.`);
 			}
 
+			// A read-only run that ends on its limit has looked at everything and said nothing: its last
+			// step is for the answer. (A write-capable one stops where it is and is told "continue".)
+			if (this.readOnly && step === stepCeiling - 1 && step > 0 && !carryTurns) {
+				const last: ChatMessage = { role: 'user', content: LAST_READ_STEP_PROMPT };
+				if (messages.at(-1)?.content !== last.content) {
+					messages.push(last);
+					transientTurns.push(last);
+					this.injected.add(last);
+				}
+			}
+
 			// Course corrections typed while the previous step ran enter the loop here.
 			// They go in *before* any provisional continuation turns, not after: the
 			// truncation path below removes that block by index from the tail, so appending
@@ -977,12 +1029,12 @@ export class AgentRunner {
 				// pruning already keeps requests small, compacting as well buys nothing and
 				// costs a summarizer round trip — which is itself a model call, so the saving
 				// would be handed straight back.
-				&& shouldCompact(this.pruned(this.outgoing(messages)), this.contextWindow, this.contextBudget, this.compactTrigger, this.toolOverhead() + this.reasoningOverhead(messages))
+				&& this.overThreshold(messages)
 				&& canCompact(messages, this.keepHead, this.request)) {
 				const compacted = await this.compact(messages, params);
 				if (compacted) {
 					this.summarizerFailures = 0;
-					messages.splice(0, messages.length, ...compacted.messages.map(m => m === compacted.summary ? this.withOpenTodos(m) : m));
+					messages.splice(0, messages.length, ...compacted.messages.map(m => m === compacted.summary ? this.withRunState(m) : m));
 					// The turns that carried a folder's own rules are gone with the rest.
 					this.nestedRules.reset();
 					// Summarizing replaces the turns that held those results, so "you already
@@ -996,10 +1048,10 @@ export class AgentRunner {
 					// verbatim recent turns are merely bulky: those roll into the compactable
 					// middle within a step or two, and compacting them does pay off.
 					const head = messages.slice(0, this.keepHead ?? 0);
-					if (estimateMessagesTokens(head) >= compactionThreshold(this.contextWindow, this.contextBudget, this.compactTrigger)) {
+					if (estimateMessagesTokens(head) >= compactionThreshold(this.inEstimate(this.contextWindow), this.inEstimate(this.contextBudget), this.compactTrigger)) {
 						this.compactionExhausted = true;
 						callbacks.onNote('The conversation is still near the context limit after compacting — older tool output will be trimmed from here on.');
-					} else if (shouldCompact(this.pruned(this.outgoing(messages)), this.contextWindow, this.contextBudget, this.compactTrigger, this.toolOverhead() + this.reasoningOverhead(messages))) {
+					} else if (this.overThreshold(messages)) {
 						// Compacted, and STILL over the threshold. Once is the transient case the
 						// head check above deliberately tolerates — bulky recent turns roll into the
 						// compactable middle a step or two later, and compacting them does pay.
@@ -1017,6 +1069,7 @@ export class AgentRunner {
 				} else if (++this.summarizerFailures >= MAX_SUMMARIZER_FAILURES) {
 					// Persistent failure (not a one-off rate limit), so stop paying for it.
 					this.compactionExhausted = true;
+					callbacks.onNote('The model did not manage to summarize the older part of this run, so older tool output is shortened from here on instead. For a long task, a new chat or another model will do better.');
 				}
 			}
 
@@ -1187,6 +1240,7 @@ export class AgentRunner {
 					? CONTINUE_PROMPT + TRUNCATION_BRAKE_PROMPT
 					: CONTINUE_PROMPT;
 				provisional.push({ role: 'user', content: resume });
+				this.injected.add(provisional[provisional.length - 1]);
 				messages.push(...provisional);
 				carryTurns = provisional.length;
 				continue;
@@ -1243,6 +1297,7 @@ export class AgentRunner {
 					const reminder: ChatMessage = { role: 'user', content: UNPARSED_CALL_PROMPT };
 					messages.push(reminder);
 					transientTurns.push(reminder);
+					this.injected.add(reminder);
 					callbacks.onNote('The model wrote a tool call that could not be parsed — asking it to resend.');
 					continue;
 				}
@@ -1275,6 +1330,7 @@ export class AgentRunner {
 					const retry: ChatMessage = { role: 'user', content: EMPTY_REPLY_PROMPT };
 					messages.push(retry);
 					transientTurns.push(retry);
+					this.injected.add(retry);
 					continue;
 				}
 				// In write-capable Agent mode, prose with no tool call usually means the model
@@ -1288,6 +1344,7 @@ export class AgentRunner {
 					const reminder: ChatMessage = { role: 'user', content: nudge };
 					messages.push(reminder);
 					transientTurns.push(reminder);
+					this.injected.add(reminder);
 					proseBeforeNudge = result.content;
 					continue;
 				}
@@ -1332,7 +1389,7 @@ export class AgentRunner {
 			truncatedCallRounds = 0;
 
 			const outcomes = await this.runTools(result.toolCalls, params, callbacks);
-			for (const { call, result: toolResult } of outcomes) {
+			for (const { call, result: toolResult, isError, keepTail } of outcomes) {
 				// A tool result must never be empty or whitespace-only: Anthropic rejects such
 				// a `tool_result` block outright (HTTP 400), which killed the whole run over a
 				// zero-byte file or an MCP tool that legitimately returned nothing. Reading the
@@ -1341,6 +1398,8 @@ export class AgentRunner {
 					role: 'tool',
 					content: toolResult.trim() ? toolResult : `(${call.name} returned no output)`,
 					toolCallId: call.id,
+					...(isError ? { failed: true } : {}),
+					...(keepTail ? { keepTail } : {}),
 				});
 			}
 			// A tool cannot return a picture, so what read_file found goes in as the user turn
@@ -1366,7 +1425,9 @@ export class AgentRunner {
 				};
 			}
 			if (consecutiveFailedSteps === FAILED_STEPS_WARN) {
-				messages.push({ role: 'user', content: FAILED_STEPS_PROMPT });
+				const warning: ChatMessage = { role: 'user', content: FAILED_STEPS_PROMPT };
+				this.injected.add(warning);
+				messages.push(warning);
 			}
 		}
 
@@ -1379,14 +1440,39 @@ export class AgentRunner {
 	}
 
 	/**
-	 * `messages` with the open checklist written under a fresh summary. Copied by code rather than
-	 * asked of the summarizer: the plan is the one thing a summary must not paraphrase or forget.
+	 * A fresh summary with what the run itself knows written under it: the files changed so far and
+	 * the open checklist. Copied by code rather than asked of the summarizer: these are the things a
+	 * summary must not paraphrase or forget.
 	 */
-	private withOpenTodos(summary: ChatMessage): ChatMessage {
-		if (!this.todos.some(t => t.status !== 'completed')) {
-			return summary;
+	private withRunState(summary: ChatMessage): ChatMessage {
+		let content = summary.content;
+		if (this.changedFiles.size) {
+			const files = [...this.changedFiles];
+			const more = files.length > MAX_LISTED_CHANGES ? `\n- … and ${files.length - MAX_LISTED_CHANGES} more` : '';
+			content += `\n\n## Files changed so far in this run\n${files.slice(0, MAX_LISTED_CHANGES).map(f => `- ${f}`).join('\n')}${more}`;
 		}
-		return { ...summary, content: `${summary.content}\n\n## Your checklist (current)\n${this.todos.map(t => `- [${t.status}] ${t.content}`).join('\n')}` };
+		if (this.todos.some(t => t.status !== 'completed')) {
+			content += `\n\n## Your checklist (current)\n${this.todos.map(t => `- [${t.status}] ${t.content}`).join('\n')}`;
+		}
+		return content === summary.content ? summary : { ...summary, content };
+	}
+
+	/** `tokens` real tokens in the units of our estimate, corrected by what this model's provider has counted so far. */
+	private inEstimate(tokens: number): number {
+		return this.runModel === undefined ? tokens : inEstimate(this.provider.info.id, this.runModel, tokens);
+	}
+
+	/** Whether what a step would send has grown past the point where older turns are summarized. */
+	private overThreshold(messages: ChatMessage[]): boolean {
+		return shouldCompact(this.pruned(this.outgoing(messages)), this.inEstimate(this.contextWindow), this.inEstimate(this.contextBudget), this.compactTrigger, this.toolOverhead() + this.reasoningOverhead(messages));
+	}
+
+	/** Remembers the file a successful call changed, a delegate's included. */
+	private noteChanged(call: ToolCall, isError: boolean): void {
+		const path = call.args.path ?? call.args.file_path;
+		if (!isError && WRITE_TOOLS.includes(call.name) && typeof path === 'string' && path) {
+			this.changedFiles.add(path.replace(/\\/g, '/').replace(/^\.\//, ''));
+		}
 	}
 
 	/**
@@ -1714,7 +1800,7 @@ export class AgentRunner {
 		// The tool schemas ride along with every request, so the conversation only gets what
 		// is left of the budget after them. Floored, so a huge MCP toolset degrades into a
 		// short conversation rather than into no conversation at all.
-		const ask = (budget: number) => this.provider.runAgentStep!({
+		const ask = (budget: number) => this.counted(() => ({
 			messages: this.forSending(messages, budget),
 			tools: this.tools(),
 			model: params.model,
@@ -1725,7 +1811,7 @@ export class AgentRunner {
 			onToken: delta => callbacks.onToken(delta),
 			onNotice: text => callbacks.onNote(text),
 			effort: params.effort,
-		});
+		}));
 		// Backends state their per-request token allowance on every response, so from the
 		// second request onward the ceiling is known rather than guessed. Applied here, before
 		// the request is built, so a run that started inside the allowance never grows out of
@@ -1763,8 +1849,11 @@ export class AgentRunner {
 					throw err;
 				}
 				this.contextHalvings++;
-				const before = this.contextBudget;
-				this.contextBudget = Math.max(this.contextFloor, Math.floor(this.contextBudget / 2));
+				// What was sent, when that was less than the budget allowed: half of an allowance that was
+				// never used up would send the same request again.
+				const sent = Math.ceil((this.lastPromptTokens + this.toolOverhead()) * this.contextBudget / Math.max(1, this.inEstimate(this.contextBudget)));
+				const before = Math.min(this.contextBudget, sent);
+				this.contextBudget = Math.max(this.contextFloor, Math.floor(before / 2));
 				callbacks.onNote(`The conversation outgrew the model's context window — request budget cut from ~${round1k(before)}k to ~${round1k(this.contextBudget)}k tokens, trimming older tool output and retrying (${this.contextHalvings}/${MAX_CONTEXT_HALVINGS}).`);
 			}
 			// The smaller budget may no longer carry the full prompt, and trimming cannot
@@ -1819,7 +1908,7 @@ export class AgentRunner {
 	private forSending(messages: ChatMessage[], budget: number): ChatMessage[] {
 		// What is left for the conversation once the tool schemas have taken their cut —
 		// they ride on every request, so budgeting the messages alone understates it.
-		const conversationBudget = Math.max(this.contextFloor, budget - this.toolOverhead() - this.reasoningOverhead(messages));
+		const conversationBudget = Math.max(Math.min(this.contextFloor, this.inEstimate(this.contextFloor)), this.inEstimate(budget) - this.toolOverhead() - this.reasoningOverhead(messages));
 		// Measured after both passes, so the figure is what the provider was actually asked
 		// to read rather than what the run is holding.
 		const sent = this.measured(trimMessages(this.pruned(this.outgoing(messages)), conversationBudget, this.request, this.keepOutput));
@@ -1968,6 +2057,7 @@ export class AgentRunner {
 	 */
 	private forgetElidedReads(before: ChatMessage[], after: ChatMessage[]): void {
 		const elided = elidedToolCallIds(before, after);
+		this.redeliverRules(before, after, elided);
 		if (!elided.length || !this.answeredReads.size) {
 			return;
 		}
@@ -1979,6 +2069,31 @@ export class AgentRunner {
 				}
 			}
 		}
+	}
+
+	/**
+	 * Lets a folder's rules be delivered again when the result that carried them has been dropped
+	 * outright. A shortened result keeps them (see `keepTail`). Once for each such result.
+	 */
+	private redeliverRules(before: ChatMessage[], after: ChatMessage[], elided: readonly string[]): void {
+		const carrying = elided.length ? before.filter(m => m.keepTail && m.toolCallId && elided.includes(m.toolCallId) && !this.rulesLost.has(m.toolCallId)) : [];
+		const sent = new Set(carrying.length ? after.map(m => m.toolCallId) : []);
+		for (const m of carrying) {
+			if (!sent.has(m.toolCallId)) {
+				this.rulesLost.add(m.toolCallId!);
+				this.nestedRules.reset();
+			}
+		}
+	}
+
+	/** One model step, with the prompt size its provider reports taken into account from the next step on. */
+	private counted(request: () => AgentRequest): Promise<AgentStep> {
+		const built = request();
+		const estimated = this.lastPromptTokens + this.toolOverhead() + this.reasoningOverhead(built.messages);
+		return withUsage(
+			usage => noteTokens(this.provider.info.id, built.model, estimated, promptTokens(usage)),
+			() => this.provider.runAgentStep!(built),
+		);
 	}
 
 	/**
@@ -2057,7 +2172,7 @@ export class AgentRunner {
 	 * cap would not bind.
 	 */
 	private toolLimits(): ToolLimits {
-		const conversation = Math.max(MIN_STATED_CONTEXT_TOKENS, this.contextBudget - this.toolOverhead());
+		const conversation = Math.max(MIN_STATED_CONTEXT_TOKENS, this.inEstimate(this.contextBudget) - this.toolOverhead());
 		return { maxReadChars: Math.floor(conversation * CHARS_PER_TOKEN * MAX_READ_SHARE), outputs: this.outputs, seen: this.seen, owner: this.owner };
 	}
 
@@ -2168,7 +2283,8 @@ export class AgentRunner {
 			// with a saving it had partly spent. No tool schemas here — this call carries none.
 			this.totalPromptTokens += estimateMessagesTokens(toSummarize);
 			this.requestCount++;
-			const cappedMaxTokens = Math.min(maxTokens, this.outputCap ?? maxTokens);
+			const wanted = maxTokens + summaryThinkingRoom(this.provider.info.id, params.model);
+			const cappedMaxTokens = Math.min(wanted, this.outputCap ?? wanted);
 			let truncated = false;
 			const send = (apiKey: string) => this.provider.streamChat({
 				messages: toSummarize,
@@ -2205,7 +2321,7 @@ export class AgentRunner {
 			return { text: stripThinking(text), truncated, atLimit: cappedMaxTokens >= (this.outputCap ?? Infinity) };
 			// Bounded by the run's own conversation budget, less the summary it asks for.
 			// The summarizer carries no tool schemas, so `toolOverhead` is not deducted here.
-		}, this.keepHead, Math.max(MIN_STATED_CONTEXT_TOKENS, this.contextBudget - SUMMARY_MAX_TOKENS), this.request);
+		}, this.keepHead, Math.max(MIN_STATED_CONTEXT_TOKENS, this.inEstimate(this.contextBudget) - SUMMARY_MAX_TOKENS), this.request);
 	}
 
 	/**
@@ -2428,6 +2544,7 @@ export class AgentRunner {
 
 	/** Applies the run-wide bookkeeping a finished tool call implies. */
 	private recordToolOutcome(call: ToolCall, key: string, isRead: boolean, isError: boolean, outcome?: ToolResult): void {
+		this.noteChanged(call, isError);
 		if (isError) {
 			this.failedCalls.set(key, (this.failedCalls.get(key) ?? 0) + 1);
 		} else {
@@ -2522,13 +2639,13 @@ export class AgentRunner {
 			? await this.callMcp(call)
 			: await executeTool(call, this.approver, this.guardrails, this.toolLimits(), this.runSignal);
 		const fitted = this.fitOutput(call, outcome);
-		const result = (fitted.isError ? fitted.result : fitted.result + await this.rulesFor(call))
-			+ await this.postHook(call, fitted.result, fitted.isError, callbacks)
-			+ this.repeatReminder(call, key, fitted.isError);
+		const rules = fitted.isError ? '' : await this.rulesFor(call);
+		const after = await this.postHook(call, fitted.result, fitted.isError, callbacks) + this.repeatReminder(call, key, fitted.isError);
+		const result = fitted.result + rules + after;
 		const { isError } = fitted;
 		this.recordToolOutcome(call, key, isRead, isError, fitted);
 		callbacks.onToolEnd(call, result, isError);
-		return { call, result, isError, images: fitted.images };
+		return { call, result, isError, images: fitted.images, ...(rules ? { keepTail: rules + after } : {}) };
 	}
 
 	/**
@@ -2576,12 +2693,13 @@ export class AgentRunner {
 		for (let i = 0; i < planned.length; i++) {
 			const { call, key, refusal } = planned[i];
 			const { isError, images } = results[i];
-			const result = isError || refusal !== undefined ? results[i].result : results[i].result + await this.rulesFor(call);
+			const rules = isError || refusal !== undefined ? '' : await this.rulesFor(call);
+			const result = results[i].result + rules;
 			if (refusal === undefined) {
 				this.recordToolOutcome(call, key, true, isError);
 			}
 			callbacks.onToolEnd(call, result, isError);
-			outcomes.push({ call, result, isError, images });
+			outcomes.push({ call, result, isError, images, ...(rules ? { keepTail: rules } : {}) });
 		}
 		return outcomes;
 	}
@@ -2662,10 +2780,6 @@ export class AgentRunner {
 			maxOutputTokens: this.outputCap,
 			contextWindow: this.contextWindow,
 			keepHead: 2,
-			// Not an unconditional push-back any more: every delegate paid an extra round
-			// trip just to be asked whether it was finished. Open todos, unverified writes
-			// and announced-but-not-taken actions still nudge it, like any other run.
-			expectsWork: false,
 			// The delegate gets what is *left* of the parent's wall clock, not a fresh
 			// allowance: a fresh one would let a chain of sub-agents multiply the ceiling
 			// out, which is the same mistake the step budget used to make. Floored at one
@@ -2719,6 +2833,7 @@ export class AgentRunner {
 					},
 					onToolEnd: (c, r, e) => {
 						log.push(`  ${e ? '⚠ ' : ''}${truncate(r, 300)}`);
+						this.noteChanged(c, e);
 						callbacks.onToolEnd({ ...c, id: `${call.id}/${c.id}` }, r, e, call.id);
 					},
 					// Surfaced to the user too: a sub-agent that quietly ran out of budget

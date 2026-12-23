@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { ChatMessage } from '../providers/types';
-import { COMPACT_MARKER, dropOrphanToolResults, estimateMessagesTokens, stepStart, trimMessages } from './context';
+import { COMPACT_MARKER, dropOrphanToolResults, estimateMessagesTokens, estimateTokens, stepStart, trimMessages } from './context';
 
 export { COMPACT_MARKER };
 
@@ -62,6 +62,14 @@ const MIN_COMPACTABLE = 4;
  * this much.
  */
 export const SUMMARY_MAX_TOKENS = 1_500;
+
+/** Reply room for the second try at a summary: most of it is there for models that think out loud first. */
+const RETRY_MAX_TOKENS = 8_000;
+
+/** {@link RETRY_MAX_TOKENS}, less where the whole request is small: the room comes off what the summarizer may read. */
+function retryRoom(maxInputTokens: number | undefined): number {
+	return maxInputTokens ? Math.min(RETRY_MAX_TOKENS, Math.max(SUMMARY_MAX_TOKENS * 2, Math.floor(maxInputTokens / 4))) : RETRY_MAX_TOKENS;
+}
 
 /** Appended to a summary the reply limit cut off, so its missing end is not read as "nothing else". */
 const CUT_SUMMARY_NOTE = '[this summary was cut off by the output limit; check the files for anything it does not mention]';
@@ -186,6 +194,9 @@ function flattenToolTurns(messages: ChatMessage[]): ChatMessage[] {
 	});
 }
 
+/** Tokens {@link flattenToolTurns} may add to one turn. */
+const FLATTEN_COST = 8;
+
 /** Compact, non-throwing rendering of tool arguments for the summarizer transcript. */
 function safeArgs(args: Record<string, unknown>): string {
 	try {
@@ -231,7 +242,7 @@ function firstTurnEnd(messages: ChatMessage[]): number {
  * which covers what came after it too: placed last, it read as newer than a later "stop, do it
  * the other way" that the summary had already taken in.
  *
- * A summary cut off by the reply limit is asked for once more with twice the room, since what
+ * A summary cut off by the reply limit is asked for once more with more room, since what
  * goes missing is its end: the verification state and the pending work.
  */
 export async function compactMessages(
@@ -259,7 +270,7 @@ export async function compactMessages(
 	// transcript of many small tool turns it was a 300-token overshoot, which is exactly the
 	// margin a tight per-request allowance does not have.
 	const payload = [
-		...flattenToolTurns(bounded ? trimMessages(slice, maxInputTokens) : slice),
+		...flattenToolTurns(bounded ? trimMessages(slice, Math.max(1, maxInputTokens - FLATTEN_COST * slice.length - estimateTokens(SUMMARY_PROMPT) - 4)) : slice),
 		{ role: 'user' as const, content: SUMMARY_PROMPT },
 	];
 	const ask = async (reply: number): Promise<SummaryReply> => {
@@ -271,7 +282,7 @@ export async function compactMessages(
 	try {
 		let got = await ask(SUMMARY_MAX_TOKENS);
 		if (got.truncated && !got.atLimit) {
-			const again = await ask(SUMMARY_MAX_TOKENS * 2).catch(() => undefined);
+			const again = await ask(retryRoom(bounded ? maxInputTokens : undefined)).catch(() => undefined);
 			got = again?.text ? again : got;
 		}
 		summary = got.text && got.truncated ? `${got.text}\n\n${CUT_SUMMARY_NOTE}` : got.text;

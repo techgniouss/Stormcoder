@@ -45,6 +45,16 @@ export class OutputStore {
 	private total = 0;
 	private next = 1;
 
+	/**
+	 * Starts another run of the same chat. What is kept stays readable, since its ids stand in the
+	 * conversation; calls are forgotten, because providers that number them start again from zero.
+	 * `after` is the highest number the conversation mentions, so no old id comes to mean something new.
+	 */
+	nextRun(after: number): void {
+		this.byCall.clear();
+		this.next = Math.max(this.next, after + 1);
+	}
+
 	/** Keeps `text` and returns its id. */
 	save(text: string): string {
 		const body = text.length > MAX_KEPT_OUTPUT ? sliceText(text, -MAX_KEPT_OUTPUT) : text;

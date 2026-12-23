@@ -208,14 +208,13 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 	assert.strictEqual(ends.at(-1), '', 'the restating reply is not displayed');
 }
 
-// 1e. A run handed work (Auto's implementer, which is given a plan and told to carry it
-// out) is always pushed back on. "Already done" with no tool call is the claim worth a
-// round trip to test — the chat-turn reading above must not let that phase opt out.
+// 1e. "Already done" with no tool call ends the run, for Auto's implementer as for anyone else:
+// asking every such run whether it is finished cost a request and got the same answer again.
 {
 	const provider = fakeProvider([
 		{ content: 'That is already implemented.', toolCalls: [] },
 	]);
-	const runner = new AgentRunner(provider, approver, 10, { expectsWork: true });
+	const runner = new AgentRunner(provider, approver, 10);
 	const result = await runner.run([{ role: 'user', content: 'implement the plan' }], params, noopCallbacks());
 	assert.deepStrictEqual(result, { reason: 'done' });
 	assert.strictEqual(provider.seen.length, 1, 'no blanket nudge, even for a run handed work');
@@ -2848,6 +2847,74 @@ const provInfo = { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatt
 	const last = ids.at(-1);
 	assert.equal(last.length, 2, 'both recovered calls are in the history');
 	assert.equal(new Set(last).size, 2, `recovered call ids are unique: ${last}`);
+}
+
+// 17. Compacting mid-run puts the files changed so far under the summary, by code.
+{
+	const { resetTokenRatios } = await import(new URL('../out/agent/tokenRatio.js', import.meta.url));
+	resetTokenRatios();
+	const write = i => ({ content: 'x'.repeat(4_000), toolCalls: [{ id: `w${i}`, name: 'write_file', args: { path: `./gen/f${i}.ts`, content: 'y' } }] });
+	const provider = fakeProvider([write(0), write(1), write(2), write(3), write(4), write(5), write(6), write(7), { content: 'All finished.', toolCalls: [] }]);
+	provider.streamChat = async request => { request.onToken('SUMMARY'); return { finishReason: 'stop' }; };
+	const sent = [];
+	const step = provider.runAgentStep;
+	provider.runAgentStep = async request => { sent.push(request.messages); return step.call(provider, request); };
+	const runner = new AgentRunner(provider, approver, 20, { guardrails: { ...guardrails, approval: 'yolo' }, contextWindow: 20_000, maxContextTokens: 16_000 });
+	await runner.run([{ role: 'system', content: 'S' }, { role: 'user', content: 'go' }], params, noopCallbacks());
+	const summary = sent.flat().find(x => x.content.includes('## Files changed so far in this run'));
+	assert.ok(summary, 'the list is under the summary');
+	assert.match(summary.content, /- gen\/f0\.ts\n- gen\/f1\.ts/);
+	// What the next message is told: this run's turns after the request, none of the loop's own prompts.
+	const turns = runner.transcript();
+	assert.ok(turns.some(t => t.content === 'All finished.') && !turns.some(t => /^Before you finish|have not verified/.test(t.content)));
+	assert.ok(turns.every(t => t.role !== 'system' && t.content !== 'go'));
+}
+
+// 18. A read-only run on its last step is told to answer, so what it read is not thrown away.
+{
+	const read = i => ({ content: '', toolCalls: [{ id: `r${i}`, name: 'read_file', args: { path: 'a.ts', offset: i + 1 } }] });
+	const provider = fakeProvider([read(0), read(1), { content: 'The answer.', toolCalls: [] }]);
+	const runner = new AgentRunner(provider, approver, 3, { readOnly: true });
+	const result = await runner.run([{ role: 'user', content: 'look' }], params, noopCallbacks());
+	assert.equal(result.reason, 'done');
+	assert.match(provider.seen[2].at(-1), /last step of this turn/);
+	assert.ok(!runner.transcript().some(t => /last step/.test(t.content)), 'the prompt is not part of what is remembered');
+}
+
+// 19. The estimate is corrected by what the provider says a prompt really weighed.
+{
+	const { resetTokenRatios, tokenRatio } = await import(new URL('../out/agent/tokenRatio.js', import.meta.url));
+	const { reportUsage } = await import(new URL('../out/usage/usageLog.js', import.meta.url));
+	resetTokenRatios();
+	const sizes = [];
+	const provider = fakeProvider([]);
+	const steps = [{ content: 'a', toolCalls: [{ id: 'c1', name: 'read_file', args: { path: 'a.ts' } }] }, { content: 'done', toolCalls: [] }];
+	provider.runAgentStep = async request => {
+		const estimated = m.estimateMessagesTokens(request.messages) + m.estimateToolsTokens(request.tools);
+		sizes.push(m.estimateMessagesTokens(request.messages));
+		reportUsage('fake', request.model, { input: estimated * 2, output: 1, cacheRead: estimated, cacheWrite: 0 });
+		return steps.shift();
+	};
+	const history = Array.from({ length: 30 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'z'.repeat(4_000) }));
+	await new AgentRunner(provider, approver, 5, { maxContextTokens: 40_000 }).run([{ role: 'system', content: 'S' }, ...history, { role: 'user', content: 'go' }], params, noopCallbacks());
+	assert.ok(Math.abs(tokenRatio('fake', params.model) - 3) < 0.05, `ratio ${tokenRatio('fake', params.model)}`);
+	assert.ok(sizes[0] > 25_000 && sizes[1] < 14_000, `the second request fits the real budget: ${sizes}`);
+	resetTokenRatios();
+}
+
+// 20. A refusal that names no limit halves what was SENT, not an allowance that was never used up.
+{
+	const provider = fakeProvider([]);
+	const sizes = [];
+	provider.runAgentStep = async request => {
+		sizes.push(m.estimateMessagesTokens(request.messages));
+		if (sizes.length === 1) { throw new Error('HTTP 400: Prompt exceeds max length'); }
+		return { content: 'ok', toolCalls: [] };
+	};
+	const history = Array.from({ length: 40 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'z'.repeat(4_000) }));
+	const result = await new AgentRunner(provider, approver, 5, { maxContextTokens: 200_000 }).run([{ role: 'system', content: 'S' }, ...history, { role: 'user', content: 'go' }], params, noopCallbacks());
+	assert.equal(result.reason, 'done');
+	assert.ok(sizes[1] < sizes[0] * 0.6, `${sizes}`);
 }
 
 console.log('test-agent-loop: all assertions passed');

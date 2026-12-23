@@ -57,6 +57,19 @@ assert.equal(isSimpleRequest('rename the foo button label to Save', { previousAs
 assert.equal(isQuestionOnly('why does the build fail?'), true);
 assert.equal(isQuestionOnly('can you fix the build?'), false);
 assert.equal(isSimpleRequest('why does the build fail?'), true);
+// Whatever is attached and whatever was said before, a question is answered, not planned.
+{
+	const after = { previousAssistant: '1. do a\n2. do b\n' + 'x'.repeat(700), historyLength: 9 };
+	for (const ask of ['what does parseToken() do?', 'Explain @src/auth.ts', 'why is this button misaligned?', 'thanks, looks good', 'Thank you!', 'Was macht diese Funktion?', 'これは何をしますか？', 'why does this fail?\nError: x\n  at y\nany idea?']) {
+		assert.equal(isSimpleRequest(ask, { ...after, hasContext: true, hasImages: true }), true, ask);
+		assert.equal(isQuestionOnly(ask), true, ask);
+	}
+	for (const work of ['When I click Save nothing happens', 'Where the logo is, put our new icon', 'explain this function and fix it', 'why does the build fail? fix it', "why don't you rename it?", 'thanks, now add tests', 'what to do:\n- rename a\n- rename b']) {
+		assert.equal(isQuestionOnly(work), false, work);
+	}
+	assert.equal(isSimpleRequest('rename the foo button label to Save', after), true, 'a small change of its own is not an answer to a plan');
+	assert.equal(isSimpleRequest('sounds good, go ahead with the plan please', after), false);
+}
 // Triage is language-robust without a model call: English keyword lists prove nothing for other
 // languages, so non-English text plans (never "simple") and multi-part signals are language-free.
 for (const foreign of [

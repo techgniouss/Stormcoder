@@ -146,4 +146,15 @@ for (const id of ['foo-o3', 'bar/baz-o4-mini', 'pro1']) {
 	assert.strictEqual(m.contextWindowFor(id), 64_000, `not an o-series model: ${id}`);
 }
 
+// A million-token model is summarized at about 200k, unless the user pinned a figure.
+{
+	const { compactionWindowFor, summaryThinkingRoom } = await import(new URL('../out/agent/contextWindow.js', import.meta.url));
+	assert.equal(Math.round(compactionWindowFor('gemini-3-pro') * 0.7), 199_500);
+	assert.equal(compactionWindowFor('x', [{ id: 'x', contextLength: 2_000_000 }]), compactionWindowFor('gemini-3-pro'));
+	assert.equal(compactionWindowFor('claude-opus-5'), 200_000);
+	assert.equal(compactionWindowFor('gemini-3-pro', undefined, 900_000), 900_000);
+	assert.ok(summaryThinkingRoom('anthropic', 'claude-opus-5') > 0);
+	assert.equal(summaryThinkingRoom('groq', 'llama-3.3-70b'), 0);
+}
+
 console.log('test-context-window: all assertions passed');
