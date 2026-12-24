@@ -234,7 +234,7 @@ if (process.platform === 'win32') {
 		await stopAll(Array.from({ length: 6 }, (_, i) => 250 + round * 20 + i * 200), `stop-${round}`);
 	}
 	await new Promise(r => setTimeout(r, 8_000));
-	const left = spawnSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*${mark}*' } | ForEach-Object { "$($_.ProcessId) parent $($_.ParentProcessId) $($_.Name) $($_.CommandLine)" }`], { encoding: 'utf8' }).stdout.trim();
+	const left = spawnSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and ($_.CommandLine -like '*${mark}*' -or ($_.Name -eq 'cygwin-console-helper.exe' -and -not (Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue))) } | ForEach-Object { "$($_.ProcessId) parent $($_.ParentProcessId) $($_.Name) $($_.CommandLine)" }`], { encoding: 'utf8' }).stdout.trim();
 	assert.strictEqual(left, '', 'still running 8 s after Stop');
 }
 

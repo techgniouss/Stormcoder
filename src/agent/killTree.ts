@@ -12,13 +12,15 @@ const MARK = 'STORMCODER_COMMAND';
 /** How often what is left of a stopped command is looked for, and how many looks in a row must find nothing. */
 const MAX_LOOKS = 10;
 const QUIET_LOOKS = 2;
-const LOOK_TIMEOUT_MS = 5_000;
+const LOOK_TIMEOUT_MS = 15_000;
+/** What a look prints at its end. One that did not get there says nothing about what is left. */
+const LOOKED = 'looked';
 /** Longest an app that is quitting is held up by the commands it ends. */
 const QUIT_TIMEOUT_MS = 8_000;
 
 /** Prints the Windows process id of every Git Bash process whose environment holds one of the marks given. */
 const SCAN = 'for p in /proc/[0-9]*; do e=(); mapfile -d "" -t e 2>/dev/null <"$p/environ" || continue; '
-	+ `for v in "\${e[@]}"; do case "$v" in ${MARK}=*) for m in "$@"; do if [ "$v" = "$m" ]; then read -r w <"$p/winpid" && echo "$w"; fi; done; break;; esac; done; done 2>/dev/null; exit 0`;
+	+ `for v in "\${e[@]}"; do case "$v" in ${MARK}=*) for m in "$@"; do if [ "$v" = "$m" ]; then read -r w <"$p/winpid" && echo "$w"; fi; done; break;; esac; done; done 2>/dev/null; echo ${LOOKED}`;
 
 /** What is known of a command started through {@link startMarked}, to find what it left behind. */
 interface Started {
@@ -39,10 +41,12 @@ export interface Ending {
 	readonly marks: readonly string[];
 	/** Nothing made before this belongs to them. */
 	readonly since: number;
-	/** Process ids that were theirs. Windows goes on naming them as the parent of whatever they started. */
-	readonly gone: Set<string>;
-	/** When the last of `gone` ended: an id can go to a stranger afterwards. */
-	until: number;
+	/**
+	 * Process ids that were theirs, with the time in which a child of that id is theirs too. Windows
+	 * goes on naming an ended process as the parent of whatever it started, and gives its id to a
+	 * stranger sooner or later, so no id counts for longer than it is known to have been theirs.
+	 */
+	readonly gone: Map<string, { readonly from: number; readonly until: number }>;
 }
 
 /** Ends that are still being seen to; quitting has to finish them. */
@@ -105,10 +109,24 @@ export function killTree(child: ChildProcess, signal: NodeJS.Signals = 'SIGTERM'
 async function endInBackground(ending: Ending): Promise<void> {
 	const steps = endingSteps(ending, QUIET_LOOKS);
 	for (let next = steps.next(); !next.done;) {
-		next = steps.next(await Promise.all(next.value.map(step => new Promise<string>(resolve => {
-			execFile(step.file, step.args, { windowsHide: true, timeout: LOOK_TIMEOUT_MS }, (_err, stdout) => resolve(String(stdout ?? '')));
-		}))));
+		next = steps.next(await Promise.all(next.value.map(run)));
 	}
+}
+
+/** What a program printed; '' when it cannot be started. */
+function run(step: Step): Promise<string> {
+	return new Promise(resolve => {
+		try {
+			execFile(step.file, step.args, { windowsHide: true, timeout: LOOK_TIMEOUT_MS, env: plainEnv() }, (_err, stdout) => resolve(String(stdout ?? '')));
+		} catch {
+			resolve(''); // a program the system's policy forbids throws instead of reporting back
+		}
+	});
+}
+
+/** The environment without the module folders of a newer PowerShell, from which Windows' own cannot load its commands. */
+function plainEnv(): NodeJS.ProcessEnv {
+	return Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'psmodulepath'));
 }
 
 /**
@@ -128,13 +146,15 @@ export function killTreesNow(children: readonly ChildProcess[]): void {
 	}
 	const now = endingOf([...new Set([...running, ...before.flatMap(e => e.children)])]);
 	for (const e of before) {
-		e.gone.forEach(pid => now.gone.add(pid));
-		now.until = Math.max(now.until, e.until);
+		e.gone.forEach((time, pid) => now.gone.set(pid, time));
 	}
 	const deadline = Date.now() + QUIT_TIMEOUT_MS;
 	const steps = endingSteps(now, 1);
 	for (let next = steps.next(); !next.done && Date.now() < deadline;) {
-		next = steps.next(next.value.map(step => String(spawnSync(step.file, step.args, { windowsHide: true, timeout: LOOK_TIMEOUT_MS }).stdout ?? '')));
+		next = steps.next(next.value.map(step => {
+			const left = deadline - Date.now();
+			return left > 0 ? String(spawnSync(step.file, step.args, { windowsHide: true, timeout: left, env: plainEnv() }).stdout ?? '') : '';
+		}));
 	}
 }
 
@@ -145,8 +165,11 @@ function endingOf(children: readonly ChildProcess[]): Ending {
 		bash: known.find(k => k?.bash)?.bash,
 		marks: known.flatMap(k => k?.mark ?? []),
 		since: Math.min(...known.map(k => k?.startedAt ?? Date.now())),
-		gone: new Set(children.map(c => String(c.pid))),
-		until: Math.max(0, ...known.map(k => k?.exitedAt ?? 0)),
+		// A shell that still runs is added once it has been ended.
+		gone: new Map(children.flatMap((c, i) => {
+			const k = known[i];
+			return k?.exitedAt === undefined ? [] : [[String(c.pid), { from: k.startedAt, until: k.exitedAt }] as const];
+		})),
 	};
 }
 
@@ -160,19 +183,28 @@ function endingOf(children: readonly ChildProcess[]): Ending {
  */
 export function* endingSteps(ending: Ending, quietLooks: number): Generator<readonly Step[], void, readonly string[]> {
 	const kill = (pids: readonly string[]): Step => ({ file: 'taskkill', args: [...pids.flatMap(pid => ['/pid', pid]), '/T', '/F'] });
-	/** Taskkill names each process it ended and its parent. The parent can be this app, which is nobody's leftover. */
-	const note = (pids: readonly string[], printed: string): void => {
+	/**
+	 * Taskkill names each process it ended and its parent. The parent can be this app, which is
+	 * nobody's leftover. What such a process started before this taskkill, that one saw itself.
+	 */
+	const note = (pids: readonly string[], printed: string, from: number): void => {
+		const until = Date.now();
 		for (const pid of [...pids, ...printed.match(/\d+/g) ?? []]) {
-			if (pid !== String(process.pid)) {
-				ending.gone.add(pid);
+			if (pid !== String(process.pid) && !ending.gone.has(pid)) {
+				ending.gone.set(pid, { from, until });
 			}
 		}
-		ending.until = Date.now();
 	};
 	const roots = ending.children.filter(stillRuns);
 	if (roots.length) {
-		const pids = roots.map(c => String(c.pid));
-		note(pids, (yield [kill(pids)])[0] ?? '');
+		const from = Date.now();
+		const printed = (yield [kill(roots.map(c => String(c.pid)))])[0] ?? '';
+		// Taskkill was refused or is missing: the shell itself can still be ended from here.
+		roots.filter(stillRuns).forEach(c => c.kill());
+		for (const c of roots) {
+			ending.gone.set(String(c.pid), { from: started.get(c)?.startedAt ?? from, until: Date.now() });
+		}
+		note([], printed, from);
 	}
 	for (let look = 0, quiet = 0; look < MAX_LOOKS && quiet < quietLooks; look++) {
 		const printed = yield [
@@ -182,13 +214,12 @@ export function* endingSteps(ending: Ending, quietLooks: number): Generator<read
 		const pids = [...new Set(printed.flatMap(text => text.split(/\s+/).filter(word => /^\d+$/.test(word))))].filter(pid => pid !== String(process.pid));
 		if (pids.length) {
 			quiet = 0;
-			note(pids, (yield [kill(pids)])[0] ?? '');
-		} else {
+			const from = Date.now();
+			note(pids, (yield [kill(pids)])[0] ?? '', from);
+		} else if (printed.every(text => text.includes(LOOKED))) {
 			quiet++;
 		}
 	}
-	// Taskkill was refused or is missing: the shell itself can still be ended from here.
-	roots.filter(stillRuns).forEach(c => c.kill());
 }
 
 function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
@@ -209,21 +240,21 @@ function powerShell(): string {
 }
 
 /**
- * Prints the ids of what the processes in `gone` left running: made since the command started, by
- * one of them, before it ended. Also the helpers with which Git Bash makes a program's hidden
- * console. One whose program was stopped in that very moment waits for it for ever, with the
- * project folder in use. Windows can put `\\?\` before a helper's path.
+ * Prints the ids of what the processes in `gone` left running: made by one of them, in its time.
+ * Also the helpers with which Git Bash makes a program's hidden console. One whose program was
+ * stopped in that very moment waits for it for ever, with the project folder in use. Windows can
+ * put `\\?\` before a helper's path.
  */
 function leftoverScript(ending: Ending): string {
 	const git = ending.bash?.replace(/\//g, '\\').replace(/(\\usr)?\\bin\\[^\\]+$/i, '\\').replace(/'/g, "''");
-	return `$gone = @{${[...ending.gone].map(pid => `'${pid}'=1`).join(';')}}; $made = @{}; `
-		+ '$all = @(Get-CimInstance Win32_Process | Where-Object { $_.CreationDate } | ForEach-Object { '
+	return `$gone = @{${[...ending.gone].map(([pid, { from, until }]) => `'${pid}'=@(${from - 5},${until})`).join(';')}}; $made = @{}; `
+		+ '$all = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,Name,ExecutablePath -ErrorAction Stop | Where-Object { $_.CreationDate } | ForEach-Object { '
 		+ '$t = ($_.CreationDate.ToUniversalTime().Ticks - 621355968000000000) / 10000; $made[[string]$_.ProcessId] = $t; '
 		+ '@{ id = [string]$_.ProcessId; parent = [string]$_.ParentProcessId; made = $t; name = $_.Name; path = [string]$_.ExecutablePath } }); '
 		+ `foreach ($p in $all) { if ($p.made -lt ${ending.since - 5}) { continue }; `
 		// A parent that is younger than its child is a stranger with a used id.
 		+ '$orphan = -not $made.ContainsKey($p.parent) -or $made[$p.parent] -gt $p.made; '
-		+ `if ($orphan -and $gone[$p.parent] -and $p.made -le ${ending.until}) { $p.id }`
+		+ '$time = $gone[$p.parent]; if ($orphan -and $time -and $p.made -ge $time[0] -and $p.made -le $time[1]) { $p.id }'
 		+ (git ? ` elseif ($orphan -and $p.name -eq 'cygwin-console-helper.exe' -and ($p.path -replace '^\\\\\\\\\\?\\\\', '').StartsWith('${git}', 'OrdinalIgnoreCase')) { $p.id }` : '')
-		+ ' }';
+		+ ` }; '${LOOKED}'`;
 }
