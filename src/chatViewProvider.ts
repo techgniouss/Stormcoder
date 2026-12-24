@@ -7000,8 +7000,7 @@ ${CHAT_APP_HTML}
 	 */
 	dispose(): void {
 		this.saveForExit();
-		// A run still going when the folder changes or the app quits must be stopped, or its child process keeps working.
-		// The commands first, and all of them: an abort would only begin to end them, and nothing it learns gets here any more.
+		// Before the runs: an abort only begins to end a command, and there is no time to finish.
 		stopBackgroundCommands();
 		for (const controller of this.activeRequests.values()) {
 			controller.abort();
