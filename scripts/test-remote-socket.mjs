@@ -97,6 +97,8 @@ import {
 		assert.ok(pending.closeRequested && sockets.length >= 3, 'a hung handshake is abandoned and retried');
 
 		// A very late close event from the first socket changes nothing.
+		// The newest one may just have been given up as well, with its replacement about to be dialed.
+		while (sockets.at(-1).closeRequested) { await wait(1); }
 		const current = sockets.at(-1);
 		current.open();
 		const before = statuses.length;

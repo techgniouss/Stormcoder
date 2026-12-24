@@ -369,8 +369,9 @@ try {
 	const meter = chat.locator('#contextMeter');
 	assert.match(await meter.getAttribute('aria-label'), /^Context \d+% full$/);
 	assert.equal(await meter.locator('.meter-label').textContent(), '', 'no figure while there is room');
-	await meter.press('Enter');
 	const popover = chat.locator('#contextPopover');
+	// Changing the chat ends with the focus in the message box, which can come between the focus and the key here.
+	for (let i = 0; i < 5 && !await popover.isVisible(); i++) { await meter.press('Enter'); await wait(300); }
 	await popover.getByText('Rules, memory, skills').waitFor();
 	assert.match(await popover.locator('.meter-head').textContent(), /of 29k tokens\d+%/);
 	await shot('context-meter');
