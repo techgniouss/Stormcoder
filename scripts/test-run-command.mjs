@@ -11,6 +11,7 @@
 // whole output and kills the child when the buffer overflows, so a verbose-but-successful
 // build came back as "killed, exit status unknown" and the agent re-ran it forever.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import Module from 'node:module';
 import os from 'node:os';
@@ -218,6 +219,23 @@ if (process.platform !== 'win32') {
 		if (size(file) !== then) { survivors.push(after); }
 	}));
 	assert.deepStrictEqual(survivors, [], 'still running after being stopped this many ms in');
+}
+
+// The same, many times over: npm hands over to cmd and that to node about half a second in, and what
+// was started in the moment its parent was ended belonged to nobody. Seen as 2 of 24 stops on a real PC.
+if (process.platform === 'win32') {
+	const mark = `stopped-${process.pid}`;
+	const stopAll = async (delays, owner) => Promise.all(delays.map(async (after, i) => {
+		const { backgroundId: id } = await inRun('run_command', { command: `npm run beat -- ${mark}-${owner}-${i}`, background: true }, { ...limits, owner });
+		await new Promise(r => setTimeout(r, after));
+		await inRun('command_output', { id, stop: true }, { ...limits, owner });
+	}));
+	for (let round = 0; round < 5; round++) {
+		await stopAll(Array.from({ length: 6 }, (_, i) => 350 + round * 40 + i * 200), `stop-${round}`);
+	}
+	await new Promise(r => setTimeout(r, 8_000));
+	const left = spawnSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*${mark}*' } | ForEach-Object { "$($_.ProcessId) parent $($_.ParentProcessId) $($_.Name) $($_.CommandLine)" }`], { encoding: 'utf8' }).stdout.trim();
+	assert.strictEqual(left, '', 'still running 8 s after Stop');
 }
 
 // Everything below plays the part of several chats, each with its own commands.
