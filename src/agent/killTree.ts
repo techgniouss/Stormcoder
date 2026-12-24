@@ -154,7 +154,7 @@ export function killTreesNow(children: readonly ChildProcess[]): void {
 		next = steps.next(next.value.map(step => {
 			const left = deadline - Date.now();
 			// A look never takes all of it: what it finds has to be ended too.
-			const timeout = step.file === 'taskkill' ? left : Math.min(left, Math.max(500, left / 2));
+			const timeout = step.file === 'taskkill' ? left : Math.min(left, Math.max(500, Math.floor(left / 2)));
 			return left > 0 ? String(spawnSync(step.file, step.args, { windowsHide: true, timeout, env: plainEnv() }).stdout ?? '') : '';
 		}));
 	}

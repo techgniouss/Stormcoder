@@ -393,7 +393,17 @@ if (process.platform !== 'win32') {
 
 // `["bash", "-lc", "…"]` is one command, not three steps.
 assert.match((await run({ command: ['bash', '-lc', 'echo one && echo two'] })).result, /one\r?\ntwo/);
-stopBackgroundCommands();
+// Quitting ends what still runs, there and then: nothing of it is left to be waited for.
+{
+	fs.writeFileSync(path.join(workspace, 'quit.js'), "require('fs').writeFileSync('quit.pid', String(process.pid)); setInterval(() => {}, 1000);");
+	fs.rmSync(path.join(workspace, 'quit.pid'), { force: true });
+	await inRun('run_command', { command: 'node quit.js', background: true }, { ...limits, owner: 'quitting' });
+	await until('it runs', () => fs.existsSync(path.join(workspace, 'quit.pid')) && alive('quit.pid'));
+	const from = Date.now();
+	stopBackgroundCommands();
+	assert.ok(Date.now() - from < 10_000, `quitting took ${Date.now() - from} ms`);
+	await until('it is gone', () => !alive('quit.pid'), 2_000);
+}
 assert.ok(SeenFiles);
 
 await removeWorkspace(workspace);
