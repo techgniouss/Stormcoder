@@ -49,7 +49,8 @@ export function offeredSkills(skills: readonly Skill[], trusted: boolean): Skill
 
 /** The list for the system prompt; '' when there is nothing to list. `active` are in the prompt whole. */
 export function skillList(skills: readonly Skill[], active: readonly string[], budgetTokens?: number): string {
-	const listed = skills.filter(s => !active.includes(s.id));
+	// The project's own first: with many personal ones the list is full before it gets to them.
+	const listed = skills.filter(s => !active.includes(s.id)).sort((a, b) => Number(b.source === 'file') - Number(a.source === 'file'));
 	if (!listed.length) {
 		return '';
 	}

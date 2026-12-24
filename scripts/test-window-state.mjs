@@ -27,6 +27,15 @@ const min = captureWindowState(window({ isMinimized: () => true }), { maximized:
 assert.deepEqual([min.maximized, min.width], [true, 1300]);
 // A file from an earlier version may say maximised and nothing about a size.
 assert.deepEqual(restoreWindowState({ theme: 'dark', maximized: true }, screens), { maximized: true, fullscreen: false, theme: 'dark' });
+// On a scaled display a window opens a little larger than asked. Left alone it is saved as asked, so it
+// does not grow from start to start; a side the user changed is saved as it is.
+const asked = { x: 100, y: 80, width: 1297, height: 897 };
+const got = { x: 100, y: 80, width: 1300, height: 900 };
+const size = (now, placed) => { const s = captureWindowState(window({ getNormalBounds: () => now }), undefined, placed); return [s.x, s.y, s.width, s.height]; };
+assert.deepEqual(size(got, { asked, got }), [100, 80, 1297, 897]);
+assert.deepEqual(size({ ...got, width: 1301 }, { asked, got }), [100, 80, 1297, 897], 'rounding once more is no change');
+assert.deepEqual(size({ ...got, x: 400, width: 1100 }, { asked, got }), [400, 80, 1100, 897]);
+assert.deepEqual(size(got, { asked: { width: 1297, height: 897 }, got }), [100, 80, 1297, 897], 'a window opened without a position');
 // Nonsense and unplugged displays.
 for (const raw of [undefined, null, 7, [], {}, { width: 'x', height: 3 }, { width: 100, height: 100 }, { width: 1e9, height: 900 }]) {
 	assert.equal(restoreWindowState(raw, screens).width, undefined);

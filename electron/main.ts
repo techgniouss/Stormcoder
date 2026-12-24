@@ -22,7 +22,7 @@ import { prepareViewHtml } from './viewHtml';
 import { folderArgument } from './launchArgs';
 import { buildMenu } from './menu';
 import { createNetFetch } from './netFetch';
-import { captureWindowState, MIN_HEIGHT, MIN_WIDTH, restoreWindowState, WindowState } from './windowState';
+import { captureWindowState, MIN_HEIGHT, MIN_WIDTH, Placement, restoreWindowState, WindowState } from './windowState';
 import { openLocalFile } from './openFile';
 import { UpdateService, UpdaterBackend } from '../host/updater';
 import * as extension from '../src/extension';
@@ -247,13 +247,16 @@ function savedTheme(raw: unknown): 'light' | 'dark' {
 	return t === 'light' || t === 'dark' ? t : nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
 }
 
+/** Where the window was opened; see {@link captureWindowState}. */
+let placed: Placement | undefined;
+
 /** Remembers where the window is. Also called as it moves, so a crash does not lose it. */
 function saveWindowState(): void {
 	if (!window || window.isDestroyed()) {
 		return;
 	}
 	try {
-		writeJsonFile(windowFile, captureWindowState(window, readJsonFile<WindowState | undefined>(windowFile, undefined)));
+		writeJsonFile(windowFile, captureWindowState(window, readJsonFile<WindowState | undefined>(windowFile, undefined), placed));
 	} catch (err) {
 		logMain('warn', 'the window position could not be saved', err instanceof Error ? err : String(err));
 	}
@@ -348,6 +351,7 @@ function createWindow(): void {
 			webSecurity: true,
 		},
 	});
+	placed = { asked: { x: b.x, y: b.y, width: b.width ?? 1280, height: b.height ?? 820 }, got: window.getNormalBounds() };
 	if (b.maximized) {
 		window.maximize();
 	}

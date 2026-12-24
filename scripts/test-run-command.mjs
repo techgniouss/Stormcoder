@@ -230,8 +230,8 @@ if (process.platform === 'win32') {
 		await new Promise(r => setTimeout(r, after));
 		await inRun('command_output', { id, stop: true }, { ...limits, owner });
 	}));
-	for (let round = 0; round < 5; round++) {
-		await stopAll(Array.from({ length: 6 }, (_, i) => 350 + round * 40 + i * 200), `stop-${round}`);
+	for (let round = 0; round < 10; round++) {
+		await stopAll(Array.from({ length: 6 }, (_, i) => 250 + round * 20 + i * 200), `stop-${round}`);
 	}
 	await new Promise(r => setTimeout(r, 8_000));
 	const left = spawnSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*${mark}*' } | ForEach-Object { "$($_.ProcessId) parent $($_.ParentProcessId) $($_.Name) $($_.CommandLine)" }`], { encoding: 'utf8' }).stdout.trim();

@@ -274,6 +274,7 @@ c.openChat('x'.repeat(201));
 	fs.mkdirSync(work, { recursive: true });
 	fs.mkdirSync(path.dirname(wt), { recursive: true });
 	git(work, 'init', '-q', '-b', 'main');
+	git(work, 'config', 'core.autocrlf', 'false');
 	fs.writeFileSync(path.join(work, 'app.ts'), 'v1\n');
 	git(work, 'add', '-A');
 	git(work, 'commit', '-q', '-m', 'first');

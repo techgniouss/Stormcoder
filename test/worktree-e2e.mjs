@@ -24,6 +24,8 @@ const host = await startHost({ mockPort: mock.port });
 const project = host.project;
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' });
 git(project, 'init', '-q', '-b', 'main');
+// Whatever the computer's own git setting says: the files are compared byte for byte.
+git(project, 'config', 'core.autocrlf', 'false');
 git(project, 'config', 'user.name', 'Test');
 git(project, 'config', 'user.email', 'test@example.com');
 fs.writeFileSync(path.join(project, 'README.md'), 'project\n');
@@ -31,11 +33,15 @@ fs.writeFileSync(path.join(project, '.gitignore'), '.stormcoder/\n');
 git(project, 'add', '-A');
 git(project, 'commit', '-q', '-m', 'first');
 
+/** Removes a folder. On Windows one that a program is just looking into (git, a virus scanner) goes a moment later. */
+const remove = dir => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+
 // A repository whose project is a subfolder, for the last part.
 const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-sub-'));
 fs.mkdirSync(path.join(repo, 'app'));
 fs.writeFileSync(path.join(repo, 'app', 'main.txt'), 'main\n');
 git(repo, 'init', '-q', '-b', 'main');
+git(repo, 'config', 'core.autocrlf', 'false');
 git(repo, 'add', '-A');
 git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'first');
 
@@ -284,11 +290,11 @@ try {
 		await reopen();
 		await run2('create two.txt');
 		await appears('two.txt');
-		fs.rmSync(path.join(checkout, 'app'), { recursive: true, force: true });
+		remove(path.join(checkout, 'app'));
 		await run2('create three.txt');
 		await appears('three.txt');
 		assert.deepEqual(fs.readdirSync(app).filter(n => n.endsWith('.txt')), ['main.txt'], 'nothing was written in the project');
-		fs.rmSync(checkout, { recursive: true, force: true });
+		remove(checkout);
 		await reopen();
 		await c2.getByText(/worktree folder is gone\. What was committed there is on branch stormcoder\//).first().waitFor({ timeout: 10000 });
 		await run2('create four.txt');
@@ -296,8 +302,8 @@ try {
 		assert.equal(await c2.locator('#input').inputValue(), 'create four.txt', 'what was typed is given back');
 		assert.equal(fs.existsSync(path.join(app, 'four.txt')), false);
 	} finally {
-		sub.stop();
-		fs.rmSync(repo, { recursive: true, force: true });
+		await sub.stop();
+		remove(repo);
 	}
 
 	assert.deepEqual(errors, [], 'no uncaught page errors');

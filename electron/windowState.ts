@@ -58,12 +58,31 @@ export interface WindowGeometry {
 	getNormalBounds(): Rect;
 }
 
-/** What to save for a window. Minimised says nothing about maximised, so then the earlier answer is kept. */
-export function captureWindowState(window: WindowGeometry, prior: WindowState | undefined): WindowState {
-	const { x, y, width, height } = window.getNormalBounds();
+/** Where a window was asked to open, and where the system then put it. */
+export interface Placement {
+	readonly asked: Partial<Rect>;
+	readonly got: Rect;
+}
+
+/** A difference this small between two readings is rounding, not the user. */
+const ROUNDING = 2;
+
+/**
+ * What to save for a window. Minimised says nothing about maximised, so then the earlier answer is kept.
+ *
+ * With the display scaled to 125 or 150 percent the system rounds a size up to whole pixels, so a
+ * window opens a few units larger than asked. Saving that made it grow at every start: a side the
+ * user has not changed since is saved as it was asked for.
+ */
+export function captureWindowState(window: WindowGeometry, prior: WindowState | undefined, placed?: Placement): WindowState {
+	const now = window.getNormalBounds();
+	const side = (key: keyof Rect): number => {
+		const asked = placed?.asked[key];
+		return asked !== undefined && Math.abs(now[key] - placed!.got[key]) <= ROUNDING ? asked : now[key];
+	};
 	const minimized = window.isMinimized();
 	return {
-		x, y, width, height,
+		x: side('x'), y: side('y'), width: side('width'), height: side('height'),
 		maximized: minimized ? prior?.maximized === true : window.isMaximized(),
 		fullscreen: minimized ? prior?.fullscreen === true : window.isFullScreen(),
 		theme: prior?.theme,

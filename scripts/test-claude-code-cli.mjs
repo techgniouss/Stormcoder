@@ -121,6 +121,40 @@ function baseRequest(overrides = {}) {
 	});
 }
 
+// 2a''. Both are there: warnings about the user's own setup on stderr, the reason on stdout. The reason is
+//       what is shown. A long answer that ended badly is not a reason, so then stderr is.
+{
+	const fails = async (stdout, stderr) => {
+		const child = new FakeChild();
+		spawnImpl = () => child;
+		const promise = new ClaudeCodeCliProvider().streamChat(baseRequest());
+		child.stderr.emit('data', stderr);
+		child.stdout.emit('data', stdout);
+		child.emit('close', 1, null);
+		return promise.then(() => '', err => err.message);
+	};
+	const message = await fails('API Error: Claude is unable to respond to this request.\n', 'warning: 2 plugins need a login\n');
+	assert.strictEqual(message, 'Claude Code CLI exited with code 1: API Error: Claude is unable to respond to this request.');
+	assert.match(await fails('a long answer '.repeat(100), 'connection lost'), /: connection lost\.$/);
+}
+
+// 2a'''. Claude refuses a prompt that asks for its reasoning in tags, so the prompt that goes to the CLI
+//        never has that part, in any mode, and has all the rest.
+{
+	const { modeDoctrine, personaBase } = await import(new URL('../out/persona/prompts.js', import.meta.url));
+	for (const mode of ['ask', 'plan', 'agent']) {
+		const system = `${personaBase('OS: x', 'House rule.')}\n\n${modeDoctrine(mode, {})}\n\nBe concise.`;
+		assert.match(system, /<thinking>/);
+		const child = new FakeChild();
+		spawnImpl = () => child;
+		const promise = new ClaudeCodeCliProvider().streamChat(baseRequest({ messages: [{ role: 'system', content: system }, { role: 'user', content: 'What is the capital of France?' }] }));
+		child.emit('close', 0, null);
+		await promise;
+		assert.doesNotMatch(child.stdinText, /thinking>|chain of thought|reason briefly/i, mode);
+		for (const kept of ['You are Stormcoder', 'House rule.', 'Be concise.', 'What is the capital of France?', `${mode.toUpperCase()} mode`]) { assert.ok(child.stdinText.includes(kept), `${mode}: ${kept}`); }
+	}
+}
+
 // 2b. A spawn failure with ENOENT (CLI not installed / not on PATH) rejects with a friendly
 //     message pointing at installing the CLI and the cliPath setting, not a raw ENOENT.
 {

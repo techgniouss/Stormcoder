@@ -110,14 +110,19 @@ assert.deepStrictEqual(found, [
 	assert.ok(!list.includes('shared'), 'one that is switched on is in the prompt already');
 	assert.strictEqual(skillList([], []), '');
 	const many = Array.from({ length: 200 }, (_, i) => ({ id: `s${i}`, name: 'n', description: 'd'.repeat(300), instructions: 'x', source: 'user' }));
+	assert.match(skillList([...many, { ...many[0], id: 'house', source: 'file' }], []), /- house: /, 'the project\'s own come first, however many personal ones there are');
 	assert.ok(skillList(many, []).length < 4_600 && /\(\d+ more did not fit here\.\)/.test(skillList(many, [])));
 
 	const opened = openSkill(offered, 'REVIEW');
 	assert.ok(!opened.isError && opened.result.includes('Body of Review.') && opened.result.includes('references/list.md') && opened.result.includes(path.join('.claude', 'skills', 'review')), opened.result);
 	assert.ok(!opened.result.includes('.env'));
 	assert.deepStrictEqual(openSkill(offered, 'review', 'references/list.md'), { result: 'the checklist', isError: false });
-	fs.symlinkSync(path.join(repo, 'secret.txt'), path.join(repo, '.claude/skills/review/link.md'));
-	for (const bad of ['../../../secret.txt', path.join(repo, 'secret.txt'), 'link.md', '.env', 'nope.md', 'references', '.']) {
+	let links = [];
+	try {
+		fs.symlinkSync(path.join(repo, 'secret.txt'), path.join(repo, '.claude/skills/review/link.md'));
+		links = ['link.md'];
+	} catch { /* Windows allows links to files only with a permission most accounts do not have */ }
+	for (const bad of ['../../../secret.txt', path.join(repo, 'secret.txt'), ...links, '.env', 'nope.md', 'references', '.']) {
 		assert.strictEqual(openSkill(offered, 'review', bad).isError, true, bad);
 	}
 	assert.match(openSkill(offered, 'nope').result, /There are: /);

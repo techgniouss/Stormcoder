@@ -325,6 +325,22 @@ if (!failed) {
 		assert.equal(openFolder(), four);
 		const size = await running.app.evaluate(({ BrowserWindow }) => { const b = BrowserWindow.getAllWindows()[0].getBounds(); return [b.width, b.height]; });
 		assert.deepEqual(size, [900, 700]);
+		await running.app.close();
+		running = undefined;
+
+		// At 150% scaling the system rounds sizes up; the window must not grow a little at every start.
+		const scaled = path.join(work, 'scaled');
+		const seenSizes = [];
+		for (let i = 0; i < 4; i++) {
+			running = await start(scaled, '--force-device-scale-factor=1.5');
+			await running.page.waitForSelector('#rail');
+			if (!i) { await running.app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setBounds({ x: 41, y: 31, width: 901, height: 701 }); }); }
+			await new Promise(r => setTimeout(r, 800));
+			seenSizes.push(await running.app.evaluate(({ BrowserWindow }) => { const b = BrowserWindow.getAllWindows()[0].getNormalBounds(); return `${b.width}x${b.height}`; }));
+			await running.app.close();
+			running = undefined;
+		}
+		assert.deepEqual(seenSizes.slice(2), [seenSizes[1], seenSizes[1]], `the same size at every start: ${seenSizes.join(', ')}`);
 		console.log('electron-smoke: proxy, folders from outside, quitting and window state ok');
 	} catch (err) {
 		failed = true;

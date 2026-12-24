@@ -65,8 +65,10 @@ jobs:
       - run: npm run build
       - run: node scripts/build-tests.mjs
       - run: node scripts/run-tests.mjs
-      # These need no browser. One red step does not hide the other.
-      - run: node test/run.mjs commands-e2e electron-smoke
+      # One red step does not hide the other. The suites with a page use the Chrome that is installed there.
+      - run: node test/run.mjs commands-e2e worktree-e2e android-shell electron-smoke
+        if: ${{ !cancelled() }}
+      - run: node bench/validate.mjs
         if: ${{ !cancelled() }}
   # The Android project cannot be built by `npm test`, so this is the only place a resource or
   # Gradle error shows up before a person builds it.

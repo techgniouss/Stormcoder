@@ -5,6 +5,7 @@
 
 import { spawn } from 'child_process';
 import * as vscode from 'vscode';
+import { withoutThinkingScaffold } from '../persona/prompts';
 import { missingBehindShell } from './cliLookup';
 import { ChatMessage, ChatProvider, ChatRequest, ModelEntry, ProviderInfo, StreamChatResult } from './types';
 
@@ -131,6 +132,7 @@ export class ClaudeCodeCliProvider implements ChatProvider {
 			// The CLI reports some failures on stdout, not stderr — an expired sign-in prints
 			// "Failed to authenticate: …" there and exits 1 — so the error keeps its tail too.
 			let stdoutTail = '';
+			let stdoutChars = 0;
 
 			const cleanup = (): void => {
 				request.signal.removeEventListener('abort', onAbort);
@@ -182,6 +184,7 @@ export class ClaudeCodeCliProvider implements ChatProvider {
 			child.stdout?.setEncoding('utf8');
 			child.stdout?.on('data', (chunk: string) => {
 				stdoutTail = (stdoutTail + chunk).slice(-STDOUT_TAIL_CHARS);
+				stdoutChars += chunk.length;
 				clearTimeout(quietTimer);
 				quietTimer = listen();
 				request.onToken(chunk);
@@ -219,7 +222,10 @@ export class ClaudeCodeCliProvider implements ChatProvider {
 					}
 					// Measured live: with only stderr read, an expired sign-in surfaced as a bare
 					// "exited with code 1", its actual reason sitting unread on stdout.
-					const detail = (stderr.trim() || stdoutTail.trim()).slice(0, 500);
+					// And stderr alone can be the wrong half: warnings about the user's own setup go there,
+					// while the reason is on stdout. Only a long stdout is an answer rather than a reason.
+					const said = stdoutChars > STDOUT_TAIL_CHARS ? '' : stdoutTail.trim();
+					const detail = (said || stderr.trim() || stdoutTail.trim()).slice(0, 500);
 					const hint = AUTH_FAILURE.test(detail) ? ' Run `claude` in a terminal and sign in again (`/login`), then retry.' : '';
 					reject(new Error(`Claude Code CLI exited with code ${code}${detail ? `: ${detail.replace(/[.\s]+$/, '')}.` : '.'}${hint}`));
 				});
@@ -243,10 +249,11 @@ function installHint(binary: string, detail?: string): string {
  * Flattens a conversation into one prompt string for the CLI's single-shot print mode: system
  * message(s) first as plain context, then the remaining turns labelled by role in a delimited,
  * readable transcript — there is no `messages` array on this wire, so this is the only way to
- * give the CLI prior turns at all (see the class doc).
+ * give the CLI prior turns at all (see the class doc). Without the request to think in tags, which
+ * Claude refuses here ({@link withoutThinkingScaffold}).
  */
 export function buildPrompt(messages: ChatMessage[]): string {
-	const system = messages.filter(m => m.role === 'system' && m.content.trim()).map(m => m.content.trim());
+	const system = messages.filter(m => m.role === 'system' && m.content.trim()).map(m => withoutThinkingScaffold(m.content).trim());
 	const turns = messages.filter(m => m.role !== 'system' && m.content.trim());
 	const parts: string[] = [];
 	if (system.length) {

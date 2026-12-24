@@ -44,6 +44,15 @@ Core discipline:
 const THINKING = `Before answering or acting, reason briefly inside <thinking>…</thinking>: what is actually being asked, what you must look at, and your approach. Keep it under 150 words. The final answer goes OUTSIDE the tags — never inside. Close the tag before your answer. If your model already reasons natively (hidden chain of thought), skip the tags entirely.`;
 
 /**
+ * A system prompt without {@link THINKING}, for a model that is reached through its maker's own
+ * command line tool. It reasons by itself, and being told to write its reasoning out can be taken
+ * for an attempt to get at it: Claude then refuses the whole message, however harmless.
+ */
+export function withoutThinkingScaffold(system: string): string {
+	return system.split(`\n${THINKING}`).join('').split(THINKING).join('');
+}
+
+/**
  * {@link IDENTITY} reduced to the rules that change behavior most per token, for the
  * compact prompt. Also carries the brevity rule the full prompt appends separately.
  */

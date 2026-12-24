@@ -9,9 +9,12 @@ import { randomBytes } from 'crypto';
 /** The variable that marks every process a Git Bash command starts, so all of them can be found again. */
 const MARK = 'STORMCODER_COMMAND';
 
-/** Looks for marked processes at most this often: one that was just being started shows up in the next look. */
-const MAX_SCANS = 4;
-const SCAN_TIMEOUT_MS = 5_000;
+/** How often what is left of a stopped command is looked for, and how many looks in a row must find nothing. */
+const MAX_LOOKS = 10;
+const QUIET_LOOKS = 2;
+const LOOK_TIMEOUT_MS = 5_000;
+/** Longest an app that is quitting is held up by the commands it ends. */
+const QUIT_TIMEOUT_MS = 8_000;
 
 /** Prints the Windows process id of every Git Bash process whose environment holds one of the marks given. */
 const SCAN = 'for p in /proc/[0-9]*; do e=(); mapfile -d "" -t e 2>/dev/null <"$p/environ" || continue; '
@@ -23,9 +26,30 @@ interface Started {
 	readonly mark?: string;
 	readonly startedAt: number;
 	exitedAt?: number;
+	/** Its end is being seen to right now. */
+	ending?: Ending;
 }
 
 const started = new WeakMap<ChildProcess, Started>();
+
+/** Commands being ended, with what was found of them so far. */
+export interface Ending {
+	readonly children: readonly ChildProcess[];
+	readonly bash?: string;
+	readonly marks: readonly string[];
+	/** Nothing made before this belongs to them. */
+	readonly since: number;
+	/** Process ids that were theirs. Windows goes on naming them as the parent of whatever they started. */
+	readonly gone: Set<string>;
+	/** When the last of `gone` ended: an id can go to a stranger afterwards. */
+	until: number;
+}
+
+/** Ends that are still being seen to; quitting has to finish them. */
+const unfinished = new Set<Ending>();
+
+/** A program to run and wait for. */
+export interface Step { readonly file: string; readonly args: readonly string[] }
 
 /**
  * Starts a command with `start`, which gets the environment to use, so that {@link killTree} can
@@ -50,8 +74,7 @@ export function startMarked(shell: string | undefined, start: (env: NodeJS.Proce
 /**
  * Ends a command and every process it started. `child.kill()` ends only the shell the command
  * runs in: its children (npm, then node, then the test runner) survive it, and on Windows
- * nothing reaps them. `taskkill /T` takes the tree there, together with the marked processes of a
- * Git Bash command and what an ended PowerShell or cmd left behind; elsewhere the command runs as
+ * nothing reaps them, so there {@link endingSteps} goes after them. Elsewhere the command runs as
  * the leader of its own process group, which a negative pid signals as a whole.
  */
 export function killTree(child: ChildProcess, signal: NodeJS.Signals = 'SIGTERM'): void {
@@ -63,44 +86,35 @@ export function killTree(child: ChildProcess, signal: NodeJS.Signals = 'SIGTERM'
 		return;
 	}
 	const known = started.get(child);
-	if (stillRuns(child)) {
-		execFile('taskkill', killArgs([String(child.pid)]), { windowsHide: true }, err => {
-			if (err && stillRuns(child)) {
-				child.kill();
-			}
-		});
-	} else if (known && !known.mark) {
-		execFile(powerShell(), orphanArgs(child.pid, known), { windowsHide: true, timeout: SCAN_TIMEOUT_MS }, (_err, stdout) => {
-			const pids = pidsIn(String(stdout));
-			if (pids.length) {
-				execFile('taskkill', killArgs(pids), { windowsHide: true }, () => undefined);
-			}
-		});
+	if (known?.ending) {
+		return; // it goes on until nothing is left
 	}
-	const { bash, mark } = known ?? {};
-	const scan = (round: number): void => {
-		if (!bash || !mark) {
-			return;
+	const ending = endingOf([child]);
+	if (known) {
+		known.ending = ending;
+	}
+	unfinished.add(ending);
+	void endInBackground(ending).finally(() => {
+		unfinished.delete(ending);
+		if (known) {
+			known.ending = undefined;
 		}
-		if (round >= MAX_SCANS) {
-			endHelpers(bash, known!.startedAt);
-			return;
-		}
-		execFile(bash, scanArgs([mark]), { windowsHide: true, timeout: SCAN_TIMEOUT_MS }, (_err, stdout) => {
-			const pids = pidsIn(String(stdout));
-			if (pids.length) {
-				execFile('taskkill', killArgs(pids), { windowsHide: true }, () => scan(round + 1));
-			} else {
-				endHelpers(bash, known!.startedAt);
-			}
-		});
-	};
-	scan(0);
+	});
+}
+
+async function endInBackground(ending: Ending): Promise<void> {
+	const steps = endingSteps(ending, QUIET_LOOKS);
+	for (let next = steps.next(); !next.done;) {
+		next = steps.next(await Promise.all(next.value.map(step => new Promise<string>(resolve => {
+			execFile(step.file, step.args, { windowsHide: true, timeout: LOOK_TIMEOUT_MS }, (_err, stdout) => resolve(String(stdout ?? '')));
+		}))));
+	}
 }
 
 /**
  * {@link killTree} for a process that is about to exit itself and cannot wait for anything to
- * start. All commands at once, so quitting does not pay for each of them in turn.
+ * start. All commands at once, so quitting does not pay for each of them in turn, and with them
+ * the ones whose end is still being seen to.
  */
 export function killTreesNow(children: readonly ChildProcess[]): void {
 	const running = children.filter(c => c.pid !== undefined);
@@ -108,24 +122,73 @@ export function killTreesNow(children: readonly ChildProcess[]): void {
 		running.forEach(c => killGroup(c, 'SIGKILL'));
 		return;
 	}
-	const options = { windowsHide: true, timeout: SCAN_TIMEOUT_MS };
-	const roots = running.filter(stillRuns).map(c => String(c.pid));
-	const orphans = running.flatMap(c => {
-		const known = started.get(c);
-		return stillRuns(c) || !known || known.mark ? [] : pidsIn(String(spawnSync(powerShell(), orphanArgs(c.pid!, known), options).stdout ?? ''));
-	});
-	if (roots.length || orphans.length) {
-		spawnSync('taskkill', killArgs([...roots, ...orphans]), options);
+	const before = [...unfinished];
+	if (!running.length && !before.length) {
+		return;
 	}
-	const bash = running.map(c => started.get(c)?.bash).find(b => b !== undefined);
-	const marks = running.map(c => started.get(c)?.mark).filter((m): m is string => m !== undefined);
-	for (let round = 0; bash && round < MAX_SCANS; round++) {
-		const pids = pidsIn(String(spawnSync(bash, scanArgs(marks), options).stdout ?? ''));
-		if (!pids.length) {
-			return;
+	const now = endingOf([...new Set([...running, ...before.flatMap(e => e.children)])]);
+	for (const e of before) {
+		e.gone.forEach(pid => now.gone.add(pid));
+		now.until = Math.max(now.until, e.until);
+	}
+	const deadline = Date.now() + QUIT_TIMEOUT_MS;
+	const steps = endingSteps(now, 1);
+	for (let next = steps.next(); !next.done && Date.now() < deadline;) {
+		next = steps.next(next.value.map(step => String(spawnSync(step.file, step.args, { windowsHide: true, timeout: LOOK_TIMEOUT_MS }).stdout ?? '')));
+	}
+}
+
+function endingOf(children: readonly ChildProcess[]): Ending {
+	const known = children.map(c => started.get(c));
+	return {
+		children,
+		bash: known.find(k => k?.bash)?.bash,
+		marks: known.flatMap(k => k?.mark ?? []),
+		since: Math.min(...known.map(k => k?.startedAt ?? Date.now())),
+		gone: new Set(children.map(c => String(c.pid))),
+		until: Math.max(0, ...known.map(k => k?.exitedAt ?? 0)),
+	};
+}
+
+/**
+ * The programs that end a command on Windows, step by step; each step gets what the one before it
+ * printed. `taskkill /T` takes what belongs to the shell at that moment. It misses two things, so
+ * what is left is looked for until {@link QUIET_LOOKS} looks in a row find nothing:
+ *  - what a Git Bash program became when it replaced itself, found by its mark;
+ *  - what a process was starting while it was being ended. npm starts cmd, and that starts node, and a
+ *    Stop in between left the newest one running. Windows still names the ended process as its parent.
+ */
+export function* endingSteps(ending: Ending, quietLooks: number): Generator<readonly Step[], void, readonly string[]> {
+	const kill = (pids: readonly string[]): Step => ({ file: 'taskkill', args: [...pids.flatMap(pid => ['/pid', pid]), '/T', '/F'] });
+	/** Taskkill names each process it ended and its parent. The parent can be this app, which is nobody's leftover. */
+	const note = (pids: readonly string[], printed: string): void => {
+		for (const pid of [...pids, ...printed.match(/\d+/g) ?? []]) {
+			if (pid !== String(process.pid)) {
+				ending.gone.add(pid);
+			}
 		}
-		spawnSync('taskkill', killArgs(pids), options);
+		ending.until = Date.now();
+	};
+	const roots = ending.children.filter(stillRuns);
+	if (roots.length) {
+		const pids = roots.map(c => String(c.pid));
+		note(pids, (yield [kill(pids)])[0] ?? '');
 	}
+	for (let look = 0, quiet = 0; look < MAX_LOOKS && quiet < quietLooks; look++) {
+		const printed = yield [
+			...(ending.bash && ending.marks.length ? [{ file: ending.bash, args: ['--noprofile', '--norc', '-c', SCAN, 'scan', ...ending.marks] }] : []),
+			{ file: powerShell(), args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', leftoverScript(ending)] },
+		];
+		const pids = [...new Set(printed.flatMap(text => text.split(/\s+/).filter(word => /^\d+$/.test(word))))].filter(pid => pid !== String(process.pid));
+		if (pids.length) {
+			quiet = 0;
+			note(pids, (yield [kill(pids)])[0] ?? '');
+		} else {
+			quiet++;
+		}
+	}
+	// Taskkill was refused or is missing: the shell itself can still be ended from here.
+	roots.filter(stillRuns).forEach(c => c.kill());
 }
 
 function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
@@ -136,37 +199,9 @@ function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
 	}
 }
 
-/**
- * Git Bash makes each program's hidden console with a small helper that waits for that program. One
- * whose program was stopped in that very moment waits for ever, and keeps the project folder in use.
- * Only helpers of this Git, made since the command started, whose program is gone.
- */
-function endHelpers(bash: string, since: number): void {
-	execFile(powerShell(), helperArgs(bash, since), { windowsHide: true, timeout: SCAN_TIMEOUT_MS }, (_err, stdout) => {
-		const pids = pidsIn(String(stdout));
-		if (pids.length) {
-			execFile('taskkill', killArgs(pids), { windowsHide: true }, () => undefined);
-		}
-	});
-}
-
-function helperArgs(bash: string, since: number): string[] {
-	const git = bash.replace(/\//g, '\\').replace(/(\\usr)?\\bin\\[^\\]+$/i, '\\').replace(/'/g, "''");
-	return ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-		`Get-CimInstance Win32_Process -Filter "Name='cygwin-console-helper.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${git}', 'OrdinalIgnoreCase') -and ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() -ge ${since - 5} -and -not (Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue) } | ForEach-Object { $_.ProcessId }`];
-}
-
 /** Once a process has ended its id can belong to a stranger, so it must not be killed by it. */
 function stillRuns(child: ChildProcess): boolean {
 	return child.exitCode === null && child.signalCode === null;
-}
-
-function killArgs(pids: readonly string[]): string[] {
-	return [...pids.flatMap(pid => ['/pid', pid]), '/T', '/F'];
-}
-
-function scanArgs(marks: readonly string[]): string[] {
-	return ['--noprofile', '--norc', '-c', SCAN, 'scan', ...marks];
 }
 
 function powerShell(): string {
@@ -174,14 +209,21 @@ function powerShell(): string {
 }
 
 /**
- * Finds what an ended shell left running: Windows still names it as their parent. Only processes
- * made while that shell lived, since its id may have gone to another program afterwards.
+ * Prints the ids of what the processes in `gone` left running: made since the command started, by
+ * one of them, before it ended. Also the helpers with which Git Bash makes a program's hidden
+ * console. One whose program was stopped in that very moment waits for it for ever, with the
+ * project folder in use. Windows can put `\\?\` before a helper's path.
  */
-function orphanArgs(pid: number, known: Started): string[] {
-	return ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-		`Get-CimInstance Win32_Process -Filter 'ParentProcessId=${pid}' | Where-Object { $t = ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds(); $t -ge ${known.startedAt - 5} -and $t -le ${known.exitedAt ?? Date.now()} } | ForEach-Object { $_.ProcessId }`];
-}
-
-function pidsIn(text: string): string[] {
-	return text.split(/\s+/).filter(word => /^\d+$/.test(word));
+function leftoverScript(ending: Ending): string {
+	const git = ending.bash?.replace(/\//g, '\\').replace(/(\\usr)?\\bin\\[^\\]+$/i, '\\').replace(/'/g, "''");
+	return `$gone = @{${[...ending.gone].map(pid => `'${pid}'=1`).join(';')}}; $made = @{}; `
+		+ '$all = @(Get-CimInstance Win32_Process | Where-Object { $_.CreationDate } | ForEach-Object { '
+		+ '$t = ($_.CreationDate.ToUniversalTime().Ticks - 621355968000000000) / 10000; $made[[string]$_.ProcessId] = $t; '
+		+ '@{ id = [string]$_.ProcessId; parent = [string]$_.ParentProcessId; made = $t; name = $_.Name; path = [string]$_.ExecutablePath } }); '
+		+ `foreach ($p in $all) { if ($p.made -lt ${ending.since - 5}) { continue }; `
+		// A parent that is younger than its child is a stranger with a used id.
+		+ '$orphan = -not $made.ContainsKey($p.parent) -or $made[$p.parent] -gt $p.made; '
+		+ `if ($orphan -and $gone[$p.parent] -and $p.made -le ${ending.until}) { $p.id }`
+		+ (git ? ` elseif ($orphan -and $p.name -eq 'cygwin-console-helper.exe' -and ($p.path -replace '^\\\\\\\\\\?\\\\', '').StartsWith('${git}', 'OrdinalIgnoreCase')) { $p.id }` : '')
+		+ ' }';
 }

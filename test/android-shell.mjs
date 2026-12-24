@@ -18,7 +18,7 @@ import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { launchChromium } from './browser.mjs';
 
-const root = path.resolve(new URL('..', import.meta.url).pathname);
+const root = path.resolve(import.meta.dirname, '..');
 const { HostE2E, b32decode, deriveCode } = await import(new URL('../out/remote/e2e.js', import.meta.url));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'android-shell-'));
 
