@@ -153,7 +153,9 @@ export function killTreesNow(children: readonly ChildProcess[]): void {
 	for (let next = steps.next(); !next.done && Date.now() < deadline;) {
 		next = steps.next(next.value.map(step => {
 			const left = deadline - Date.now();
-			return left > 0 ? String(spawnSync(step.file, step.args, { windowsHide: true, timeout: left, env: plainEnv() }).stdout ?? '') : '';
+			// A look never takes all of it: what it finds has to be ended too.
+			const timeout = step.file === 'taskkill' ? left : Math.min(left, Math.max(500, left / 2));
+			return left > 0 ? String(spawnSync(step.file, step.args, { windowsHide: true, timeout, env: plainEnv() }).stdout ?? '') : '';
 		}));
 	}
 }
@@ -189,7 +191,11 @@ export function* endingSteps(ending: Ending, quietLooks: number): Generator<read
 	 */
 	const note = (pids: readonly string[], printed: string, from: number): void => {
 		const until = Date.now();
-		for (const pid of [...pids, ...printed.match(/\d+/g) ?? []]) {
+		// Found again: the taskkill before did not end it, so it was still theirs until now.
+		for (const pid of pids) {
+			ending.gone.set(pid, { from: ending.gone.get(pid)?.from ?? from, until });
+		}
+		for (const pid of printed.match(/\d+/g) ?? []) {
 			if (pid !== String(process.pid) && !ending.gone.has(pid)) {
 				ending.gone.set(pid, { from, until });
 			}
@@ -202,7 +208,7 @@ export function* endingSteps(ending: Ending, quietLooks: number): Generator<read
 		// Taskkill was refused or is missing: the shell itself can still be ended from here.
 		roots.filter(stillRuns).forEach(c => c.kill());
 		for (const c of roots) {
-			ending.gone.set(String(c.pid), { from: started.get(c)?.startedAt ?? from, until: Date.now() });
+			ending.gone.set(String(c.pid), { from: started.get(c)?.startedAt ?? from, until: started.get(c)?.exitedAt ?? Date.now() });
 		}
 		note([], printed, from);
 	}

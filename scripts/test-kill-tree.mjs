@@ -67,6 +67,14 @@ assert.equal(play(ending(), 1, [[`${process.pid}\n${QUIET}`]]).length, 1);
 assert.equal(play(ending(), 2, [[''], [QUIET], ['Get-CimInstance : error'], [QUIET]]).length, 4);
 assert.equal(play(ending({ bash: 'C:\\Git\\bin\\bash.exe', marks: ['M=1'] }), 1, [['', QUIET], [QUIET, ''], [QUIET, QUIET]]).length, 3);
 
+// One that its first taskkill did not end goes on being the command's until the second did.
+{
+	const ran = play(ending(), 1, [[`106\n${QUIET}`], [''], [`106\n${QUIET}`], ['']], n => { if (n === 3) { const until = Date.now() + 3; while (Date.now() < until) { /* time passes */ } } });
+	const [one, two] = [ran[2], ran[4]].map(look => asked(look[0])['106']);
+	assert.equal(one[0], two[0]);
+	assert.ok(two[1] > one[1], `${one} then ${two}`);
+}
+
 // Neither something that keeps coming back nor a program that never works keeps this going for ever.
 assert.ok(play(ending(), 2, Array.from({ length: 200 }, () => [`105\n${QUIET}`])).length <= 20);
 assert.ok(play(ending(), 2, Array.from({ length: 200 }, () => [''])).length <= 20);
