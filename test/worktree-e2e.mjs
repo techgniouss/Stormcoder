@@ -4,6 +4,8 @@
 // chat, and closing a worktree chat never throws work away.
 import { launchChromium } from './browser.mjs';
 import { startHost, startMock } from './harness.mjs';
+// On Windows a folder that a program is just looking into (git, a virus scanner) goes a moment later.
+import { removeWorkspace as remove } from '../scripts/remove-workspace.mjs';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -32,9 +34,6 @@ fs.writeFileSync(path.join(project, 'README.md'), 'project\n');
 fs.writeFileSync(path.join(project, '.gitignore'), '.stormcoder/\n');
 git(project, 'add', '-A');
 git(project, 'commit', '-q', '-m', 'first');
-
-/** Removes a folder. On Windows one that a program is just looking into (git, a virus scanner) goes a moment later. */
-const remove = dir => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
 
 // A repository whose project is a subfolder, for the last part.
 const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-sub-'));
@@ -290,11 +289,11 @@ try {
 		await reopen();
 		await run2('create two.txt');
 		await appears('two.txt');
-		remove(path.join(checkout, 'app'));
+		await remove(path.join(checkout, 'app'));
 		await run2('create three.txt');
 		await appears('three.txt');
 		assert.deepEqual(fs.readdirSync(app).filter(n => n.endsWith('.txt')), ['main.txt'], 'nothing was written in the project');
-		remove(checkout);
+		await remove(checkout);
 		await reopen();
 		await c2.getByText(/worktree folder is gone\. What was committed there is on branch stormcoder\//).first().waitFor({ timeout: 10000 });
 		await run2('create four.txt');
@@ -303,7 +302,7 @@ try {
 		assert.equal(fs.existsSync(path.join(app, 'four.txt')), false);
 	} finally {
 		await sub.stop();
-		remove(repo);
+		await remove(repo);
 	}
 
 	assert.deepEqual(errors, [], 'no uncaught page errors');
