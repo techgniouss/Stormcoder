@@ -14,7 +14,9 @@ const want = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'pa
 const auth = [], served = [];
 const server = http.createServer((req, res) => {
 	if (req.url.startsWith('/feed/') && feedDir) {
-		const file = path.join(feedDir, path.basename(decodeURIComponent(req.url.split('?')[0])));
+		// electron-builder writes the installer with spaces and names it with dashes in the feed, as GitHub does.
+		const name = path.basename(decodeURIComponent(req.url.split('?')[0]));
+		const file = path.join(feedDir, fs.readdirSync(feedDir).find(f => f.replace(/ /g, '-') === name) ?? name);
 		served.push(path.basename(file));
 		if (!fs.existsSync(file)) { res.writeHead(404).end(); return; }
 		const size = fs.statSync(file).size;
