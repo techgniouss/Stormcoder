@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.5.0
 
-A review of every part of the app, about 250 findings, and the fixes for them.
+A review of every part of the app, and the fixes for what it found.
 
 - **Safety.** Undo no longer takes back edits that you or another chat made while the agent was working, covers what formatters and hooks changed, and still works for 30 days after a restart or an update. After Undo, the agent knows its changes are gone. The agent asks once before it reads a private file such as `.env` or a key, and AI provider keys set on your computer are no longer visible to its commands (`stormcoder.agent.passProviderKeys` turns that off). More ways to write protected files or run a download are blocked, and Full Auto asks before a push to main or before throwing away uncommitted work. Undo also handles links, files replaced by folders and files that were moved and edited, and names whatever it leaves alone. Search no longer shows lines of a private file reached through a link.
 - **Fewer questions.** Commands that only look at the project (`ls`, `git status`, a search) no longer ask under Default. A command card has "Always allow in this project", with a list in Settings to take commands back. Switching to a stricter level takes effect at once, also for a run that is going on. Anything not fully certain to be harmless still asks, and so do git commands that could show a private file you committed.
@@ -19,7 +19,6 @@ A review of every part of the app, about 250 findings, and the fixes for them.
 - **Phone.** Messages, approvals and Stop are confirmed by the computer, and one that does not arrive is kept. Unlocking the phone reconnects at once. Settings says whether the phone can reach the computer.
 - **App.** Stormcoder asks before quitting, updating or switching project would stop a running chat, keeps the computer awake during a run, and notifies you when a long run ends. It works behind a company proxy, finds your build tools on macOS and Linux, and opens a folder dropped on the window. The window keeps its size on displays scaled to 125 or 150 percent.
 - **Thinking line.** The symbols are smaller, so they fit the text beside them. There are 16 new ones, such as a rocket, a compass, a potion, a key, a campfire, a volcano and a kraken, with 42 new lines. A line that names what it shows now always comes with that symbol.
-- **Tests.** The browser tests can run on Electron, and CI runs the whole unit set on Windows.
 
 Ideas from [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (MIT), rebuilt for Stormcoder's own engine, guardrails and Undo. No code was copied.
 
@@ -27,7 +26,7 @@ Ideas from [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (
 - **Nothing is lost when output is cut.** When a long result is shortened, the agent can read or search the part that was left out instead of running the command again.
 - **Long chats.** Compacting keeps the request, the newest step and the checklist, and builds on the previous summary. A summary that was cut off is asked for once more with more room and says so if it still is, and nothing is summarized when that would not make the chat shorter. A pasted screenshot is counted at what a provider charges for it, so one picture no longer pushes everything else out.
 - **Commands.** A command that runs past its timeout moves to the background instead of being killed, and the agent is told when it finishes. A command that waits for typed input no longer hangs, and a server left behind by a script no longer holds the run: it is listed with the background commands, where it can be stopped. Up to eight can run per chat. What a run did not start in the background on purpose ends with the run, and closing the chat ends the rest. On Windows, PowerShell runs without your profile, in UTF-8, and reports the real exit code.
-- **Stop on Windows.** Stopping a command run through Git Bash now ends everything it started. An npm script or dev server used to keep running after Stop. That also holds when Stop comes while a command is just starting, and a stopped command no longer keeps the project folder in use.
+- **Stop on Windows.** Stopping a command run through Git Bash now also ends what it started. An npm script or dev server used to keep running after Stop. That also holds when Stop comes while a command is just starting, and a stopped command no longer keeps the project folder in use.
 - **Your edits are safe.** The agent can no longer overwrite a file you changed after it last read it, including while an approval card was open.
 - **Going in circles.** A run that repeats the same successful call is told so after 3, 5 and 8 times.
 - **Providers.** Errors sent in the middle of a reply are retried or reported like any other, a rate limit longer than a minute stops the run at once with the wait it was given, context sizes come from the provider's own model list when it reports them, and reasoning and Gemini thought signatures are sent back to the models that require them.
