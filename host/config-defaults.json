@@ -127,6 +127,7 @@
 		"stormcoder.guardrails.allowedCommands": [],
 		"stormcoder.agent.sandbox": "off",
 		"stormcoder.agent.sandboxWritablePaths": [],
+		"stormcoder.agent.undoCommands": true,
 		"stormcoder.hooks": [],
 		"stormcoder.guardrails.protectedPaths": [
 			".git",
@@ -636,6 +637,10 @@
 		"stormcoder.agent.sandboxWritablePaths": {
 			"type": "array",
 			"description": "%config.agent.sandboxWritablePaths%"
+		},
+		"stormcoder.agent.undoCommands": {
+			"type": "boolean",
+			"description": "%config.agent.undoCommands%"
 		},
 		"stormcoder.hooks": {
 			"type": "array",

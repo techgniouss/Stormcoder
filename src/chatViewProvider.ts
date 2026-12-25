@@ -11,11 +11,12 @@ import { WorkLog } from './agent/workLog';
 import { thinkingStyle } from './providers/anthropic';
 import { streamBudgeted } from './agent/budgetedStream';
 import { describeRestore, FileWrite, RunCheckpoint } from './agent/checkpoint';
-import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, shouldCompact } from './agent/compaction';
+import { CommandTracker } from './agent/workspaceSnapshot';
+import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, hasTurnsToCompact, shouldCompact } from './agent/compaction';
 import { contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
 import { contextWindowFor, requestBudgets } from './agent/contextWindow';
 import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, RunOrigin } from './agent/guardrails';
-import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, stopBackgroundCommands } from './agent/tools';
+import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, renameCommandOwner, stopBackgroundCommands, stopOwnerCommands } from './agent/tools';
 import { AutoOrchestrator, describePinnedModelError, fallbackNote, isModelError, nextCandidate, reviewSystem } from './auto/orchestrator';
 import { EngineHost, buildTranscriptSeed, parseTarget, readEngineSetting } from './engine/engineHost';
 import type { EngineCallbacks } from './engine/claudeEngine';
@@ -42,7 +43,7 @@ import { ModelCatalog } from './providers/modelCatalog';
 import { ChatImage, ChatMessage, ChatProvider, entrySupportsTools, isAbortError, modelSupportsVision, streamChatWithContinuation } from './providers/types';
 import { defaultChromeProfilePath } from './providers/webCookie/chromeCookies';
 import { AttachImageChunk, UploadAssembler, readPickedImages, sanitizeInlineImages } from './remote/attachments';
-import { buildMentionContext, isSensitive, mentionable, rankFiles } from './mentions';
+import { buildMentionContext, isSensitive, mentionable, rankFiles, sensitiveTest } from './mentions';
 import { DiffSection, addWorktree, mentionFiles, changedFileDiffs, changedSections, removeWorktree, renderSections, workingTreeSections, worktreeBranchName, worktreeDirty } from './git/repo';
 import { projectFolders } from './projectFolders';
 import { pageIdsIn, prunePages } from './pages/prune';
@@ -489,7 +490,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * {@link RunCheckpoint}). In memory only: after a reload the text needed to restore is gone,
 	 * and `/undo` says so rather than guessing.
 	 */
-	private readonly checkpoints = new Map<string, { runId: string; checkpoint: RunCheckpoint }[]>();
+	private readonly checkpoints = new Map<string, RunRecord[]>();
+
+	/** Per run, why some of what its commands changed cannot be undone, for the notice at its end. */
+	private readonly undoGaps = new Map<string, { readonly why: Set<string>; seen: boolean }>();
+
+	/** Watches the folder around commands, so `/undo` covers what they changed. Created on first use. */
+	private commandTracker?: CommandTracker;
+
+	/** The files chats wrote lately, so one chat's edit is never put down to another chat's command. */
+	private readonly recentWrites: { sessionId: string; file: string; at: number }[] = [];
 
 	/**
 	 * Remote-control connection status, as last reported by `RemoteService` via
@@ -1490,6 +1500,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
 	/** Records a file write a run made, for `/undo`. Called by the run's {@link SessionApprover}. */
 	recordRunWrite(sessionId: string, runId: string, write: FileWrite): void {
+		this.recentWrites.push({ sessionId, file: write.uri.fsPath, at: Date.now() });
+		this.recentWrites.splice(0, Math.max(0, this.recentWrites.length - 500));
+		this.runRecord(sessionId, runId).checkpoint.record(write);
+	}
+
+	/** The undo record of one run, created the first time the run changes something. */
+	private runRecord(sessionId: string, runId: string): RunRecord {
 		const list = this.checkpoints.get(sessionId) ?? [];
 		let entry = list.find(c => c.runId === runId);
 		if (!entry) {
@@ -1498,7 +1515,63 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			list.splice(0, Math.max(0, list.length - MAX_CHECKPOINTS_PER_SESSION));
 			this.checkpoints.set(sessionId, list);
 		}
-		entry.checkpoint.record(write);
+		return entry;
+	}
+
+	/**
+	 * Watches `root` while a run's command executes; the function returned records what the command
+	 * changed, for `/undo`, and names those files for the model. Undefined when the setting is off
+	 * or the folder cannot be watched (no git, or far too many files): undo then covers the file
+	 * tools only, and its notice says so.
+	 */
+	async watchRunCommand(sessionId: string, runId: string, root: vscode.Uri): Promise<(() => Promise<string | undefined>) | undefined> {
+		if (vscode.workspace.getConfiguration('stormcoder').get<boolean>('agent.undoCommands') === false || root.scheme !== 'file') {
+			return undefined;
+		}
+		const tracker = this.tracker();
+		const watch = await tracker.start(root.fsPath, sessionId);
+		if (!watch) {
+			this.noteUndoGap(runId, 'the folder could not be watched');
+			return undefined;
+		}
+		return async () => {
+			const found = await tracker.finish(watch);
+			const mine = found.changes.filter(c => {
+				const file = vscode.Uri.joinPath(root, c.path).fsPath;
+				return !this.recentWrites.some(w => w.sessionId !== sessionId && w.file === file && w.at >= watch.startedAt);
+			});
+			for (const c of mine) {
+				this.runRecord(sessionId, runId).checkpoint.recordCommand({ uri: vscode.Uri.joinPath(root, c.path), path: c.path, before: c.before, after: c.after, mode: c.mode });
+			}
+			if (found.untracked) {
+				this.noteUndoGap(runId, found.note ?? 'some files could not be kept', true);
+			}
+			if (found.nested) {
+				this.noteUndoGap(runId, 'folders that are git repositories of their own are not covered');
+			}
+			return mine.length ? `[files this command changed: ${mine.slice(0, 12).map(c => c.after === undefined ? `${c.path} (deleted)` : c.path).join(', ')}${mine.length > 12 ? `, and ${mine.length - 12} more` : ''}]` : undefined;
+		};
+	}
+
+	private tracker(): CommandTracker {
+		const storage = this.context.globalStorageUri.fsPath;
+		return this.commandTracker ??= new CommandTracker(path.join(storage, 'undo'), () => sensitiveTest(loadGuardrails().protectedPaths), path.dirname(storage));
+	}
+
+	/** Has the folder looked at while the model is still thinking, so the run's first command need not wait for it. */
+	private warmCommandUndo(): void {
+		const root = vscode.workspace.workspaceFolders?.[0]?.uri;
+		if (root?.scheme === 'file' && vscode.workspace.getConfiguration('stormcoder').get<boolean>('agent.undoCommands') !== false) {
+			this.tracker().warm(root.fsPath);
+		}
+	}
+
+	/** Remembers that Undo will not cover everything run `runId`'s commands changed, and why. `seen`: something did change that is not covered. */
+	noteUndoGap(runId: string, why: string, seen = false): void {
+		const gaps = this.undoGaps.get(runId) ?? { why: new Set<string>(), seen: false };
+		gaps.why.add(why);
+		gaps.seen ||= seen;
+		this.undoGaps.set(runId, gaps);
 	}
 
 	/**
@@ -1511,18 +1584,29 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			this.checkpoints.delete(oldId);
 			this.checkpoints.set(newId, list);
 		}
+		renameCommandOwner(oldId, newId);
 	}
 
 	/** Names the files a finished run changed and how to take them back. Silent when it changed none. */
-	private announceCheckpoint(sessionId: string, runId: string, post: SessionPost): void {
+	private announceCheckpoint(sessionId: string, runId: string, post: SessionPost, commandsTracked = true): void {
 		const entry = this.checkpoints.get(sessionId)?.find(c => c.runId === runId);
+		const gap = this.undoGaps.get(runId);
+		const gaps = [...gap?.why ?? []];
+		this.undoGaps.delete(runId);
 		if (!entry || entry.checkpoint.isEmpty) {
+			if (gap?.seen && commandsTracked) {
+				post({ type: 'info', message: `Undo cannot take back what this run's commands changed: ${gaps.join('; ')}.` });
+			}
 			return;
 		}
 		const files = entry.checkpoint.describe();
+		const named = files.length > 20 ? `${files.slice(0, 20).join(', ')}, and ${files.length - 20} more` : files.join(', ');
+		const limits = !commandsTracked || vscode.workspace.getConfiguration('stormcoder').get<boolean>('agent.undoCommands') === false
+			? ' (changes made by commands it ran are not tracked)'
+			: gaps.length ? ` (not everything its commands changed can be undone: ${gaps.join('; ')})` : '';
 		post({
 			type: 'info',
-			message: `This run changed ${files.length} file(s): ${files.join(', ')}. Press Undo or send /undo to restore them (changes made by commands it ran are not tracked).`,
+			message: `This run changed ${files.length} file(s): ${named}. Press Undo or send /undo to restore them${limits}.`,
 		});
 		// Draws the Undo button. `checkpointRunId`, not `runId`: clients drop a message whose
 		// `runId` belongs to a superseded run, and the "undone" reply below can arrive after
@@ -1549,7 +1633,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			return;
 		}
 		const list = this.checkpoints.get(sessionId) ?? [];
-		const index = runId ? list.findIndex(c => c.runId === runId) : list.length - 1;
+		const latest = [...list].reverse().find(c => !c.checkpoint.isEmpty);
+		const index = runId ? list.findIndex(c => c.runId === runId) : latest ? list.indexOf(latest) : -1;
 		// Not spliced out up front: an entry whose restore threw, or left files behind, must stay
 		// so the user can try again instead of losing the only way back.
 		const entry = index >= 0 ? list[index] : undefined;
@@ -1757,15 +1842,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 					break;
 				}
 				const result = this.sessionStore.closeSession(message.sessionId);
-				if (release === 'remove' && closing?.worktree) {
-					this.removeSessionWorktree(closing.worktree.path);
-				}
+				// Not only `abortSessionId`: a run still assembling its prompt is not `streaming` yet,
+				// but its request is already registered and would otherwise outlive the closed tab.
+				// The run and its commands go first: a server still going in a worktree would keep its folder locked.
+				this.activeRequests.get(message.sessionId)?.abort();
+				void stopOwnerCommands(message.sessionId).then(() => {
+					if (release === 'remove' && closing?.worktree) {
+						this.removeSessionWorktree(closing.worktree.path);
+					}
+				});
 				this.checkpoints.delete(message.sessionId);
 				this.queueDrains.sessionClosed(message.sessionId);
 				this.forgetEngineNotes(message.sessionId);
-				// Not only `abortSessionId`: a run still assembling its prompt is not `streaming` yet,
-				// but its request is already registered and would otherwise outlive the closed tab.
-				this.activeRequests.get(message.sessionId)?.abort();
 				this.persistSessionState();
 				void this.persistAndPostHistory();
 				this.postSessions();
@@ -3398,7 +3486,8 @@ ${context.content}` }
 			}
 			if (!fellBack && owns) {
 				// A turn handed to the built-in agent is not over: that path announces and finishes it.
-				this.announceCheckpoint(sessionId, runId, post);
+				// The harness runs its own shell, so nothing watches the folder around its commands.
+				this.announceCheckpoint(sessionId, runId, post, false);
 				post({ type: 'done' });
 			}
 		}
@@ -4194,24 +4283,27 @@ ${context.content}` }
 			signal: controller.signal,
 		};
 		const trimBudget = this.configuredContextTokens(model, params.maxTokens, providerId);
-		if (!canCompact(assembled, 2)) {
+		if (!hasTurnsToCompact(assembled, 2)) {
 			say('Not enough conversation to compact yet.');
 			return;
 		}
 		say('Compacting this conversation…');
 		const res = await compactMessages(assembled, async (toSummarize, maxTokens) => {
 			let text = '';
+			let truncated = false;
 			await withProviderResilience(this.registry, providerId, model, async apiKey => {
 				text = '';
-				await provider.streamChat({ ...params, apiKey, messages: toSummarize, maxTokens, onToken: delta => { text += delta; } });
+				truncated = (await provider.streamChat({ ...params, apiKey, messages: toSummarize, maxTokens, onToken: delta => { text += delta; } }))?.truncated === true;
 			});
-			return stripThinking(text);
+			return { text: stripThinking(text), truncated };
 		}, 2, Math.max(1_000, trimBudget - SUMMARY_MAX_TOKENS));
 		if (!res) {
-			say('Could not compact the conversation (the summarizer failed). Nothing was changed.');
+			say(canCompact(assembled, 2)
+				? 'Could not compact the conversation (the summarizer failed). Nothing was changed.'
+				: 'This conversation is already short: a summary would not make it shorter. Nothing was changed.');
 			return;
 		}
-		const summary = res.messages.find(m => m.content.startsWith(COMPACT_MARKER))?.content ?? '';
+		const summary = res.summary.content;
 		this.sessionStore.applyCompaction(sessionId, summary, res.replaced);
 		this.persistSessionState();
 		this.bus.postTo(origin, { type: 'compacted', sessionId, summary, replaced: res.replaced });
@@ -4379,6 +4471,7 @@ ${context.content}` }
 
 			if (mode === 'agent') {
 				const maxSteps = this.configuredMaxSteps();
+				this.warmCommandUndo();
 				await this.mcp.ensureStarted();
 				const approver = this.approverFor(sessionId, runId, controller.signal);
 				const orchestrator = new AutoOrchestrator(this.registry, this.router, approver, maxSteps, this.mcp,
@@ -4880,6 +4973,7 @@ ${context.content}` }
 		guardrails: Guardrails,
 	): Promise<RunResult> {
 		const maxSteps = this.configuredMaxSteps();
+		this.warmCommandUndo();
 		// The runner names the connected MCP tools in each request itself, and only while their
 		// schemas are offered — see `AgentRunner.outgoing`.
 		await this.mcp.ensureStarted();
@@ -5180,17 +5274,18 @@ ${context.content}` }
 		// Same provider-derived trigger the agent loop uses: compacting early pays only where
 		// a long prompt is expensive, and on a caching backend it throws the cache away.
 		const trigger = provider.info.cachesPrompts ? CACHED_COMPACT_TRIGGER : COMPACT_TRIGGER;
-		if (!shouldCompact(messages, this.windowFor(provider.info.id, params.model), trimBudget, trigger)) {
+		if (!shouldCompact(messages, this.windowFor(provider.info.id, params.model), trimBudget, trigger) || !canCompact(messages, keepHead)) {
 			return original;
 		}
 		const res = await compactMessages(messages, async (toSummarize, maxTokens) => {
 			let text = '';
+			let truncated = false;
 			// Best-effort: compactMessages swallows a thrown summarizer failure and degrades
 			// to the lossy trim, so a rotated key here is a pure win with no new failure mode
 			// to guard — the surrounding try/catch already existed.
 			await withProviderResilience(this.registry, provider.info.id, params.model, async apiKey => {
 				text = '';
-				await provider.streamChat({
+				truncated = (await provider.streamChat({
 					messages: toSummarize,
 					model: params.model,
 					apiKey,
@@ -5198,9 +5293,9 @@ ${context.content}` }
 					maxTokens,
 					signal: params.signal,
 					onToken: delta => { text += delta; },
-				});
+				}))?.truncated === true;
 			});
-			return stripThinking(text);
+			return { text: stripThinking(text), truncated };
 			// Bounded by the same budget the conversation itself is trimmed to, less the
 			// summary. Unbounded, this was the largest request the chat ever sent — and the
 			// one most likely to be refused, on the providers that most need compacting.
@@ -5208,15 +5303,17 @@ ${context.content}` }
 		if (!res) {
 			return original;
 		}
-		const summaryMsg = res.messages.find(m => m.content.startsWith(COMPACT_MARKER));
-		const summary = summaryMsg?.content ?? '';
+		const summary = res.summary.content;
 		post({ type: 'compacted', summary, replaced: res.replaced });
 		post({ type: 'info', message: `Compacted ${res.replaced} earlier message(s) (~${Math.round(res.before / 1000)}k → ~${Math.round(res.after / 1000)}k tokens).` });
 		// Records the same values just posted to the webview into the store, which is what
 		// actually applies them on this send's next turn — see SessionStore.applyCompaction's
 		// doc for why this exact arithmetic is the subtlest thing the port had to get right.
 		this.sessionStore.applyCompaction(sessionId, summary, res.replaced);
-		return withSystemPrompt(res.messages, system);
+		// The summary of an earlier round is the head's last turn, and the new one was written from it.
+		// Left in, the model is told an older state of the work first; dropped here as the store drops it.
+		const superseded = messages.slice(0, keepHead).find(m => m.role === 'user' && m.content.startsWith(COMPACT_MARKER));
+		return withSystemPrompt(res.messages.filter(m => m !== superseded), system);
 	}
 
 	/**
@@ -5686,7 +5783,14 @@ ${CHAT_APP_HTML}
 		stopBackgroundCommands();
 		this.cancelEscalations();
 		this.promptRegistry.settleAllUnanswered();
+		this.commandTracker?.dispose();
 	}
+}
+
+/** What `/undo` knows about one run. */
+interface RunRecord {
+	readonly runId: string;
+	readonly checkpoint: RunCheckpoint;
 }
 
 /**
@@ -5730,6 +5834,19 @@ class SessionApprover implements ToolApprover {
 		}
 		const feedback = typeof reply.feedback === 'string' ? reply.feedback : undefined;
 		return { approved, feedback };
+	}
+
+	/** The chat, so its background commands stay its own (see `AgentOptions.owner`). */
+	get owner(): string {
+		return this.sessionId;
+	}
+
+	watchCommand(root: vscode.Uri): Promise<(() => Promise<string | undefined>) | undefined> {
+		return this.view.watchRunCommand(this.sessionId, this.runId, root);
+	}
+
+	commandUnwatched(): void {
+		this.view.noteUndoGap(this.runId, 'a command went on in the background, where its changes are not tracked');
 	}
 
 	recordWrite(write: FileWrite): void {

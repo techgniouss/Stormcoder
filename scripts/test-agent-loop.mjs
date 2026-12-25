@@ -487,7 +487,7 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 		{ role: 'system', content: 'SYS' },
 		{ role: 'user', content: big },
 		{ role: 'user', content: big },
-		...Array.from({ length: 8 }, (_, i) => ({ role: 'assistant', content: 'work ' + i })),
+		...Array.from({ length: 8 }, (_, i) => ({ role: 'assistant', content: `work ${i} ${'x'.repeat(2_000)}` })),
 		...Array.from({ length: 6 }, (_, i) => ({ role: 'user', content: 'recent ' + i })),
 	];
 	const result = await runner.run(seed, params, cb);

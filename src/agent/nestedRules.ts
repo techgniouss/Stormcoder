@@ -23,6 +23,11 @@ export class NestedRules {
 	/** Directories already probed this run (found or not), so each is read at most once. */
 	private readonly probed = new Set<string>();
 
+	/** Delivers everything again when next relevant: the turns that carried it have been summarized away. */
+	reset(): void {
+		this.probed.clear();
+	}
+
 	/**
 	 * The rules text to append to a tool result for `rawPath`, or '' when there is none or it
 	 * was already delivered. Never throws: a missing file or folder just contributes nothing.

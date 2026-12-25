@@ -54,7 +54,15 @@ export interface ChatMessage {
 	 * readable reasoning reaches the transcript through `onToken`, not through this field.
 	 */
 	readonly thinkingBlocks?: ThinkingBlock[];
+	/**
+	 * The readable reasoning behind this turn's tool calls, kept for the backends that refuse the
+	 * next step without it (DeepSeek and Kimi in thinking mode). Never shown and normally not sent.
+	 */
+	readonly reasoning?: string;
 }
+
+/** Most characters of {@link ChatMessage.reasoning} replayed per turn: its presence is what is checked, and it is paid for on every step. */
+export const MAX_REPLAYED_REASONING = 4_000;
 
 /** A provider reasoning block as it must be replayed: signed thinking, or redacted thinking. */
 export type ThinkingBlock =
@@ -164,6 +172,8 @@ export interface AgentStep {
 	readonly finishReason?: FinishReason;
 	/** The step's reasoning blocks, for replay with its tool calls. See {@link ChatMessage.thinkingBlocks}. */
 	readonly thinkingBlocks?: ThinkingBlock[];
+	/** The step's readable reasoning, when it came with tool calls. See {@link ChatMessage.reasoning}. */
+	readonly reasoning?: string;
 	/**
 	 * True when the prose held a text tool-call wrapper (`<tool_call>`, `<function_call>`)
 	 * that matched but could not be parsed, so no call was recovered from it.
@@ -549,6 +559,8 @@ export interface ChatProvider {
 	 * callers fall back to learning a ceiling from the rejection when one arrives.
 	 */
 	rateLimit?(model: string): RateLimitSnapshot | undefined;
+	/** Whether `model` is now sent the reasoning of its earlier tool-calling turns, so it can be budgeted for. */
+	replaysReasoning?(model: string): boolean;
 	/**
 	 * Complete the text between `prefix` and `suffix` using a real fill-in-the-middle
 	 * endpoint. Only defined by providers that have one; callers fall back to a chat prompt.
@@ -808,20 +820,38 @@ function linkAbort(caller: AbortSignal, child: AbortController): () => void {
 /** Floor for a server-stated wait, so `Retry-After: 0` still backs off briefly. */
 const MIN_RETRY_AFTER_MS = 500;
 
-function backoffMs(attempt: number, response?: Response): number {
+/**
+ * Longest wait a rate limit may ask for and still be sat out. Free tiers ask for 20-60s when a
+ * model is busy. Anything longer is a spent quota: waiting a capped 30s and asking again just
+ * failed the same way, twenty requests and eleven minutes long for an hour's limit. DeepSeek
+ * Harness draws the same line. The error names the wait, so a caller can switch key or model.
+ */
+export const MAX_RATE_LIMIT_WAIT_MS = 60_000;
+
+/** The wait a response asks for in ms (`retry-after-ms`, or `retry-after` as seconds or a date). */
+function statedWaitMs(response?: Response): number | undefined {
+	const precise = Number(response?.headers.get('retry-after-ms') || NaN);
+	if (Number.isFinite(precise)) {
+		return precise;
+	}
 	const retryAfter = response?.headers.get('retry-after');
-	if (retryAfter) {
-		const seconds = Number(retryAfter);
-		// Free tiers legitimately ask for 20-30s waits when a model is saturated; honor the
-		// server's own hint (capped at 30s so a hostile header can't stall us indefinitely).
-		if (!Number.isNaN(seconds)) {
-			// `Retry-After: 0` (or a negative) must not turn into a hot retry loop.
-			return Math.min(Math.max(seconds * 1000, MIN_RETRY_AFTER_MS), 30_000);
-		}
-		const date = Date.parse(retryAfter);
-		if (!Number.isNaN(date)) {
-			return Math.min(Math.max(date - Date.now(), MIN_RETRY_AFTER_MS), 30_000);
-		}
+	if (!retryAfter) {
+		return undefined;
+	}
+	const seconds = Number(retryAfter);
+	if (!Number.isNaN(seconds)) {
+		return seconds * 1000;
+	}
+	const date = Date.parse(retryAfter);
+	return Number.isNaN(date) ? undefined : date - Date.now();
+}
+
+function backoffMs(attempt: number, response?: Response): number {
+	const stated = statedWaitMs(response);
+	if (stated !== undefined) {
+		// `Retry-After: 0` (or a negative) must not turn into a hot retry loop, nor a hostile
+		// value stall us indefinitely.
+		return Math.min(Math.max(stated, MIN_RETRY_AFTER_MS), response?.status === 429 ? MAX_RATE_LIMIT_WAIT_MS : 30_000);
 	}
 	return Math.min(500 * 2 ** attempt, 8_000);
 }
@@ -977,7 +1007,7 @@ export async function apiFetch(
 			// Before any status branching, so a 429's headers — the most informative ones a
 			// backend sends — are recorded rather than lost to the retry path.
 			opts?.onResponse?.(response);
-			if (response.status === 429 && rateLimitAttempts < rateLimitRetries) {
+			if (response.status === 429 && rateLimitAttempts < rateLimitRetries && (statedWaitMs(response) ?? 0) <= MAX_RATE_LIMIT_WAIT_MS) {
 				const delayMs = backoffMs(rateLimitAttempts, response);
 				opts?.onRetry?.({ attempt: rateLimitAttempts, delayMs, reason: 'rate-limit', status: 429 });
 				rateLimitAttempts++;
@@ -1130,11 +1160,8 @@ export async function describeHttpError(provider: string, response: Response): P
 		return `${provider}: request too large (HTTP 413) — it exceeded the per-request or per-minute token allowance for this model. ${detail}`.trim();
 	}
 	if (response.status === 429) {
-		const retryAfter = response.headers.get('retry-after');
-		const headerSeconds = retryAfter ? Number(retryAfter) : NaN;
-		const headerDate = retryAfter && !Number.isFinite(headerSeconds) ? Date.parse(retryAfter) : NaN;
-		const seconds = Number.isFinite(headerSeconds) ? Math.max(0, headerSeconds)
-			: Number.isFinite(headerDate) ? Math.max(0, (headerDate - Date.now()) / 1000) : resetSeconds ?? NaN;
+		const stated = statedWaitMs(response);
+		const seconds = stated !== undefined ? Math.max(0, stated / 1000) : resetSeconds ?? NaN;
 		const wait = Number.isFinite(seconds) ? `try again in ~${Math.ceil(seconds)}s` : 'try again shortly';
 		return `${provider}: rate limited (HTTP 429) — the model's free-tier quota is spent or requests came too fast. Please ${wait}, switch to a less busy model, or add your own API key for higher limits. ${detail}`.trim();
 	}

@@ -255,6 +255,7 @@ await equivalent('edit_file replaceAll', { name: 'edit_file', args: { path: 'src
 	reset();
 	covered.add('web_search');
 	covered.add('command_output');
+	covered.add('read_output');
 	covered.add('edit_notebook');
 	// remember: the vocabulary check and the secret refusal need no approval or file.
 	covered.add('remember');
@@ -305,6 +306,10 @@ await equivalent('edit_file replaceAll', { name: 'edit_file', args: { path: 'src
 	const unknown = await run('command_output', { id: 'bg999' });
 	assert.strictEqual(unknown.isError, true);
 	assert.match(unknown.result, /No background command "bg999"/);
+	// Outside an agent run nothing is kept, and the tool says so instead of failing oddly.
+	const kept = await run('view_output', { output_id: 'out1' });
+	assert.strictEqual(kept.isError, true);
+	assert.match(kept.result, /No omitted output is kept/);
 }
 
 // 9. A call whose intent genuinely cannot be recovered still fails — but the message must
@@ -319,7 +324,7 @@ await equivalent('edit_file replaceAll', { name: 'edit_file', args: { path: 'src
 	assert.deepStrictEqual(cases.map(c => c.isError), [true, true, true]);
 	assert.match(cases[0].result, /"content" belongs to write_file/);
 	assert.match(cases[1].result, /supplied no arguments besides the path/);
-	assert.match(cases[2].result, /read_file, list_dir, glob_files, search_files, write_file, edit_file, edit_notebook, fetch_url, web_search, run_command, command_output, recall, remember/);
+	assert.match(cases[2].result, /read_file, list_dir, glob_files, search_files, write_file, edit_file, edit_notebook, fetch_url, web_search, run_command, command_output, read_output, recall, remember/);
 }
 
 // 10. Completeness: a tool added later without a case here fails this suite rather than

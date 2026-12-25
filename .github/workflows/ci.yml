@@ -17,18 +17,74 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: node scripts/build-tests.mjs && node scripts/run-tests.mjs
+      # Each of these runs even when an earlier one failed: a single red step used to hide all the others.
       - run: node bench/validate.mjs && node bench/run.mjs --provider oracle --tasks 01 10 12
+        if: ${{ !cancelled() }}
       - run: node test/e2e.mjs
+        if: ${{ !cancelled() }}
       - run: node test/multi-account-e2e.mjs
+        if: ${{ !cancelled() }}
       - run: node test/update-e2e.mjs
+        if: ${{ !cancelled() }}
       - run: node test/custom-e2e.mjs
+        if: ${{ !cancelled() }}
       - run: node test/memory-e2e.mjs
+        if: ${{ !cancelled() }}
       - run: node test/remote-e2e.mjs
+        if: ${{ !cancelled() }}
+      - run: node test/commands-e2e.mjs
+        if: ${{ !cancelled() }}
       - run: node test/android-shell.mjs
+        if: ${{ !cancelled() }}
       - run: xvfb-run -a node test/electron-smoke.mjs
+        if: ${{ !cancelled() }}
       - run: xvfb-run -a node test/bench-appkeys.mjs
+        if: ${{ !cancelled() }}
       - name: Relay worker tests
+        if: ${{ !cancelled() }}
         run: cd openvs-relay && npm ci && node scripts/run-tests.mjs
+  # The rest of the browser tests `npm test` runs, side by side with the job above.
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright-core install --with-deps chromium
+      - run: npm run build
+      - name: Worktree, engine and progress tests
+        run: |
+          failed=0
+          for t in worktree-e2e engine-e2e engine-commands-e2e engine-panel-e2e engine-switchback-e2e progress-cancel-e2e working-strip-e2e; do
+            node "test/$t.mjs" || { echo "::error::$t failed"; failed=1; }
+          done
+          exit $failed
+  # Shells, process trees, line endings and file locks behave differently on Windows, where most
+  # people run the app. These suites need no browser.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: node scripts/build-tests.mjs
+      - name: Commands, Undo and long runs
+        shell: bash
+        run: |
+          failed=0
+          for t in shell run-command command-undo checkpoint long-runs context compaction tool-conformance guardrail-defaults mcp-stdio mcp-http provider-messages rate-limits; do
+            node "scripts/test-$t.mjs" || { echo "::error::test-$t failed"; failed=1; }
+          done
+          node test/commands-e2e.mjs || { echo "::error::commands-e2e failed"; failed=1; }
+          exit $failed
   # The Android project cannot be built by `npm test`, so this is the only place a resource or
   # Gradle error shows up before a person builds it.
   android:

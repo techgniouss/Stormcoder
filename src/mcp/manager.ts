@@ -6,15 +6,22 @@
 import { projectFolders } from '../projectFolders';
 import { createHash } from 'crypto';
 import * as vscode from 'vscode';
-import { ToolSpec } from '../providers/types';
-import { McpStdioClient, McpStdioConfig, McpToolDef } from './client';
+import type { ChatImage, ToolSpec } from '../providers/types';
+import { McpCallResult, McpStdioClient, McpStdioConfig, McpToolDef } from './client';
 import { McpHttpClient } from './httpClient';
+
+/** What an MCP call gives the agent loop: text for the tool result, and any pictures the model can be shown. */
+export interface McpOutcome {
+	readonly result: string;
+	readonly isError: boolean;
+	readonly images?: ChatImage[];
+}
 
 /** A toolset the agent loop can merge in and invoke (implemented by the MCP manager). */
 export interface McpToolset {
 	tools(): ToolSpec[];
-	/** Calls a namespaced MCP tool (`mcp__<server>__<tool>`). */
-	call(name: string, args: Record<string, unknown>): Promise<{ result: string; isError: boolean }>;
+	/** Calls a namespaced MCP tool (`mcp__<server>__<tool>`). Aborting `signal` asks the server to stop the work too. */
+	call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpOutcome>;
 	/**
 	 * Whether the server declared this tool as read-only (`annotations.readOnlyHint`).
 	 * False when it declared otherwise *or said nothing* — an unannotated tool has to be
@@ -49,7 +56,7 @@ export interface McpServerConfig {
 interface McpClient {
 	start(): Promise<void>;
 	listTools(): Promise<McpToolDef[]>;
-	callTool(name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }>;
+	callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpCallResult>;
 	dispose(): void;
 }
 
@@ -512,7 +519,7 @@ export class McpManager implements McpToolset, vscode.Disposable {
 		return this.routes.get(name)?.readOnly === true;
 	}
 
-	async call(name: string, args: Record<string, unknown>): Promise<{ result: string; isError: boolean }> {
+	async call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpOutcome> {
 		const route = this.routes.get(name);
 		if (!route) {
 			return { result: `Unknown MCP tool: ${name}`, isError: true };
@@ -523,18 +530,21 @@ export class McpManager implements McpToolset, vscode.Disposable {
 		}
 		const spec = this.specs.get(route.server);
 		try {
-			const { text, isError } = await client.callTool(route.tool, args);
+			const { text, isError, images } = await client.callTool(route.tool, args, signal);
 			if (spec) {
 				spec.restarts = 0;
 			}
-			return { result: text, isError };
+			return { result: text, isError, images };
 		} catch (err) {
+			if (signal?.aborted) {
+				throw err; // the user pressed Stop: not a failure of the tool, and nothing to restart
+			}
 			const message = err instanceof Error ? err.message : String(err);
 			if (spec && !spec.cfg.url && DEAD_SERVER.test(message) && this.clients.get(route.server) === client) {
 				const back = await this.restartServer(route.server);
 				if (back && NOT_SENT.test(message)) {
 					// Nothing was written to the dead process, so repeating the call cannot repeat its effect.
-					return this.callOnce(route.server, route.tool, name, args);
+					return this.callOnce(route.server, route.tool, name, args, signal);
 				}
 				return { result: `MCP tool "${name}" failed: ${message}${back ? ' (the server was restarted; call again if the action did not take effect)' : ' (the server could not be restarted)'}`, isError: true };
 			}
@@ -543,15 +553,18 @@ export class McpManager implements McpToolset, vscode.Disposable {
 	}
 
 	/** One call on whatever client the server has now, with no further recovery. */
-	private async callOnce(server: string, tool: string, name: string, args: Record<string, unknown>): Promise<{ result: string; isError: boolean }> {
+	private async callOnce(server: string, tool: string, name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpOutcome> {
 		const spec = this.specs.get(server);
 		try {
-			const { text, isError } = await this.clients.get(server)!.callTool(tool, args);
+			const { text, isError, images } = await this.clients.get(server)!.callTool(tool, args, signal);
 			if (spec) {
 				spec.restarts = 0;
 			}
-			return { result: text, isError };
+			return { result: text, isError, images };
 		} catch (err) {
+			if (signal?.aborted) {
+				throw err;
+			}
 			return { result: `MCP tool "${name}" failed: ${err instanceof Error ? err.message : String(err)}`, isError: true };
 		}
 	}

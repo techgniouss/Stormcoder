@@ -6,11 +6,12 @@
 import {
 	AgentRequest, AgentStep, ApiFetchOptions, ChatMessage, ChatProvider, ChatRequest, COMPLETION_FETCH_OPTS,
 	FimRequest, FinishReason, ModelEntry, ProviderInfo, RetryInfo, STREAM_FETCH_OPTS, StreamChatResult, ToolCall,
-	apiFetch, describeHttpError, modelSupportsFim, normalizeFinishReason, readSSE, retryNotice,
+	MAX_REPLAYED_REASONING, apiFetch, describeHttpError, modelSupportsFim, normalizeFinishReason, readSSE, retryNotice,
 } from './types';
 import { normalizeToolCallId, parseToolArgs } from './toolCalls';
 import { RateLimitSnapshot, RateLimitTracker } from './rateLimits';
 import { CLOSE_MARK, OPEN_MARK } from '../persona/thinking';
+import { sliceText } from '../textSlice';
 import { reportUsage, TokenUsage, usageFromOpenAI } from '../usage/usageLog';
 
 /**
@@ -53,6 +54,33 @@ const DEFAULT_SAMPLING_ONLY = /(^|\/)(o[1-9]|gpt-5)|kimi-k2\.[5-9]|kimi-k[3-9]|k
  */
 export function takesDefaultSamplingOnly(model: string): boolean {
 	return DEFAULT_SAMPLING_ONLY.test(model);
+}
+
+/**
+ * Names `/models` catalogs use for a model's context window: Groq, vLLM, Mistral, LM Studio and
+ * the gateways each picked their own. The list started from DeepSeek Harness's discovery.
+ */
+const WINDOW_FIELDS = ['context_window', 'contextWindow', 'context_length', 'max_context_length', 'max_model_len', 'max_input_tokens'];
+/**
+ * Most of a reported window that is used. An agent step re-sends the whole conversation, so a
+ * window of a million tokens is a price, not a target.
+ */
+const MAX_REPORTED_WINDOW = 256_000;
+
+/**
+ * The context window a catalog entry reports, if any. Without it an unfamiliar model gets a
+ * cautious guess: far too small for a large one, which then compacts all the time, and too
+ * large for a small one, whose requests are refused.
+ */
+function reportedWindow(entry: Record<string, unknown>): number | undefined {
+	for (const field of WINDOW_FIELDS) {
+		const value = Number(entry[field]);
+		// Below a thousand is a placeholder, not a window anything could be done in.
+		if (Number.isInteger(value) && value >= 1_000) {
+			return Math.min(value, MAX_REPORTED_WINDOW);
+		}
+	}
+	return undefined;
 }
 
 /** Drops {@link NON_CHAT_MODEL} ids — unless that would empty the list, since an unfamiliar catalog shown whole beats an empty picker. */
@@ -153,6 +181,27 @@ export abstract class OpenAICompatibleProvider implements ChatProvider {
 	 */
 	private narrationSplitRejected = false;
 
+	/**
+	 * Models that refused a step because an earlier tool-calling turn came back without its
+	 * reasoning. From then on theirs is replayed. Learned rather than listed: which gateway asks
+	 * for it is not predictable from the name, and sending it to one that does not costs tokens or
+	 * a refusal of its own. By address as well as by model: two custom endpoints can serve the same one.
+	 */
+	private readonly wantsReasoning = new Set<string>();
+
+	/** Whether `model` is now sent its earlier reasoning, at any address. */
+	replaysReasoning(model: string): boolean {
+		return [...this.wantsReasoning].some(key => key.endsWith(`|${model}`));
+	}
+
+	/**
+	 * Fields a replayed tool call carries beyond the standard ones. Google's endpoint overrides
+	 * this: its models sign their calls and refuse the next step without the signature.
+	 */
+	protected toolCallExtras(_call: ToolCall, _model: string): Record<string, unknown> {
+		return {};
+	}
+
 	/** How an assistant turn carrying both narration and tool calls is serialized. */
 	private narrationMode(): NarrationMode {
 		if (this.allowsContentWithToolCalls()) {
@@ -187,7 +236,8 @@ export abstract class OpenAICompatibleProvider implements ChatProvider {
 		// Cloned, not consumed: a 400 about anything else has to reach the caller with its
 		// body intact so `describeHttpError` can quote what the backend actually said.
 		const text = await response.clone().text().catch(() => '');
-		if (!MESSAGE_SHAPE_REJECTION.test(text)) {
+		// Missing reasoning is reported with the word "assistant" in it, and has its own remedy.
+		if (!MESSAGE_SHAPE_REJECTION.test(text) || /reasoning_content/i.test(text)) {
 			return response;
 		}
 		this.narrationSplitRejected = true;
@@ -317,7 +367,10 @@ export abstract class OpenAICompatibleProvider implements ChatProvider {
 			{ ...this.authHeaders(request.apiKey), 'Accept': 'text/event-stream' },
 			mode => JSON.stringify({
 				model: request.model,
-				messages: serializeMessages(request.messages, mode, this.wantsCacheBreakpoints(request.model), id => this.toolCallId(id, request.model)),
+				messages: serializeMessages(request.messages, mode, this.wantsCacheBreakpoints(request.model), id => this.toolCallId(id, request.model), {
+					extras: call => this.toolCallExtras(call, request.model),
+					reasoning: this.wantsReasoning.has(reasoningKey(request)),
+				}),
 				[this.tokenLimitField(request.model)]: request.maxTokens,
 				stream: true,
 				...(this.streamsUsage() ? { stream_options: { include_usage: true } } : {}),
@@ -392,19 +445,25 @@ export abstract class OpenAICompatibleProvider implements ChatProvider {
 			throw new Error(await describeHttpError(this.info.label, response));
 		}
 		const json = await response.json();
-		const ids: string[] = (json?.data ?? [])
-			.map((m: { id?: string }) => m?.id)
-			.filter((id: unknown): id is string => typeof id === 'string');
-		return chatModelsOnly(ids.sort((a, b) => a.localeCompare(b)).map(id => ({ id })));
+		const entries: ModelEntry[] = (json?.data ?? [])
+			.filter((m: { id?: unknown } | null) => typeof m?.id === 'string')
+			.map((m: Record<string, unknown> & { id: string }) => {
+				const contextLength = reportedWindow(m);
+				return contextLength ? { id: m.id, contextLength } : { id: m.id };
+			});
+		return chatModelsOnly(entries.sort((a, b) => a.id.localeCompare(b.id)));
 	}
 
 	async runAgentStep(request: AgentRequest): Promise<AgentStep> {
-		const response = await this.postWithNarrationFallback(
+		const send = () => this.postWithNarrationFallback(
 			this.url(request.baseUrl, '/chat/completions'),
 			{ ...this.authHeaders(request.apiKey), 'Accept': 'text/event-stream' },
 			mode => JSON.stringify({
 				model: request.model,
-				messages: serializeMessages(request.messages, mode, this.wantsCacheBreakpoints(request.model), id => this.toolCallId(id, request.model)),
+				messages: serializeMessages(request.messages, mode, this.wantsCacheBreakpoints(request.model), id => this.toolCallId(id, request.model), {
+					extras: call => this.toolCallExtras(call, request.model),
+					reasoning: this.wantsReasoning.has(reasoningKey(request)),
+				}),
 				[this.tokenLimitField(request.model)]: request.maxTokens,
 				tools: request.tools.map(t => ({
 					type: 'function',
@@ -418,6 +477,17 @@ export abstract class OpenAICompatibleProvider implements ChatProvider {
 			request.signal,
 			this.streamFetchOpts(request.model, request.apiKey, request.onNotice),
 		);
+		let response = await send();
+		// The one refusal of this kind that has a remedy: the reasoning was kept for exactly this.
+		// The other way round too: a server that was updated, or one that wants it from some models only.
+		if (response.status === 400 && /reasoning_content/i.test(await response.clone().text().catch(() => ''))) {
+			const key = reasoningKey(request);
+			if (!this.wantsReasoning.delete(key)) {
+				this.wantsReasoning.add(key);
+			}
+			await response.body?.cancel().catch(() => { /* already closed */ });
+			response = await send();
+		}
 
 		if (!response.ok) {
 			throw new Error(await describeHttpError(this.info.label, response));
@@ -431,7 +501,7 @@ export abstract class OpenAICompatibleProvider implements ChatProvider {
 		let truncated = false;
 		let finishReason: FinishReason | undefined;
 		let usage: TokenUsage | undefined;
-		const acc = new Map<number, { id?: string; name?: string; args: string }>();
+		const acc = new Map<number, { id?: string; name?: string; args: string; signature?: string }>();
 		await readSSE(response, data => {
 			let json: any;
 			try {
@@ -484,6 +554,8 @@ export abstract class OpenAICompatibleProvider implements ChatProvider {
 				if (tc.id) { cur.id = tc.id; }
 				if (tc.function?.name) { cur.name = tc.function.name; }
 				if (typeof tc.function?.arguments === 'string') { cur.args += tc.function.arguments; }
+				const signature = tc.extra_content?.google?.thought_signature;
+				if (typeof signature === 'string' && signature) { cur.signature = signature; }
 				acc.set(index, cur);
 			}
 		}, request.signal, { label: this.info.label, sawTerminal: () => finishReason !== undefined });
@@ -497,11 +569,14 @@ export abstract class OpenAICompatibleProvider implements ChatProvider {
 		const toolCalls: ToolCall[] = [...acc.entries()]
 			.sort((a, b) => a[0] - b[0])
 			.map(([index, tc]) => {
-				return { id: tc.id ?? `call_${index}`, name: tc.name ?? 'unknown', args: parseToolArgs(tc.args, truncated) };
+				return { id: tc.id ?? `call_${index}`, name: tc.name ?? 'unknown', args: parseToolArgs(tc.args, truncated), ...(tc.signature ? { signature: tc.signature } : {}) };
 			});
 		// A reasoning model that produced no answer and no tool calls would otherwise
 		// yield an empty step; fall back to its reasoning so the agent loop can react.
-		return { content: content || (toolCalls.length ? '' : reasoning), toolCalls, truncated, finishReason };
+		return {
+			content: content || (toolCalls.length ? '' : reasoning), toolCalls, truncated, finishReason,
+			...(reasoning && toolCalls.length ? { reasoning } : {}),
+		};
 	}
 }
 
@@ -530,8 +605,31 @@ function throwStreamError(label: string, json: unknown): void {
 			: payload.object === 'error' && typeof payload.message === 'string' ? payload.message : undefined;
 	// `"error": null` rides along on every chunk of some gateways; only a real value is an error.
 	if ((error !== undefined && error !== null && error !== false && error !== '') || payload.object === 'error') {
-		throw new Error(`${label}: ${message || 'the provider reported an error mid-stream.'}`);
+		// The code is the only thing that says whether trying again can help: "Provider returned error"
+		// is a 502 one time and a refusal the next. Written the way an HTTP failure is, so the same
+		// rules apply to both.
+		const status = streamErrorStatus(error, payload);
+		const text = message || 'the provider reported an error mid-stream.';
+		// Only the full form counts as already said: a bare "429" in the text is not what the rules read.
+		throw new Error(`${label}: ${text}${status === undefined || text.includes(`HTTP ${status}`) ? '' : ` (HTTP ${status})`}`);
 	}
+}
+
+/** The HTTP status an in-band error stands for: its `code` or `status`, or the one its `type` names. */
+function streamErrorStatus(error: unknown, payload: unknown): string | undefined {
+	const fields = [error, payload].flatMap(o => o && typeof o === 'object'
+		? [(o as { code?: unknown }).code, (o as { status?: unknown }).status] : []);
+	const stated = fields.map(String).find(v => /^[45]\d\d$/.test(v));
+	if (stated) {
+		return stated;
+	}
+	const named = [...fields, (error as { type?: unknown } | undefined)?.type].map(String);
+	return named.includes('server_error') || named.includes('internal_server_error') ? '500' : undefined;
+}
+
+/** What {@link OpenAICompatibleProvider} remembers a backend's wish for reasoning by. */
+function reasoningKey(request: { readonly baseUrl: string; readonly model: string }): string {
+	return `${request.baseUrl}|${request.model}`;
 }
 
 /**
@@ -564,12 +662,20 @@ function reasoningDelta(delta: Record<string, unknown> | undefined): string {
 	return '';
 }
 
+/** What a replayed tool-calling turn carries for backends that check it. */
+interface Replay {
+	readonly extras?: (call: ToolCall) => Record<string, unknown>;
+	/** Include {@link ChatMessage.reasoning} as `reasoning_content`. */
+	readonly reasoning?: boolean;
+}
+
 /** Serializes the conversation into the OpenAI Chat Completions wire format. */
 function serializeMessages(
 	messages: ChatMessage[],
 	mode: NarrationMode,
 	breakpoints = false,
 	toolCallId: (id: string) => string = id => id,
+	replay: Replay = {},
 ): Record<string, unknown>[] {
 	const out: Record<string, unknown>[] = [];
 	for (const m of messages) {
@@ -579,7 +685,7 @@ function serializeMessages(
 		if (mode === 'split' && m.role === 'assistant' && m.toolCalls?.length && m.content.trim()) {
 			out.push({ role: 'assistant', content: m.content });
 		}
-		out.push(serializeMessage(m, mode === 'inline', toolCallId));
+		out.push(serializeMessage(m, mode === 'inline', toolCallId, replay));
 	}
 	return breakpoints ? withCacheBreakpoints(out) : out;
 }
@@ -625,15 +731,18 @@ function serializeMessage(
 	m: ChatMessage,
 	contentWithToolCalls: boolean,
 	toolCallId: (id: string) => string,
+	replay: Replay,
 ): Record<string, unknown> {
 	if (m.role === 'assistant' && m.toolCalls?.length) {
 		return {
 			role: 'assistant',
 			content: contentWithToolCalls ? (m.content || null) : null,
+			...(replay.reasoning ? { reasoning_content: sliceText(m.reasoning ?? '', 0, MAX_REPLAYED_REASONING) || '(not recorded)' } : {}),
 			tool_calls: m.toolCalls.map(tc => ({
 				id: toolCallId(tc.id),
 				type: 'function',
 				function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+				...replay.extras?.(tc),
 			})),
 		};
 	}

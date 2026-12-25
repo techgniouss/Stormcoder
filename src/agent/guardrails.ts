@@ -248,12 +248,61 @@ export function checkCommand(command: string, g: Guardrails): GuardrailCheck {
 	return { ok: true };
 }
 
+/** Where a command can begin: at the start, after a separator, or as the text handed to another shell. */
+const COMMAND_START = '(?:^|[\\n;&|({]|\\/c\\s+["\']?|-c(?:ommand)?\\s+["\']?)\\s*';
+
+/** `-Recurse`, or any shorter spelling PowerShell accepts for it. */
+const RECURSE = 'r(?:e(?:c(?:u(?:r(?:se?)?)?)?)?)?';
+
+const RECURSIVE_LIST = new RegExp(`^\\s*[({]*\\s*(get-childitem|gci|dir|ls)\\b.*\\s-${RECURSE}(?![\\w-])`, 'i');
+const PIPED_DELETE = /^\s*(?:(?:%|foreach(?:-object)?)\s*\{\s*)?(remove-item|ri|del|erase|rm|rd|rmdir)\b/i;
+
+/** `gci -Recurse … | Remove-Item`: each half is harmless on its own, so the pipe is looked at as a whole. */
+function pipesTreeIntoDelete(cmd: string): boolean {
+	return cmd.split(/\|\||[;&\n]/).some(statement => {
+		const parts = statement.split('|');
+		const from = parts.findIndex(part => RECURSIVE_LIST.test(part));
+		return from >= 0 && parts.slice(from + 1).some(part => PIPED_DELETE.test(part));
+	});
+}
+
+/** PowerShell options that take no value, so the word after one is already the script. */
+const POWERSHELL_SWITCH = /^[-/](nop(r\w*)?|noe(x\w*)?|nol(o\w*)?|noni\w*|sta|mta|login|l)$/i;
+
+/** `powershell -enc …`: what it runs cannot be read, so it cannot be checked. A script's own `-e` or `-Encoding` is fine. */
+function runsEncodedPowerShell(cmd: string): boolean {
+	for (const statement of cmd.split(/[;&|\n]/)) {
+		const at = /\b(?:powershell|pwsh)(?:\.exe)?["']?(?=\s)/i.exec(statement);
+		if (!at) {
+			continue;
+		}
+		let takesValue = false;
+		for (const word of statement.slice(at.index + at[0].length).trim().split(/\s+/)) {
+			if (/^[-/]e(c|n(c(o(d(e(d(c\w*)?)?)?)?)?)?)?$/i.test(word)) {
+				return true;
+			}
+			if (/^[-/](f(ile?)?|fil|c(o(m(m(a(nd?)?)?)?)?)?)$/i.test(word) || (!/^[-/]/.test(word) && !takesValue)) {
+				break; // the script or command starts here
+			}
+			takesValue = /^[-/]/.test(word) && !POWERSHELL_SWITCH.test(word);
+		}
+	}
+	return false;
+}
+
 /** Rules that hold whatever `deniedCommands` is configured to; they only ever add to it. */
 const BUILTIN_DENIED: readonly { readonly re: RegExp; readonly what: string }[] = [
 	{ re: /(^|[\s;&|(])rm\s+(\S+\s+)*(-[a-z]*r[a-z]*|--recursive)(\s|$)/i, what: 'recursive rm' },
 	{ re: /\bgit\b[^;&|\n]*\bbranch\b[^;&|\n]*(\s-[a-z]*D[a-z]*\b|\s--delete\b[^;&|\n]*(--force|-f)\b|\s(--force|-f)\b[^;&|\n]*--delete\b)/, what: 'git branch -D' },
 	{ re: /\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*(--force(-with-lease)?|\s-[a-z]*f[a-z]*)\b/i, what: 'forced git push' },
 	{ re: /\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*(\s|:|\/)(main|master)(\s|$|[;&|])/i, what: 'git push to main/master' },
+	// The same steps as they are spelled on Windows, where no OS sandbox stands behind this list.
+	{ re: new RegExp(`${COMMAND_START}(remove-item|ri|del|erase|rd|rmdir)\\b(?:[^;&|\\n\`]|\`\\r?\\n?)*\\s-${RECURSE}(?![\\w-])`, 'i'), what: 'recursive Remove-Item' },
+	{ re: new RegExp(`${COMMAND_START}(rd|rmdir|del|erase)(?:[^;&|\\n]*(?:\\s|\\/[a-z]))?\\/s(?=\\s|$|["'&|;)]|\\/[a-z](?![\\w\\\\.-]))`, 'i'), what: 'recursive rd or del' },
+	{ re: /\[(system\.)?io\.directory\]::delete\b/i, what: 'recursive folder delete' },
+	{ re: /\b(irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|downloadstring)\b[^;\n]*\|\s*(iex|invoke-expression)\b/i, what: 'running a downloaded script' },
+	{ re: /(\b(iex|invoke-expression)\b|\[scriptblock\]::create\()[^;\n]*\b(irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|downloadstring)\b/i, what: 'running a downloaded script' },
+	{ re: new RegExp(`${COMMAND_START}(stop-computer|restart-computer|format-volume|clear-disk|initialize-disk)\\b`, 'i'), what: 'shutting down the PC or erasing a disk' },
 ];
 
 /** Verbs whose every path argument is written, moved or removed. */
@@ -309,6 +358,10 @@ function protectedTokenMatch(token: string, g: Guardrails): string | undefined {
 	return undefined;
 }
 
+function builtinDenial(what: string): GuardrailCheck {
+	return { ok: false, reason: `Command blocked by a built-in guardrail (${what}). Do it yourself in a terminal if it is really intended.` };
+}
+
 /**
  * Built-in command rules: dangerous forms the configurable deny-list can miss, plus a scan of
  * the arguments of write verbs (cp, mv, sed -i, tee, redirections, rm, truncate, install, ln)
@@ -318,8 +371,14 @@ function protectedTokenMatch(token: string, g: Guardrails): string | undefined {
 function checkCommandBuiltins(cmd: string, bare: string, g: Guardrails): GuardrailCheck {
 	for (const rule of BUILTIN_DENIED) {
 		if (rule.re.test(cmd) || rule.re.test(bare)) {
-			return { ok: false, reason: `Command blocked by a built-in guardrail (${rule.what}). Do it yourself in a terminal if it is really intended.` };
+			return builtinDenial(rule.what);
 		}
+	}
+	if (pipesTreeIntoDelete(cmd)) {
+		return builtinDenial('recursive Remove-Item');
+	}
+	if (runsEncodedPowerShell(cmd)) {
+		return builtinDenial('an encoded PowerShell command');
 	}
 	const blocked = (path: string, pattern: string): GuardrailCheck => ({
 		ok: false,

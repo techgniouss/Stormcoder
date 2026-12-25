@@ -424,4 +424,109 @@ const sentIds = (bodies, n) => bodies[n].messages.flatMap(
 	);
 }
 
+// --- What some models need back with their own tool calls ---
+/** A streamed reply made of these deltas. */
+const streamed = (deltas, finish = 'tool_calls') => () => new Response(
+	[...deltas.map(delta => ({ choices: [{ delta }] })), { choices: [{ delta: {}, finish_reason: finish }] }].map(e => `data: ${JSON.stringify(e)}\n\n`).join(''),
+	{ status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+/** The conversation after `step`, as the agent loop records it. */
+const after = step => [
+	{ role: 'user', content: 'go' },
+	{ role: 'assistant', content: step.content, toolCalls: step.toolCalls, reasoning: step.reasoning },
+	...step.toolCalls.map(c => ({ role: 'tool', content: 'ok', toolCallId: c.id })),
+];
+const toolDelta = (index, id, extra = {}) => ({ tool_calls: [{ index, id, function: { name: 'read_file', arguments: '{"path":"a"}' }, ...extra }] });
+
+// Gemini 3 signs the first call of a step and refuses the next step without the signature.
+{
+	const { GeminiProvider } = await import('../out/providers/gemini.js');
+	const bodies = stubFetch([
+		streamed([toolDelta(0, 'a', { extra_content: { google: { thought_signature: 'SIG' } } }), toolDelta(1, 'b')]),
+		streamed([{ content: 'done' }], 'stop'),
+	]);
+	const gemini = new GeminiProvider();
+	const step = await gemini.runAgentStep({ ...request(), model: 'gemini-3.5-flash' });
+	assert.deepStrictEqual(step.toolCalls.map(c => c.signature), ['SIG', undefined]);
+	await gemini.runAgentStep({ ...request(), model: 'gemini-3.5-flash', messages: after(step) });
+	const sentCalls = bodies[1].messages.find(m => m.tool_calls).tool_calls;
+	assert.deepStrictEqual(sentCalls.map(c => c.extra_content?.google.thought_signature), ['SIG', 'skip_thought_signature_validator']);
+	// Another backend never sees the field, even with a signature in the history.
+	const other = stubFetch([streamed([{ content: 'done' }], 'stop')]);
+	await new KimiProvider().runAgentStep({ ...request(), messages: after(step) });
+	assert.ok(!JSON.stringify(other[0]).includes('extra_content'));
+}
+
+// DeepSeek and Kimi in thinking mode want the reasoning back. Learned from the refusal, then kept.
+{
+	const refusal = () => new Response(JSON.stringify({ error: { message: 'thinking is enabled but reasoning_content is missing in assistant tool call message at index 1' } }), { status: 400 });
+	const kimi = new KimiProvider();
+	const bodies = stubFetch([
+		streamed([{ reasoning_content: 'look at the file' }, toolDelta(0, 'a')]),
+		refusal,
+		streamed([{ content: 'done' }], 'stop'),
+		streamed([{ content: 'done' }], 'stop'),
+	]);
+	const step = await kimi.runAgentStep(request());
+	assert.strictEqual(step.reasoning, 'look at the file');
+	assert.strictEqual(step.content, '', 'the reasoning stays out of the visible turn');
+	const next = await kimi.runAgentStep({ ...request(), messages: after(step) });
+	assert.strictEqual(next.content, 'done');
+	assert.ok(!JSON.stringify(bodies[1]).includes('reasoning_content'), 'not sent until asked for');
+	assert.strictEqual(bodies[2].messages.find(m => m.tool_calls).reasoning_content, 'look at the file');
+	await kimi.runAgentStep({ ...request(), messages: after(step) });
+	assert.strictEqual(bodies.length, 4, 'asked for once per model, not once per step');
+	assert.ok(JSON.stringify(bodies[3]).includes('reasoning_content'));
+	assert.deepStrictEqual([kimi.replaysReasoning(request().model), kimi.replaysReasoning('another')], [true, false]);
+
+	// Another address with the same model is not sent it, and one that refuses it stops getting it.
+	const later = stubFetch([
+		streamed([{ content: 'done' }], 'stop'),
+		() => new Response(JSON.stringify({ error: { message: 'unknown field reasoning_content' } }), { status: 400 }),
+		streamed([{ content: 'done' }], 'stop'), streamed([{ content: 'done' }], 'stop'),
+	]);
+	await kimi.runAgentStep({ ...request(), baseUrl: 'https://elsewhere/v1', messages: after(step) });
+	assert.ok(!JSON.stringify(later[0]).includes('reasoning_content'));
+	assert.strictEqual((await kimi.runAgentStep({ ...request(), messages: after(step) })).content, 'done');
+	assert.ok(JSON.stringify(later[1]).includes('reasoning_content') && !JSON.stringify(later[2]).includes('reasoning_content'));
+	await kimi.runAgentStep({ ...request(), messages: after(step) });
+	assert.ok(!JSON.stringify(later[3]).includes('reasoning_content'));
+}
+
+// The wait a provider names in milliseconds is the one passed on.
+{
+	const { describeHttpError } = await import('../out/providers/types.js');
+	const wait = headers => describeHttpError('P', new Response('{}', { status: 429, headers }));
+	assert.match(await wait({ 'retry-after-ms': '7000' }), /try again in ~7s/);
+	assert.match(await wait({ 'retry-after': '12' }), /try again in ~12s/);
+	assert.match(await wait({}), /try again shortly/);
+}
+
+// A catalog that reports context windows is believed, within reason.
+{
+	globalThis.fetch = async () => new Response(JSON.stringify({ data: [
+		{ id: 'b-large', context_window: 262_144 }, { id: 'a-small', max_model_len: 4_096 }, { id: 'c-unknown' }, { id: 'd-odd', context_length: 0 }, null, { id: 7 },
+	] }), { status: 200 });
+	assert.deepStrictEqual(await new KimiProvider().listModels('k', 'https://x/v1', new AbortController().signal), [
+		{ id: 'a-small', contextLength: 4_096 }, { id: 'b-large', contextLength: 256_000 }, { id: 'c-unknown' }, { id: 'd-odd' },
+	]);
+}
+
+// An error reported inside a stream keeps its code, which is what decides whether to try again.
+{
+	const { isTransientProviderError } = await import('../out/providers/types.js');
+	const inBand = error => async () => {
+		stubFetch([() => new Response(`data: ${JSON.stringify({ error })}\n\n`, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })]);
+		return new KimiProvider().runAgentStep(request()).then(() => '', err => err.message);
+	};
+	const down = await inBand({ code: 502, message: 'Provider returned error' })();
+	assert.match(down, /Provider returned error \(HTTP 502\)/);
+	assert.strictEqual(isTransientProviderError(down), true);
+	const bad = await inBand({ code: 400, message: 'Provider returned error' })();
+	assert.strictEqual(isTransientProviderError(bad), false);
+	assert.match(await inBand({ code: 'server_error', message: 'odd' })(), /odd \(HTTP 500\)$/);
+	assert.match(await inBand({ status: 429, message: 'error 429 from upstream' })(), /\(HTTP 429\)$/, 'a bare number in the text is not enough');
+	assert.match(await inBand({ code: 503, message: 'upstream said HTTP 503' })(), /said HTTP 503$/);
+	assert.doesNotMatch(await inBand({ code: 'odd', message: 'odd' })(), /HTTP/);
+}
+
 console.log('test-provider-messages.mjs: all assertions passed');

@@ -90,7 +90,7 @@ async function listen(handler) {
 	assert.deepStrictEqual(await client.listTools(), TOOLS);
 	const called = await client.callTool('search', { q: 'mcp' });
 	assert.deepStrictEqual(called, {
-		text: 'q=mcp session=sess-1\n(image returned as image/png, ~3KB — not shown; this conversation carries text only)',
+		text: 'q=mcp session=sess-1\n(image returned as image/png, ~3KB — not shown: only PNG, JPEG, WebP and GIF pictures up to 5 MB can be)',
 		isError: false,
 	});
 	// A JSON-RPC error is an error, not a result the model should read as an answer.
@@ -308,6 +308,33 @@ async function listen(handler) {
 	redirected.dispose();
 	await hop.stop();
 	await target.stop();
+}
+
+// 3b. Stop releases the caller, tells the server, and leaves the connection usable.
+{
+	const cancelled = [];
+	const site = await listen(async (req, res) => {
+		if (req.method === 'DELETE') { res.writeHead(200).end(); return; }
+		const request = JSON.parse(await body(req));
+		if (request.method?.startsWith('notifications/')) {
+			if (request.method === 'notifications/cancelled') { cancelled.push(request.params); }
+			res.writeHead(202).end();
+			return;
+		}
+		if (request.params?.name === 'hang') { return; }
+		res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply(request, 's')));
+	});
+	const client = new McpHttpClient({ url: site.url });
+	await client.start();
+	const stop = new AbortController();
+	const hung = client.callTool('hang', {}, stop.signal);
+	setTimeout(() => stop.abort(), 100);
+	await assert.rejects(hung, err => err.name === 'AbortError');
+	for (let i = 0; i < 200 && !cancelled.length; i++) { await new Promise(r => setTimeout(r, 25)); }
+	assert.equal(typeof cancelled[0]?.requestId, 'number');
+	assert.match((await client.callTool('search', { q: 'after' })).text, /q=after/);
+	client.dispose();
+	await site.stop();
 }
 
 // 4. Content flattening, which both transports share. A binary block is described, never

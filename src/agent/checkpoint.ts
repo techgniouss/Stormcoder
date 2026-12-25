@@ -3,7 +3,9 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { promises as fsp } from 'fs';
 import * as vscode from 'vscode';
+import { fingerprint } from './workspaceSnapshot';
 
 /** One successful `write_file`/`edit_file`: the file, and its text either side of the write. */
 export interface FileWrite {
@@ -14,6 +16,18 @@ export interface FileWrite {
 	readonly before: string | undefined;
 	/** Text the write left behind. */
 	readonly after: string;
+}
+
+/** One file a shell command changed: what it held before, and a fingerprint of what the command left. */
+export interface CommandWrite {
+	readonly uri: vscode.Uri;
+	readonly path: string;
+	/** Bytes before the command; undefined when the command created the file. */
+	readonly before: Uint8Array | undefined;
+	/** Fingerprint of the bytes the command left; undefined when it deleted the file. */
+	readonly after: string | undefined;
+	/** Permission bits before the command, where the system has them. */
+	readonly mode?: number;
 }
 
 /** What {@link RunCheckpoint.restore} did, per file. */
@@ -43,11 +57,21 @@ export interface CheckpointFs {
  * stack, and under the default `yolo` approval policy nothing asks first. Without this, git was
  * the only way back from a run that went wrong.
  *
- * Only the file tools are tracked. What a `run_command` changed (a formatter, a code generator,
- * `git checkout`) is outside what can be captured honestly, and the notice says so.
+ * Files a `run_command` changed (a formatter, a code generator, `rm`) are recorded too, when the
+ * folder could be watched around it (see `CommandTracker`). They are known less surely: whatever
+ * changed while the command ran is put down to it, an edit the user made meanwhile included. So
+ * restoring one moves the version it replaces to the trash instead of overwriting it.
  */
 export class RunCheckpoint {
-	private readonly files = new Map<string, { uri: vscode.Uri; path: string; before: string | undefined; after: string }>();
+	private readonly files = new Map<string, {
+		uri: vscode.Uri;
+		path: string;
+		before: Uint8Array | undefined;
+		after: string | undefined;
+		/** A command changed it, so the version being replaced is kept in the trash. */
+		byCommand: boolean;
+		mode?: number;
+	}>();
 
 	/** Records a write. The first write to a file fixes its "before"; every later one moves its "after". */
 	record(write: FileWrite): void {
@@ -56,9 +80,29 @@ export class RunCheckpoint {
 		this.files.set(key, {
 			uri: write.uri,
 			path: write.path,
-			before: earlier ? earlier.before : write.before,
-			after: write.after,
+			before: earlier ? earlier.before : write.before === undefined ? undefined : new TextEncoder().encode(write.before),
+			after: fingerprint(new TextEncoder().encode(write.after)),
+			byCommand: earlier?.byCommand ?? false,
+			mode: earlier?.mode,
 		});
+	}
+
+	/**
+	 * Records what a command did to a file. As with {@link record}, the first "before" is the one
+	 * kept, unless the file was no longer what the run had left: someone else worked on it in
+	 * between, and their version is the one that must come back.
+	 */
+	recordCommand(write: CommandWrite): void {
+		const key = write.uri.toString();
+		const earlier = this.files.get(key);
+		const ours = earlier && (write.before && fingerprint(write.before)) === earlier.after;
+		const before = ours ? earlier.before : write.before;
+		if (before === undefined && write.after === undefined) {
+			// Created by this run and deleted by it again: nothing is left to undo.
+			this.files.delete(key);
+			return;
+		}
+		this.files.set(key, { uri: write.uri, path: write.path, before, after: write.after, byCommand: true, mode: ours ? earlier.mode ?? write.mode : write.mode });
 	}
 
 	/** Whether the run changed any file through its file tools. */
@@ -68,7 +112,7 @@ export class RunCheckpoint {
 
 	/** Every changed file's path, with "(new)" on the ones the run created. */
 	describe(): string[] {
-		return [...this.files.values()].map(f => f.before === undefined ? `${f.path} (new)` : f.path);
+		return [...this.files.values()].map(f => f.before === undefined ? `${f.path} (new)` : f.after === undefined ? `${f.path} (deleted)` : f.path);
 	}
 
 	/**
@@ -81,11 +125,10 @@ export class RunCheckpoint {
 	 */
 	async restore(fs: CheckpointFs = vscode.workspace.fs): Promise<RestoreReport> {
 		const report = { restored: [] as string[], removed: [] as string[], skipped: [] as string[], failed: [] as string[] };
-		for (const file of this.files.values()) {
+		for (const [key, file] of [...this.files]) {
 			let current: string | undefined;
 			try {
-				// `ignoreBOM` keeps a leading U+FEFF, matching the text the file tools recorded.
-				current = new TextDecoder('utf-8', { ignoreBOM: true }).decode(await fs.readFile(file.uri));
+				current = fingerprint(await fs.readFile(file.uri));
 			} catch {
 				current = undefined;
 			}
@@ -98,9 +141,22 @@ export class RunCheckpoint {
 					await fs.delete(file.uri, { useTrash: true });
 					report.removed.push(file.path);
 				} else {
-					await fs.writeFile(file.uri, new TextEncoder().encode(file.before));
+					// Only its permissions changed: there is nothing to rewrite.
+					if (file.after !== fingerprint(file.before)) {
+						if (file.byCommand && file.after !== undefined) {
+							await fs.delete(file.uri, { useTrash: true });
+							// Should the write fail (a full disk), trying again has to find the file gone, not "changed".
+							file.after = undefined;
+						}
+						await fs.writeFile(file.uri, file.before);
+					}
+					if (file.mode !== undefined && file.uri.scheme === 'file') {
+						await fsp.chmod(file.uri.fsPath, file.mode).catch(() => undefined);
+					}
 					report.restored.push(file.path);
 				}
+				// Done with: a second try, after another file failed, must not take this one for changed since.
+				this.files.delete(key);
 			} catch (err) {
 				report.failed.push(`${file.path} (${err instanceof Error ? err.message : String(err)})`);
 			}

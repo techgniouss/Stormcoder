@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { OpenAICompatibleProvider } from './openaiCompatible';
-import { ModelEntry, ProviderInfo } from './types';
+import { ModelEntry, ProviderInfo, ToolCall } from './types';
 
 /**
  * Google's `/v1beta/openai/models` catalog mixes chat models in with embedding, Imagen,
@@ -68,6 +68,16 @@ export class GeminiProvider extends OpenAICompatibleProvider {
 		// caching. See openai.ts for the identical reasoning.
 		cachesPrompts: true,
 	};
+
+	/**
+	 * Gemini 3 signs each step's tool calls and answers the next step with HTTP 400 ("missing a
+	 * thought_signature") unless the signature comes back where it was. A call with none (made by
+	 * another model earlier in the chat) carries Google's documented stand-in.
+	 */
+	protected override toolCallExtras(call: ToolCall, model: string): Record<string, unknown> {
+		const signature = call.signature || (/gemini-([3-9]|\d\d)|latest/i.test(model) ? 'skip_thought_signature_validator' : '');
+		return signature ? { extra_content: { google: { thought_signature: signature } } } : {};
+	}
 
 	protected override extraBody(): Record<string, unknown> {
 		return { temperature: 0.3 };

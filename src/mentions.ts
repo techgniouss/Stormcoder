@@ -48,20 +48,26 @@ function segmentTest(glob: string): RegExp {
  * the same names the agent may not write (`.env`, keys, `.ssh`, `.git`, and the user's own list).
  */
 export function isSensitive(rel: string, protectedPaths: readonly string[]): boolean {
-	// Windows reads `.env::$DATA`, `.env.` and `.env ` as `.env`, so segments are compared without those suffixes.
-	const segments = rel.replace(/\\/g, '/').split('/').filter(Boolean).map(segment => {
-		const colon = segment.indexOf(':');
-		return (colon > 0 ? segment.slice(0, colon) : segment).replace(/[. ]+$/, '') || segment;
-	});
-	return [...ALWAYS_SENSITIVE, ...protectedPaths].some(glob => {
-		const test = segmentTest(glob.replace(/\/+$/, ''));
-		return segments.some(segment => test.test(segment));
-	});
+	return sensitiveTest(protectedPaths)(rel);
+}
+
+/** {@link isSensitive} for many paths: the patterns are compiled once. */
+export function sensitiveTest(protectedPaths: readonly string[]): (rel: string) => boolean {
+	const tests = [...ALWAYS_SENSITIVE, ...protectedPaths].map(glob => segmentTest(glob.replace(/\/+$/, '')));
+	return rel => {
+		// Windows reads `.env::$DATA`, `.env.` and `.env ` as `.env`, so segments are compared without those suffixes.
+		const segments = rel.replace(/\\/g, '/').split('/').filter(Boolean).map(segment => {
+			const colon = segment.indexOf(':');
+			return (colon > 0 ? segment.slice(0, colon) : segment).replace(/[. ]+$/, '') || segment;
+		});
+		return tests.some(test => segments.some(segment => test.test(segment)));
+	};
 }
 
 /** The caller's list with sensitive paths removed. */
 export function mentionable(files: readonly string[], protectedPaths: readonly string[]): string[] {
-	return files.filter(file => !isSensitive(file, protectedPaths));
+	const sensitive = sensitiveTest(protectedPaths);
+	return files.filter(file => !sensitive(file));
 }
 
 /**

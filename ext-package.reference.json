@@ -931,6 +931,11 @@
           "default": [],
           "description": "%config.agent.sandboxWritablePaths%"
         },
+        "stormcoder.agent.undoCommands": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.agent.undoCommands%"
+        },
         "stormcoder.hooks": {
           "type": "array",
           "default": [],

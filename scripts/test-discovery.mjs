@@ -336,7 +336,7 @@ const run = async (name, args) => tools.executeTool({ id: '1', name, args }, app
 		assert.strictEqual(refused.ok, false);
 		assert.match(refused.error, /sandbox/);
 	}
-	assert.match(sandboxedSpawn({ ...base, platform: 'win32' }).error, /not supported on win32/);
+	assert.match(sandboxedSpawn({ ...base, platform: 'win32' }).error, /not supported on Windows/);
 }
 
 // 14. A real sandbox, where bubblewrap exists: writes land in the workspace and are refused
@@ -345,11 +345,11 @@ const run = async (name, args) => tools.executeTool({ id: '1', name, args }, app
 if (fs.existsSync('/usr/bin/bwrap') && process.platform === 'linux') {
 	const cfg = vs.workspace.getConfiguration('stormcoder');
 	await cfg.update('agent.sandbox', 'workspace');
-	// The deny-list would stop the .env write before the sandbox saw it; this tests the sandbox alone.
-	await cfg.update('guardrails.deniedCommands', []);
+	// The guardrails refuse a command line that names .env; a script is what only the sandbox can stop.
+	fs.writeFileSync(path.join(ws, 'poke.sh'), 'echo changed >> .env\n');
 	fs.writeFileSync(path.join(ws, '.env'), 'SECRET=1\n');
 	const outside = path.join(tmp, 'outside.txt');
-	const result = await run('run_command', { command: `echo ok > inside.txt && echo bad > ${JSON.stringify(outside)}; echo changed >> .env; cat inside.txt` });
+	const result = await run('run_command', { command: `echo ok > inside.txt && echo bad > ${JSON.stringify(outside)}; sh poke.sh; cat inside.txt` });
 	assert.ok(fs.existsSync(path.join(ws, 'inside.txt')), 'the workspace is writable: ' + result.result);
 	assert.ok(!fs.existsSync(outside), 'the rest of the filesystem is not');
 	assert.strictEqual(fs.readFileSync(path.join(ws, '.env'), 'utf8'), 'SECRET=1\n', '.env cannot be modified from the shell');
@@ -366,7 +366,6 @@ if (fs.existsSync('/usr/bin/bwrap') && process.platform === 'linux') {
 	assert.match(closed.result, /bubblewrap/);
 	assert.doesNotMatch(closed.result, /should-not-run$/);
 	await cfg.update('agent.sandbox', 'off');
-	await cfg.update('guardrails.deniedCommands', undefined);
 	fs.rmSync(path.join(ws, 'inside.txt'), { force: true });
 }
 
