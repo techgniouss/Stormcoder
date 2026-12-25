@@ -12,8 +12,11 @@
 
 import { ModelEntry } from '../providers/types';
 
-/** Conservative fallback for models we don't recognize. */
-const DEFAULT_WINDOW = 32_000;
+/**
+ * For models no catalog and no pattern knows. Every model released in the last two years holds at
+ * least this much; 32k, the old value, made a run summarize itself after a few file reads.
+ */
+export const DEFAULT_WINDOW = 64_000;
 
 /** Floor below which shrinking the budget would starve the conversation entirely. */
 const MIN_BUDGET = 8_000;
@@ -23,14 +26,18 @@ const WINDOW_SHARE = 0.8;
 
 const WINDOWS: Array<[RegExp, number]> = [
 	[/claude/i, 200_000],
-	[/gpt-5/i, 400_000],
+	// The Claude Code CLI's own names for its models.
+	[/^(?:sonnet|opus|haiku|fable)\b/i, 200_000],
+	// What GPT-5 takes as input (its 400k includes the reply). GPT-6 and later hold 1.05M, but a
+	// prompt over 272k is billed at twice the rate, so the same figure serves as their ceiling.
+	[/gpt-(?:[5-9]|\d\d)/i, 272_000],
 	[/gpt-4\.1/i, 1_000_000],
 	[/gpt-oss/i, 128_000],
 	[/(?:^|[/:])o[134](-mini|-pro)?\b/i, 200_000],
 	[/gpt-4o|gpt-4-turbo/i, 128_000],
 	[/deepseek-r1|deepseek-reasoner/i, 64_000],
 	[/deepseek/i, 128_000],
-	[/kimi-k2|moonshot.*256k/i, 256_000],
+	[/kimi-k\d|moonshot.*256k/i, 256_000],
 	[/kimi|moonshot/i, 128_000],
 	[/qwen/i, 128_000],
 	[/llama-?3\.[123]|llama-?4/i, 128_000],
@@ -58,6 +65,8 @@ const WINDOWS: Array<[RegExp, number]> = [
 	// Groq's agentic systems; the underlying Llama checkpoints are matched above, but the
 	// `groq/compound` ids carry no model family in the name to match on.
 	[/compound/i, 128_000],
+	[/muse-spark|granite|mimo|step-?\d|ernie/i, 128_000],
+	[/hunyuan|\bhy\d|seed-oss|nova-(?:lite|pro|premier|2)/i, 256_000],
 ];
 
 /**
@@ -68,8 +77,14 @@ const WINDOWS: Array<[RegExp, number]> = [
  * know every model a gateway serves, and falling back to {@link DEFAULT_WINDOW} for a
  * large-window model makes compaction fire from the first few file reads onward, which
  * summarizes away working state the run still needs.
+ *
+ * `override` is the user's own figure (`stormcoder.agent.maxContextTokens`). It stands in for the
+ * window as a whole, so compaction waits for it too, not just the trim budget.
  */
-export function contextWindowFor(model: string, entries?: ModelEntry[]): number {
+export function contextWindowFor(model: string, entries?: ModelEntry[], override?: number): number {
+	if (override && override > 0) {
+		return override;
+	}
 	const reported = entries?.find(e => e.id === model)?.contextLength;
 	if (reported && reported > 0) {
 		return reported;
@@ -83,6 +98,28 @@ export function contextWindowFor(model: string, entries?: ModelEntry[]): number 
 }
 
 /**
+ * Largest window a run is allowed to fill before it is summarized, whatever the model holds. Every
+ * step sends the whole conversation again, so on a million-token model one long run grew to 700k
+ * tokens a step. 70% of this, where a caching provider compacts, is about 200k: the ceiling the
+ * Claude models have always had here.
+ */
+const COMPACT_WINDOW_CAP = 285_000;
+
+/** The window compaction is timed by: the model's own up to {@link COMPACT_WINDOW_CAP}, or the figure the user pinned. */
+export function compactionWindowFor(model: string, entries?: ModelEntry[], override?: number): number {
+	const window = contextWindowFor(model, entries, override);
+	return override && override > 0 ? window : Math.min(window, COMPACT_WINDOW_CAP);
+}
+
+/**
+ * Extra reply room for a summary written by a model that thinks first: its thinking comes out of
+ * the same allowance, and a summary's own 1,500 tokens were gone before it wrote a word.
+ */
+export function summaryThinkingRoom(providerId: string, model: string): number {
+	return outputFloorFor(providerId, model) > 0 ? 6_000 : 0;
+}
+
+/**
  * The estimated-token budget for the conversation sent to `model`: a share of the
  * window minus the response headroom, floored. An explicit user `override`
  * (stormcoder.agent.maxContextTokens > 0) wins outright.
@@ -92,6 +129,43 @@ export function contextBudgetFor(model: string, maxOutputTokens: number, overrid
 		return override;
 	}
 	return Math.max(MIN_BUDGET, Math.floor(contextWindowFor(model, entries) * WINDOW_SHARE) - maxOutputTokens);
+}
+
+/** Reply room for models that think: thinking is charged to the same allowance as the answer. */
+const THINKING_OUTPUT = 32_000;
+/** Of a large reply allowance, the part the conversation makes room for; see {@link replyHeadroom}. */
+const HEADROOM_CAP = 16_384;
+
+/**
+ * The reply allowance to use while the setting is at its default, for models that need more than
+ * its 8,192 tokens: their thinking counts against it, so a mid-sized file write was cut off and
+ * redone in pieces. Only used tokens are billed. 0 leaves the setting as it is; providers that cap
+ * output lower, or charge the reservation itself, are not listed.
+ */
+export function outputFloorFor(providerId: string | undefined, model: string, entries?: ModelEntry[]): number {
+	const m = model.toLowerCase();
+	let floor = 0;
+	if (providerId === 'anthropic' && m.includes('claude')) {
+		// Models before 4.6 also reject a request whose prompt and reply allowance exceed the window.
+		floor = /claude-(?:[123]|instant)/.test(m) && !/claude-3-7/.test(m) ? 0
+			: /claude-3-7|claude-(?:opus|sonnet|haiku)-4(?:-[0-5](?!\d)|-\d{8}|$)/.test(m) ? 16_384 : 64_000;
+	} else if ((providerId === 'openai' && !/^(?:ft:)?(?:gpt-[34]|chatgpt)/.test(m))
+		|| (providerId === 'gemini' && !/gemini-(?:1|2\.0)/.test(m))
+		|| (providerId === 'kimi' && /kimi-k(?:2\.[5-9]|2-thinking|[3-9]|\d\d)/.test(m))
+		|| (providerId === 'zai' && /glm-(?:[5-9]|4\.[67])/.test(m))) {
+		floor = THINKING_OUTPUT;
+	}
+	const cap = entries?.find(e => e.id === model)?.maxOutput;
+	return cap ? Math.min(floor, cap) : floor;
+}
+
+/**
+ * How much of a reply allowance to take off the conversation's budget. A large allowance is a
+ * ceiling few replies come near, and the models it is raised for hold far more than the budget is
+ * drawn from, so only an ordinary reply's worth is set aside.
+ */
+export function replyHeadroom(maxOutputTokens: number, floor: number): number {
+	return floor > 0 && maxOutputTokens <= floor ? Math.min(maxOutputTokens, HEADROOM_CAP) : maxOutputTokens;
 }
 
 /** Fraction of a stated ceiling actually spent, since our token count is an estimate. */
@@ -134,6 +208,8 @@ export interface RequestBudgetInput {
 	readonly model: string;
 	/** What the user configured for the reply (already adjusted for the mode, if it is). */
 	readonly maxOutputTokens: number;
+	/** What of that to take off the conversation's budget, when not all of it. See {@link replyHeadroom}. */
+	readonly headroom?: number;
 	/** `stormcoder.agent.maxContextTokens`, when the user pinned one. */
 	readonly override?: number;
 	/** The provider's fetched catalog, when loaded. */
@@ -153,14 +229,15 @@ export interface RequestBudgetInput {
  * the Auto pipeline's text phases cannot disagree about what fits.
  */
 export function requestBudgets(input: RequestBudgetInput): { maxTokens: number; contextBudget: number } {
-	const windowBudget = contextBudgetFor(input.model, input.maxOutputTokens, input.override, input.entries);
+	const headroom = input.headroom ?? input.maxOutputTokens;
+	const windowBudget = contextBudgetFor(input.model, headroom, input.override, input.entries);
 	const window = contextWindowFor(input.model, input.entries);
 	// A window too small for the configured reply plus a usable conversation is split the way
 	// a stated allowance is. Left to `contextBudgetFor`, an 8k-window model got the 8k budget
 	// floor *and* the default 8192-token reservation — a request twice its window, refused
 	// before a word of the conversation mattered, and never repaired, since the context-length
 	// retry shrinks only the conversation. A pinned budget is the user's call and is left alone.
-	const tooSmall = !(input.override && input.override > 0) && Math.floor(window * WINDOW_SHARE) - input.maxOutputTokens < MIN_BUDGET;
+	const tooSmall = !(input.override && input.override > 0) && Math.floor(window * WINDOW_SHARE) - headroom < MIN_BUDGET;
 	const ceiling = input.stated && input.stated > 0
 		? (tooSmall ? Math.min(input.stated, window) : input.stated)
 		: (tooSmall ? window : 0);

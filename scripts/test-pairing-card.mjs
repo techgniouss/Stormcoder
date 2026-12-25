@@ -382,4 +382,32 @@ const pairing = {
 	assert.strictEqual(h.container.find('remote-pairing-hint'), undefined, 'a named tunnel needs no hint');
 }
 
+// With the relay on this computer, "connected" only means the app reached itself: whether a phone can
+// get through is the tunnel's business, and that is what the indicator shows, with the reason.
+{
+	const h = harness();
+	const shows = () => [h.container.find('remote-status-label').textContent, [...h.container.find('remote-status-dot').classList._all].at(-1), h.container.find('remote-status-note').textContent];
+	h.api.update({ enabled: true, connected: true, tunnel: 'starting' });
+	assert.deepStrictEqual(shows(), ['Remote: getting a public address…', 'remote-status-connecting', '']);
+	h.api.update({ enabled: true, connected: true, tunnel: 'down', reason: 'This network blocks Cloudflare Tunnel (port 7844).' });
+	assert.deepStrictEqual(shows(), ['Remote: not reachable from your phone', 'remote-status-connecting', 'This network blocks Cloudflare Tunnel (port 7844).']);
+	assert.equal(h.container.find('remote-status-note').classList.contains('hidden'), false);
+	h.api.update({ enabled: true, connected: true, tunnel: 'up', temporaryAddress: true });
+	assert.deepStrictEqual(shows().slice(0, 2), ['Remote: connected', 'remote-status-connected']);
+	assert.match(shows()[2], /address is temporary.*pair again/);
+	h.api.update({ enabled: true, connected: true, tunnel: 'up' });
+	assert.equal(h.container.find('remote-status-note').classList.contains('hidden'), true, 'nothing to say about an address that stays');
+	h.api.update({ enabled: true, connected: false, reason: 'Port 8787 on this computer is used by another program.' });
+	assert.deepStrictEqual(shows(), ['Remote: not connected', 'remote-status-connecting', 'Port 8787 on this computer is used by another program.']);
+	h.api.update({ enabled: false, connected: false, reason: 'left over' });
+	assert.deepStrictEqual(shows(), ['Remote: off', 'remote-status-off', '']);
+}
+
+// A pairing link over a long tunnel name gets its code too.
+{
+	const h = harness();
+	h.api.update({ enabled: true, connected: true, pairing: { ...pairing, url: `https://${'consolidated-photographs-implementation-refrigerator'}.trycloudflare.com/p/${'R'.repeat(43)}#${'A'.repeat(26)}` } });
+	assert.equal(h.container.find('remote-pairing-body').children[0].tagName, 'SVG');
+}
+
 console.log('test-pairing-card: all assertions passed');

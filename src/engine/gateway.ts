@@ -10,10 +10,10 @@ import { anthropicAuthHeaders } from '../providers/anthropic';
 import type { ProviderRegistry } from '../providers/registry';
 import { withProviderResilience } from '../providers/resilience';
 import { stripThinking } from '../persona/thinking';
-import { AgentStep, ChatProvider, ModelEntry, isAbortError, modelSupportsVision } from '../providers/types';
+import { AgentStep, ChatProvider, ModelEntry, ToolCall, isAbortError, modelSupportsVision } from '../providers/types';
 import {
-	AnthropicRequest, MessageStream, ThinkingFilter, WireUsage, buildMessage, errorBody, estimateRequestTokens, estimateUsage, sse,
-	statusForFailure, stopReasonFor, toInternal,
+	AnthropicRequest, MessageStream, ThinkingFilter, WireUsage, buildMessage, errorBody, estimateRequestTokens, estimateUsage, retryAdvice, sse,
+	statusForFailure, stopReasonFor, toInternal, withoutUnsignedThinking,
 } from './anthropicWire';
 import { checkTarget } from './capabilities';
 import { EngineTarget, FAST_ALIAS, MAIN_ALIAS, SessionRoute, isAnthropicTarget, resolveTarget } from './modelMap';
@@ -43,7 +43,7 @@ const DRAIN_AFTER_REFUSAL_MS = 5_000;
 const KEY_STATUSES = new Set([401, 402, 403, 429]);
 
 /** Response headers worth handing back from Anthropic: they drive the harness's own retry and rate-limit handling. */
-const FORWARDED_RESPONSE_HEADERS = ['content-type', 'retry-after', 'request-id', 'x-request-id', 'anthropic-organization-id'];
+const FORWARDED_RESPONSE_HEADERS = ['content-type', 'retry-after', 'retry-after-ms', 'x-should-retry', 'request-id', 'x-request-id', 'anthropic-organization-id'];
 
 /** Tokens one finished request used, reported per session. */
 export interface GatewayUsage {
@@ -83,6 +83,12 @@ export interface GatewayDeps {
 	readonly catalog?: (providerId: string) => ModelEntry[] | undefined;
 	/** One line per request: method, path, status, model. Never bodies or keys. */
 	readonly log?: (line: string) => void;
+	/**
+	 * The longest reply the user allows, or undefined when they set none. The harness writes whole files in
+	 * one reply and asks for far more than the app's default of 8,192 tokens, so that default does not
+	 * apply to it. Absent: `registry.getMaxTokens()` is the limit.
+	 */
+	readonly replyLimit?: () => number | undefined;
 	/** Overrides `fetch`; tests inject a stub. */
 	readonly fetchImpl?: typeof fetch;
 	/** Overrides the body cap. */
@@ -98,6 +104,28 @@ export interface GatewayDeps {
 interface ActiveSession extends SessionRegistration {
 	/** Notices already shown, so a request that repeats every turn (the tool list) is reported once. */
 	noticed?: Set<string>;
+	/** Continuation tokens some providers want back with a call (see `ToolCall.signature`), by the id the harness knows it by. */
+	signatures?: Map<string, string>;
+	/**
+	 * A failure that will not pass, met after the response had already begun: its status could not say
+	 * "do not retry" any more, so the harness's next request is answered with it instead of being paid for.
+	 */
+	refusal?: { readonly status: number; readonly message: string; readonly target: string; readonly at: number };
+}
+
+/** How long a {@link ActiveSession.refusal} waits for the harness's retry. Its first one comes within a second or two. */
+const REFUSAL_TTL_MS = 15_000;
+
+/** The longest reply asked of a model whose real limit is unknown, however much the harness asks for. */
+const UNKNOWN_REPLY_LIMIT = 32_000;
+
+/** A provider refusing a request because of the reply length asked for, not because of the conversation. */
+const REPLY_TOO_LONG = /max_?(?:completion_|output_|new_)?tokens|completion tokens|output tokens|request too large/i;
+
+/** The reply limit a refusal names ("supports at most 16384 completion tokens"), or `fallback`. */
+export function limitFromRefusal(message: string, asked: number, fallback: number): number {
+	const named = (message.match(/\d[\d,]*/g) ?? []).map(n => Number(n.replace(/,/g, ''))).filter(n => n >= 1_024 && n < asked);
+	return /request too large/i.test(message) || !named.length ? Math.min(fallback, asked) : Math.max(...named);
 }
 
 /** Counters for diagnostics. */
@@ -128,6 +156,8 @@ export class AnthropicGateway {
 	private inflight = 0;
 	/** Sessions by SHA-256 of their token, so a lookup never compares secrets character by character. */
 	private readonly sessions = new Map<string, ActiveSession>();
+	/** Reply limits learned from a provider's refusal, by `provider:model`. */
+	private readonly replyLimits = new Map<string, number>();
 	private readonly counters: GatewayStats = { requests: 0, passthrough: 0, translated: 0, errors: 0 };
 
 	constructor(private readonly deps: GatewayDeps) { }
@@ -314,8 +344,10 @@ export class AnthropicGateway {
 		const registry = this.deps.registry;
 		const doFetch = this.deps.fetchImpl ?? fetch;
 		const base = (registry.getBaseUrl(target.providerId) || 'https://api.anthropic.com/v1').replace(/\/+$/, '');
-		// Unchanged bytes unless the engine used a model name that has to become the real one.
-		const body = rewrite ? Buffer.from(JSON.stringify({ ...parsed, model: target.model })) : raw;
+		// Unchanged bytes unless the engine used a model name that has to become the real one, or the chat began on
+		// another provider's model and still holds its reasoning.
+		const clean = withoutUnsignedThinking(parsed);
+		const body = rewrite || clean !== parsed ? Buffer.from(JSON.stringify({ ...clean, model: target.model })) : raw;
 		const betas = String(req.headers['anthropic-beta'] ?? '').split(',').map(b => b.trim()).filter(Boolean);
 		const abort = new AbortController();
 		res.on('close', () => { if (!res.writableEnded) { abort.abort(); } });
@@ -437,7 +469,14 @@ export class AnthropicGateway {
 			this.respond(res, 400, errorBody(400, check.problems.join(' ')));
 			return;
 		}
-		const internal = toInternal(parsed, { allowImages: modelSupportsVision(provider.info, target.model) });
+		const key = `${target.providerId}:${target.model}`;
+		const refusal = session.refusal;
+		session.refusal = undefined;
+		if (refusal && refusal.target === key && Date.now() - refusal.at < REFUSAL_TTL_MS) {
+			this.respond(res, refusal.status, errorBody(refusal.status, refusal.message), { 'x-should-retry': 'false' });
+			return;
+		}
+		const internal = toInternal(parsed, { allowImages: modelSupportsVision(provider.info, target.model), model: target.model, signatureOf: id => session.signatures?.get(id) });
 		const unseen = [...new Set(internal.dropped)].filter(item => !(session.noticed ??= new Set()).has(item));
 		if (unseen.length) {
 			unseen.forEach(item => session.noticed!.add(item));
@@ -450,7 +489,7 @@ export class AnthropicGateway {
 			this.respond(res, 400, errorBody(400, `prompt is too long: ${estimatedInput} tokens > ${check.contextWindow} maximum`));
 			return;
 		}
-		const maxTokens = Math.max(256, Math.min(parsed.max_tokens ?? 8192, registry.getMaxTokens()));
+		let maxTokens = this.replyTokens(key, parsed.max_tokens ?? 8192, check.contextWindow - estimatedInput);
 		const stream = parsed.stream === true;
 		const id = `msg_${crypto.randomBytes(12).toString('hex')}`;
 		const abort = new AbortController();
@@ -468,20 +507,38 @@ export class AnthropicGateway {
 
 		const early = setTimeout(begin, this.deps.earlyStartMs ?? EARLY_START_MS);
 		early.unref();
-		// Reasoning a provider streams inline is not the answer: the harness must never see it.
+		// Reasoning a provider streams inline is not the answer: it travels as a thinking block of its own.
 		const thinking = new ThinkingFilter();
 		let visible = '';
+		let streamed = false;
 		const show = (text: string): void => {
 			visible += text;
-			if (stream && text) { begin(); safeWrite(res, frames.text(text)); }
+			if (stream && text) { streamed = true; begin(); safeWrite(res, frames.text(text)); }
 		};
+		const attempt = (): Promise<AgentStep> => withProviderResilience(registry, target.providerId, target.model, apiKey => this.runStep(provider, {
+			messages: internal.messages, tools, model: target.model, apiKey, baseUrl: registry.getBaseUrl(target.providerId),
+			maxTokens, signal: abort.signal,
+			onToken: delta => {
+				const part = thinking.split(delta);
+				if (part.reasoning && stream) { streamed = true; begin(); safeWrite(res, frames.thinking(part.reasoning)); }
+				show(part.answer);
+			},
+		}), () => !frames.hasStarted);
 		let step: AgentStep;
 		try {
-			step = await withProviderResilience(registry, target.providerId, target.model, apiKey => this.runStep(provider, {
-				messages: internal.messages, tools, model: target.model, apiKey, baseUrl: registry.getBaseUrl(target.providerId),
-				maxTokens, signal: abort.signal,
-				onToken: delta => show(thinking.push(delta)),
-			}), () => !frames.hasStarted);
+			try {
+				step = await attempt();
+			} catch (err) {
+				const message = err instanceof Error ? err.message : String(err);
+				const floor = registry.getMaxTokens();
+				if (abort.signal.aborted || isAbortError(err) || streamed || maxTokens <= floor || !REPLY_TOO_LONG.test(message)) {
+					throw err;
+				}
+				// The model allows shorter replies than were asked for. Its limit is remembered, and the request made once more.
+				maxTokens = limitFromRefusal(message, maxTokens, floor);
+				this.replyLimits.set(key, maxTokens);
+				step = await attempt();
+			}
 		} catch (err) {
 			clearTimeout(early);
 			if (ping) { clearInterval(ping); }
@@ -492,11 +549,15 @@ export class AnthropicGateway {
 			this.counters.errors++;
 			const message = err instanceof Error ? err.message : String(err);
 			const status = statusForFailure(message);
+			const advice = retryAdvice(status, message);
 			if (frames.hasStarted) {
+				if (advice['x-should-retry'] === 'false') {
+					session.refusal = { status, message, target: key, at: Date.now() };
+				}
 				safeWrite(res, sse('error', errorBody(status, message)));
 				res.end();
 			} else {
-				this.respond(res, status, errorBody(status, message));
+				this.respond(res, status, errorBody(status, message), advice);
 			}
 			return;
 		}
@@ -506,9 +567,23 @@ export class AnthropicGateway {
 		// The answer without any inline reasoning: what was streamed, or (for a provider that returned it
 		// whole) the content with its reasoning block removed.
 		const answer = visible.trim() ? visible : stripThinking(step.content);
-		step = { ...step, content: answer };
-		const usage: WireUsage = estimateUsage({ ...internal, tools }, step);
 		const finish = step.truncated ? 'length' : step.finishReason;
+		const fresh = (call: ToolCall): ToolCall => {
+			// Some providers number their calls from zero on every step. The harness keeps one call per id, so a
+			// repeated one would erase an earlier call and its result from the conversation.
+			const callId = `toolu_${crypto.randomBytes(12).toString('hex')}`;
+			if (call.signature) {
+				(session.signatures ??= new Map()).set(callId, call.signature);
+			}
+			return { ...call, name: internal.names.original(call.name), id: callId };
+		};
+		step = {
+			...step, content: answer, finishReason: finish,
+			// A step cut off at the reply limit may hold half a file as a call's argument. It must not run: the
+			// harness is told the reply was cut, and asks again with more room.
+			toolCalls: finish === 'length' ? [] : step.toolCalls.map(fresh),
+		};
+		const usage: WireUsage = estimateUsage({ ...internal, tools }, step);
 		if (stream) {
 			// A provider may hand back its whole answer without streaming any of it.
 			if (!frames.hasText) {
@@ -516,17 +591,30 @@ export class AnthropicGateway {
 			}
 			begin();
 			for (const call of step.toolCalls) {
-				safeWrite(res, frames.toolUse({ ...call, name: internal.names.original(call.name) }));
+				safeWrite(res, frames.toolUse(call));
 			}
 			safeWrite(res, frames.finish(stopReasonFor(finish, step.toolCalls.length > 0), usage.outputTokens));
 			res.end();
 		} else {
-			this.respond(res, 200, buildMessage(id, parsed.model, { ...step, toolCalls: step.toolCalls.map(call => ({ ...call, name: internal.names.original(call.name) })), finishReason: finish }, usage));
+			this.respond(res, 200, buildMessage(id, parsed.model, step, usage));
 		}
 		session.onUsage?.({
 			sessionId: session.id, providerId: target.providerId, model: target.model, path: 'translated', estimated: usage.estimated,
 			inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: 0, cacheWriteTokens: 0,
 		});
+	}
+
+	/**
+	 * How long a reply to ask a provider for: what the harness wants, within the user's own limit, the
+	 * model's known one, and the room the conversation leaves in the window.
+	 */
+	private replyTokens(key: string, wanted: number, room: number): number {
+		const floor = this.deps.registry.getMaxTokens();
+		const chosen = this.deps.replyLimit ? this.deps.replyLimit() : floor;
+		const limit = Math.min(chosen ?? UNKNOWN_REPLY_LIMIT, this.replyLimits.get(key) ?? Infinity);
+		// The estimate of the conversation is rough, so part of the window stays free. The app's default is always
+		// asked for, as before: a window that tight is for the harness to compact.
+		return Math.max(256, Math.min(wanted, limit, Math.max(floor, Math.floor(room * 0.8))));
 	}
 
 	/** One model call: an agent step when tools are offered, a plain chat stream when not. */

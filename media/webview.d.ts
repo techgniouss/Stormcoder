@@ -68,7 +68,14 @@ declare const StormPrompts: {
 		scroll?: () => void;
 		activeSessionId?: () => string;
 		focusComposer?: () => void;
+		mayTakeFocus?: () => boolean;
+		guardMs?: number;
+		now?: () => number;
+		later?: (fn: () => void, ms: number) => void;
+		modKey?: string;
 	}): {
+		key(sessionId: string, act: 'allow' | 'deny'): boolean;
+		waiting(sessionId: string): boolean;
 		render(request: StormPromptRequest): any;
 		track(request: StormPromptRequest): void;
 		reattach(sessionId: string): void;
@@ -76,6 +83,7 @@ declare const StormPrompts: {
 		has(id: string): boolean;
 		size(): number;
 	};
+	previewView(text: string, opts?: { language?: string; limit?: number; className?: string }): any;
 };
 
 /** A freshly minted pairing code, as answered by the host's `remote` message's `pairing` field. */
@@ -101,6 +109,9 @@ interface StormDeviceInfo {
  */
 declare const StormMarkdown: {
 	render(text: string): string;
+	renderPlain(text: string): string;
+	pieces(text: string): { key: string; html: () => string }[];
+	fileTarget(text: string): { path: string; line?: number } | undefined;
 	escapeHtml(text: string): string;
 	THOR_BOLT_PATH: string;
 };
@@ -130,10 +141,24 @@ declare const StormPairing: {
 	};
 };
 
+declare const StormContextMeter: {
+	create(deps: { button: HTMLElement; popover: HTMLElement; onCompact: () => void; canCompact: () => boolean }): {
+		show(usage: any): void;
+	};
+	tokens(n: number): string;
+};
+
 declare const StormToolGroups: {
 	MIN_GROUP: number;
 	category(name: string): 'command' | 'edit' | 'read' | 'search' | 'other';
 	summarize(names: readonly string[]): string;
+	label(name: string, args: any): string;
+	target(name: string, args: any): { verb: string; text: string; path?: string; line?: number };
+	activity(name: string, args: any): string;
+	icon(name: string): string;
+	result(name: string, result: string, isError: boolean): string;
+	workSummary(steps: number, ms: number | undefined, failed: number): string;
+	elapsed(ms: number): string;
 };
 
 declare const StormGlyphs: {
@@ -142,6 +167,7 @@ declare const StormGlyphs: {
 	doom: string[];
 	villain: string[];
 	spiderman: string[];
+	quest: string[];
 	all: string[];
 	ensureDefs(): void;
 };

@@ -254,7 +254,7 @@ try {
 	await settings.locator('.sc-menu .sc-item', { hasText: 'Show every call' }).click();
 	assert.equal(await waitSaved('stormcoder.chat.toolCalls', 'all'), 'all');
 	await settings.locator('#notificationsSelectButton').click();
-	await settings.locator('.sc-menu .sc-item', { hasText: 'Also when a run finishes' }).click();
+	await settings.locator('.sc-menu .sc-item', { hasText: 'any run ends' }).click();
 	assert.equal(await waitSaved('stormcoder.notifications', 'all'), 'all');
 	const pickVoiceModel = value => settings.locator('#voiceModelSelect').evaluate((el, v) => { if (![...el.options].some(o => o.value === v)) { const o = document.createElement('option'); o.value = v; o.textContent = v; el.appendChild(o); } el.value = v; el.dispatchEvent(new Event('change', { bubbles: true })); }, value);
 	await pickVoiceModel('whisper-test');
@@ -368,7 +368,7 @@ try {
 	await changes.getByRole('button', { name: 'Publish branch' }).click();
 	await changes.getByText('Force', { exact: true }).waitFor({ timeout: 5000 });
 	await changes.getByRole('button', { name: 'Confirm publish' }).click();
-	await changes.getByText('no remote', { exact: false }).first().waitFor({ timeout: 15000 });
+	await changes.getByText('no remote to push to', { exact: false }).first().waitFor({ timeout: 15000 });
 	await changes.getByRole('tab', { name: 'Files' }).click();
 	await changes.locator('.ch-row', { hasText: 'hello.txt' }).click();
 	await changes.locator('.ch-ln', { hasText: 'hello from stormcoder' }).waitFor({ timeout: 10000 });

@@ -39,6 +39,7 @@ export const REMOTE_ALLOWED: readonly string[] = [
 	'stopAll',
 	'setProvider',
 	'setModel',
+	'setEffort',
 	'listModels',
 	'listSkills',
 	'setSkill',
@@ -84,7 +85,8 @@ export const REMOTE_ALLOWED: readonly string[] = [
  * not obviously safe belongs here, not in `REMOTE_ALLOWED`.
  *
  * Six entries are denied for reasons that are not obvious from the name alone:
- *  - `openExternal` would let a remote client open any URL on the developer's desktop.
+ *  - `openExternal` would let a remote client open any URL on the developer's desktop, and
+ *    `openFile` / `fileRefs` start its editor or probe which files the project has.
  *  - `setBaseUrl` and `setApproval` let a remote client *lower the security posture* (point a
  *    provider at an attacker-controlled endpoint, or turn off approval prompts) before doing
  *    anything else; that escalation path must not exist.
@@ -120,6 +122,11 @@ export const REMOTE_DENIED: readonly string[] = [
 	// Voice input: sends a recording to the desktop's speech-to-text provider on its key.
 	'transcribe',
 	'deleteHistory',
+	// The desktop's History list, and the model its picker sets for a chat.
+	'renameHistory',
+	'pinHistory',
+	'searchHistory',
+	'setSessionModel',
 	'requestOpenSettings',
 	'closeSettingsWindow',
 	'saveKey',
@@ -130,6 +137,8 @@ export const REMOTE_DENIED: readonly string[] = [
 	'signIn',
 	'setRole',
 	'setApproval',
+	// The commands allowed for good in this project: read and changed at the desktop only.
+	'savedCommands',
 	// Engine choice: it can start a download and decides what runs the agent, and a restart ends the session.
 	'setEngine',
 	'installEngine',
@@ -167,6 +176,8 @@ export const REMOTE_DENIED: readonly string[] = [
 	'mcpReconnect',
 	'mcpOpenConfig',
 	'openExternal',
+	'openFile',
+	'fileRefs',
 	'adopt',
 	'requestPairing',
 	'setRemoteEnabled',

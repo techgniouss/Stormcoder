@@ -5,9 +5,10 @@
 
 import {
 	AgentRequest, AgentStep, ApiFetchOptions, ChatMessage, ChatProvider, ChatRequest, COMPLETION_FETCH_OPTS,
-	FinishReason, ModelEntry, ProviderInfo, STREAM_FETCH_OPTS, StreamChatResult, ThinkingBlock, ToolCall, apiFetch,
-	describeHttpError, normalizeFinishReason, readSSE, retryNotice,
+	FinishReason, ModelEntry, ProviderInfo, ReasoningEffort, STREAM_FETCH_OPTS, StreamChatResult, ThinkingBlock, ToolCall, apiFetch,
+	httpError, mayBeCutShort, normalizeFinishReason, readSSE, retryNotice, streamError,
 } from './types';
+import { clampEffort, claudeEfforts } from './effort';
 import { RateLimitSnapshot, RateLimitTracker } from './rateLimits';
 import { parseToolArgs } from './toolCalls';
 import { CLOSE_MARK, OPEN_MARK } from '../persona/thinking';
@@ -39,38 +40,41 @@ export type AnthropicThinkingMode = 'auto' | 'off';
 
 /**
  * How a model takes extended thinking, from the Messages API's per-model rules:
- *  - `always`: thinking cannot be turned off (Fable, Mythos, Opus 5.5+); `{type: "disabled"}`
- *    and `budget_tokens` are both rejected, so "off" means omitting the parameter.
- *  - `default-on`: omitting `thinking` runs adaptive with the reasoning hidden (Opus 5, Sonnet 5).
+ *  - `always`: thinking cannot be turned off (Fable, Mythos, Opus 5.5+, Sonnet 5.6+, and every
+ *    generation after 5); `{type: "disabled"}` and `budget_tokens` are both rejected, so "off"
+ *    means omitting the parameter.
+ *  - `default-on`: omitting `thinking` runs adaptive with the reasoning hidden, and turning it off
+ *    takes an explicit setting (Opus 5, Sonnet 5 and 5.5, Haiku 5.5).
  *  - `adaptive-display`: adaptive is the only on-mode and reasoning is hidden unless asked
  *    for with `display: "summarized"` (Opus 4.7/4.8).
  *  - `adaptive`: adaptive, summarized by default; `display` is not needed (Opus/Sonnet 4.6).
  *  - `budget`: `{type: "enabled", budget_tokens}` (Haiku 4.5, the 4.5-and-earlier Opus/Sonnet, 3.7).
- *  - `none`: no extended thinking.
+ *  - `none`: no extended thinking (Claude 3.5 and older).
  * Every adaptive-capable model rejects assistant prefill (HTTP 400), as does any request with
  * thinking on — see {@link AnthropicProvider.supportsPrefill}.
  */
 type ThinkingStyle = 'always' | 'default-on' | 'adaptive-display' | 'adaptive' | 'budget' | 'none';
 
-/** The {@link ThinkingStyle} of a model id. Unrecognized ids get `none`: no thinking is the safe request. */
+/**
+ * The {@link ThinkingStyle} of a model id. The old models are the ones named; an id this app has
+ * never heard of is a newer one, and is treated like the newest. The opposite default read each
+ * new model as one from before thinking existed: prefilled, capped low, its reasoning unseen.
+ */
 export function thinkingStyle(model: string): ThinkingStyle {
 	const m = model.toLowerCase();
-	if (/claude-(fable|mythos)|claude-opus-5-[5-9]/.test(m)) {
-		return 'always';
+	if (/claude-3-7|claude-(opus|sonnet|haiku)-4(-[0-5])?(?!-?\d)|claude-(opus|sonnet|haiku)-4(-[0-5])?-\d{8}/.test(m)) {
+		return 'budget';
 	}
-	if (/claude-(opus|sonnet)-5/.test(m)) {
-		return 'default-on';
-	}
-	if (/claude-(opus|sonnet)-4-[7-9]/.test(m)) {
-		return 'adaptive-display';
+	if (!m.includes('claude') || /claude-(?:[12]\b|3|instant)/.test(m)) {
+		return 'none';
 	}
 	if (/claude-(opus|sonnet)-4-6/.test(m)) {
 		return 'adaptive';
 	}
-	if (/claude-3-7|claude-(opus|sonnet|haiku)-4(-[0-5])?(\b|-\d{8})/.test(m)) {
-		return 'budget';
+	if (/claude-(opus|sonnet)-4-[7-9]/.test(m)) {
+		return 'adaptive-display';
 	}
-	return 'none';
+	return /claude-opus-5(?!-?\d)|claude-sonnet-5(?:-5)?(?!-?\d)|claude-haiku-5/.test(m) ? 'default-on' : 'always';
 }
 
 /** True when the credential came from the Claude web sign-in (not an API key). */
@@ -97,8 +101,10 @@ export function anthropicAuthHeaders(apiKey: string, betas: readonly string[] = 
 interface ThinkingPlan {
 	/** The `thinking` parameter, or undefined to omit it. */
 	readonly param?: Record<string, unknown>;
-	/** Replay the current tool round's thinking blocks. */
+	/** Send back the thinking blocks earlier turns of this run came with. */
 	readonly replay: boolean;
+	/** `output_config.effort`, or undefined for the model's own default. */
+	readonly effort?: ReasoningEffort;
 }
 
 /**
@@ -130,24 +136,23 @@ export class AnthropicProvider implements ChatProvider {
 		id: 'anthropic',
 		label: 'Anthropic (Claude)',
 		suggestedModels: [
-			'claude-fable-5',
-			'claude-sonnet-5',
-			'claude-opus-4-8',
-			'claude-sonnet-4-5',
-			'claude-haiku-4-5',
+			'claude-sonnet-5-6',
+			'claude-opus-5-6',
+			'claude-haiku-5-5',
+			'claude-fable-5-2',
 		],
 		apiKeyUrl: 'https://console.anthropic.com/settings/keys',
 		requiresApiKey: true,
 		supportsTools: true,
 		// Every Claude 3+ family model supports tool use (claude-3-*, claude-sonnet-4,
-		// claude-opus-4-8, claude-fable-5, claude-mythos-5, future claude-*-6, ...).
-		toolModelPatterns: ['claude-3', 'claude-[a-z]+-[4-9]', 'claude-[4-9]'],
+		// claude-opus-4-8, claude-fable-5, claude-mythos-5, future claude-*-10, ...).
+		toolModelPatterns: ['claude-3', 'claude-[a-z]+-(?:[4-9]|\\d\\d)', 'claude-[4-9]'],
 		// Every Claude 3+ family model is multimodal.
-		visionModelPatterns: ['claude-3', 'claude-[a-z]+-[4-9]', 'claude-[4-9]'],
+		visionModelPatterns: ['claude-3', 'claude-[a-z]+-(?:[4-9]|\\d\\d)', 'claude-[4-9]'],
 		// Per model rather than provider-wide: see `supportsPrefill`.
 		supportsAssistantPrefill: false,
 		// Explicit breakpoints are sent on the system block and the last message block —
-		// see `buildSystem` and `withCacheBreakpoint`.
+		// see `buildSystem` and `withCacheBreakpoints`.
 		cachesPrompts: true,
 	};
 
@@ -170,10 +175,24 @@ export class AnthropicProvider implements ChatProvider {
 		return { 'Content-Type': 'application/json', ...anthropicAuthHeaders(apiKey, betas) };
 	}
 
+	/** The thinking behind a run's tool calls goes back with them. */
+	replaysReasoning(): boolean {
+		return true;
+	}
+
+	effortLevels(model: string): ReasoningEffort[] {
+		return [...claudeEfforts(model)];
+	}
+
 	/** The thinking this request asks for, or none. See {@link ThinkingStyle}. */
-	private thinkingParam(model: string, maxTokens: number): Record<string, unknown> | undefined {
+	private thinkingParam(model: string, maxTokens: number, effort: ReasoningEffort | undefined): Record<string, unknown> | undefined {
 		if (this.thinkingMode() === 'off') {
-			return undefined;
+			// Leaving the parameter out turns thinking on for these models. "Off" is refused at the
+			// two highest efforts, where the effort chosen for the chat wins.
+			if (thinkingStyle(model) !== 'default-on' || effort === 'xhigh' || effort === 'max') {
+				return undefined;
+			}
+			return { type: /sonnet-5-5/i.test(model) ? 'between_tools' : 'disabled' };
 		}
 		switch (thinkingStyle(model)) {
 			case 'always':
@@ -196,25 +215,25 @@ export class AnthropicProvider implements ChatProvider {
 	/**
 	 * The request body, and the extra beta headers it needs.
 	 *
-	 * Thinking blocks are replayed for the current tool round only — the last assistant turn
-	 * — which the API requires alongside its `tool_use`, and every earlier block is left out.
-	 * Replaying all of them would not survive this harness: a thinking block's signature binds
-	 * the conversation before it, and trimming, compaction and the compact-prompt switch all
-	 * rewrite earlier turns, which on accounts created from 2026-08-31 turns a replayed block
-	 * into a 400. Dropping a *leading* run of blocks is explicitly allowed.
+	 * Every thinking block the run still holds is sent back, unchanged. The API requires the
+	 * current tool round's; the earlier ones are what keeps the prompt cache alive, since a block
+	 * sent once and left out the next time changes the text before every later cache marker, and
+	 * the whole conversation was written to the cache again at each step.
 	 *
-	 * Against Anthropic's own endpoint the request also opts into `drop_block`, so a block an
-	 * edit did invalidate is dropped instead of failing the step. Elsewhere (a proxy, a cloud
-	 * platform without the control) a failure is retried without thinking — see
-	 * {@link send}.
+	 * A block is bound to the conversation before it, and trimming, compaction and the
+	 * compact-prompt switch rewrite earlier turns. Against Anthropic's own endpoint the request
+	 * therefore opts into `drop_block`: a block an edit did invalidate is dropped instead of
+	 * failing the step. Elsewhere (a proxy, a cloud platform without the control) a failure is
+	 * retried without thinking — see {@link send}.
 	 */
 	private buildBody(
 		request: ChatRequest | AgentRequest, plan: ThinkingPlan, stream: boolean, tools?: AgentRequest['tools'],
 	): { body: string; betas: string[] } {
 		const { system, messages } = splitSystem(request.messages);
 		const firstParty = /^https:\/\/api\.anthropic\.com(\/|$)/.test(request.baseUrl);
-		const replayAt = plan.replay ? replayIndex(messages) : -1;
-		const bindingControls = !!plan.param && replayAt >= 0 && firstParty;
+		const replay = plan.replay && plan.param?.type !== 'disabled' && plan.param?.type !== 'between_tools';
+		// Only adaptive thinking takes the control; the older models run no such check.
+		const bindingControls = plan.param?.type === 'adaptive' && replay && firstParty && messages.some(m => m.thinkingBlocks?.length);
 		const thinking = plan.param && bindingControls
 			? { ...plan.param, block_binding: { prefix_mismatch_behavior: 'drop_block' } }
 			: plan.param;
@@ -222,11 +241,14 @@ export class AnthropicProvider implements ChatProvider {
 			model: request.model,
 			max_tokens: request.maxTokens,
 			system: buildSystem(system, isOAuthToken(request.apiKey)),
-			messages: withCacheBreakpoint(toAnthropicMessages(messages, replayAt)),
+			messages: withCacheBreakpoints(toAnthropicMessages(messages, replay)),
 			stream,
 		};
 		if (thinking) {
 			body.thinking = thinking;
+		}
+		if (plan.effort) {
+			body.output_config = { effort: plan.effort };
 		}
 		if (tools) {
 			body.tools = tools.map(t => ({ name: t.name, description: t.description, input_schema: t.parameters }));
@@ -244,23 +266,35 @@ export class AnthropicProvider implements ChatProvider {
 	private async send(
 		request: ChatRequest | AgentRequest, stream: boolean, opts: ApiFetchOptions, tools?: AgentRequest['tools'],
 	): Promise<Response> {
-		const plan: ThinkingPlan = { param: this.thinkingParam(request.model, request.maxTokens), replay: true };
+		const effortKey = `${request.baseUrl}\n${request.model}`;
+		const effort = this.effortRefused.has(effortKey) ? undefined : clampEffort(claudeEfforts(request.model), request.effort);
+		let plan: ThinkingPlan = { param: this.thinkingParam(request.model, request.maxTokens, effort), replay: true, effort };
 		const post = (p: ThinkingPlan) => {
 			const { body, betas } = this.buildBody(request, p, stream, tools);
 			return apiFetch(this.url(request.baseUrl, '/messages'), { method: 'POST', headers: this.headers(request.apiKey, betas), body }, request.signal, opts);
 		};
-		const response = await post(plan);
-		const thinkingInPlay = !!plan.param || request.messages.some(m => m.thinkingBlocks?.length);
-		if (response.ok || response.status !== 400 || !thinkingInPlay) {
-			return response;
+		for (;;) {
+			const response = await post(plan);
+			if (response.ok || response.status !== 400) {
+				return response;
+			}
+			const text = await response.clone().text().catch(() => '');
+			const thinkingInPlay = !!plan.param || (plan.replay && request.messages.some(m => m.thinkingBlocks?.length));
+			if (plan.effort && /effort|output_config/i.test(text)) {
+				this.effortRefused.add(effortKey);
+				request.onNotice?.(`${request.model} does not take this reasoning effort here, so its own default is used.`);
+				plan = { ...plan, effort: undefined };
+			} else if (thinkingInPlay && /thinking|signature|block_binding/i.test(text)) {
+				plan = { ...plan, param: undefined, replay: false };
+			} else {
+				return response;
+			}
+			await response.body?.cancel().catch(() => { /* already closed */ });
 		}
-		const text = await response.clone().text().catch(() => '');
-		if (!/thinking|signature|block_binding/i.test(text)) {
-			return response;
-		}
-		await response.body?.cancel().catch(() => { /* already closed */ });
-		return post({ param: undefined, replay: false });
 	}
+
+	/** Address and model pairs that refused an effort, for the rest of the session. */
+	private readonly effortRefused = new Set<string>();
 
 	async streamChat(request: ChatRequest): Promise<StreamChatResult> {
 		// A completion must apply the same tight budget completeFim-style callers use — see
@@ -284,52 +318,73 @@ export class AnthropicProvider implements ChatProvider {
 			: await this.send(request, true, opts);
 
 		if (!response.ok) {
-			throw new Error(await describeHttpError(this.info.label, response));
+			throw await httpError(this.info.label, response, isOAuthToken(request.apiKey) ? 'oauth' : 'key');
 		}
 
-		const events = new StreamState(request.onToken);
-		await readSSE(response, data => {
-			// Parsing is the only thing guarded: a mid-stream `error` event must propagate,
-			// not be mistaken for a malformed chunk and swallowed (which used to return the
-			// partial answer as if it had completed normally).
-			let json: any;
-			try {
-				json = JSON.parse(data);
-			} catch {
-				return;
-			}
-			events.handle(json, this.info.label);
-		}, request.signal, { label: this.info.label, sawTerminal: () => events.finishReason !== undefined });
-		events.close();
-		reportUsage(this.info.id, request.model, events.usage.result());
+		const events = await this.readReply(request, response, request.onToken);
 		if (events.finishReason === 'refused' && !events.text) {
 			throw new Error(refusalMessage(this.info.label, events.refusalCategory));
 		}
 		return { truncated: events.finishReason === 'length', finishReason: events.finishReason };
 	}
 
+	/** Reads a reply's stream, and records the tokens it used even when it was stopped or cut off. */
+	private async readReply(request: ChatRequest | AgentRequest, response: Response, onToken: (delta: string) => void): Promise<StreamState> {
+		const events = new StreamState(onToken);
+		try {
+			await readSSE(response, data => {
+				// Parsing is the only thing guarded: a mid-stream `error` event must propagate,
+				// not be mistaken for a malformed chunk and swallowed (which used to return the
+				// partial answer as if it had completed normally).
+				let json: any;
+				try {
+					json = JSON.parse(data);
+				} catch {
+					return;
+				}
+				events.handle(json, this.info.label);
+			}, request.signal, { label: this.info.label, sawTerminal: () => events.finishReason !== undefined });
+		} finally {
+			events.close();
+			reportUsage(this.info.id, request.model, events.usage.result());
+		}
+		return events;
+	}
+
+	/** The model list from the server alone, so a dead sign-in fails here instead of passing with {@link listModels}' fallback. */
+	async testConnection(apiKey: string, baseUrl: string, signal: AbortSignal): Promise<ModelEntry[]> {
+		return this.fetchModels(apiKey, baseUrl, signal, false);
+	}
+
 	async listModels(apiKey: string, baseUrl: string, signal: AbortSignal): Promise<ModelEntry[]> {
-		const response = await apiFetch(this.url(baseUrl, '/models'), {
+		return this.fetchModels(apiKey, baseUrl, signal, true);
+	}
+
+	private async fetchModels(apiKey: string, baseUrl: string, signal: AbortSignal, mayFallBack: boolean): Promise<ModelEntry[]> {
+		// One page holds up to 1000; the default is 20, which left the older models out.
+		const response = await apiFetch(this.url(baseUrl, '/models?limit=1000'), {
 			method: 'GET',
 			headers: this.headers(apiKey),
 		}, signal);
 		if (!response.ok) {
 			// Subscription tokens are scoped to inference; if the models endpoint
-			// rejects them, fall back to the known-good models rather than failing.
-			if (isOAuthToken(apiKey) && (response.status === 401 || response.status === 403)) {
+			// rejects them, fall back to the known-good models rather than failing. A test takes
+			// that answer for a 403 only: the token was recognised, just not for this list.
+			if (isOAuthToken(apiKey) && (response.status === 403 || (mayFallBack && response.status === 401))) {
 				return this.info.suggestedModels.map(id => ({ id }));
 			}
-			throw new Error(await describeHttpError(this.info.label, response));
+			throw await httpError(this.info.label, response, isOAuthToken(apiKey) ? 'oauth' : 'key');
 		}
 		const json = await response.json();
 		// The catalog's `max_input_tokens` (1M on the current models) is deliberately not
 		// reported as `contextLength`: every agent step re-sends the whole conversation, and
 		// budgeting against 1M would let a run grow to ~800k tokens a request before compacting.
 		// `contextWindowFor`'s 200k for Claude is the cost ceiling, not an error.
-		const ids: string[] = (json?.data ?? [])
-			.map((m: { id?: string }) => m?.id)
-			.filter((id: unknown): id is string => typeof id === 'string');
-		return ids.sort((a, b) => a.localeCompare(b)).map(id => ({ id }));
+		const list: { id?: unknown; max_tokens?: unknown }[] = Array.isArray(json?.data) ? json.data : [];
+		return list
+			.filter((m): m is { id: string; max_tokens?: unknown } => typeof m?.id === 'string')
+			.map((m): ModelEntry => typeof m.max_tokens === 'number' && m.max_tokens > 0 ? { id: m.id, maxOutput: m.max_tokens } : { id: m.id })
+			.sort((a, b) => a.id.localeCompare(b.id));
 	}
 
 	async runAgentStep(request: AgentRequest): Promise<AgentStep> {
@@ -340,24 +395,12 @@ export class AnthropicProvider implements ChatProvider {
 		}, request.tools);
 
 		if (!response.ok) {
-			throw new Error(await describeHttpError(this.info.label, response));
+			throw await httpError(this.info.label, response, isOAuthToken(request.apiKey) ? 'oauth' : 'key');
 		}
 
-		const events = new StreamState(delta => request.onToken?.(delta));
-		await readSSE(response, data => {
-			let event: any;
-			try {
-				event = JSON.parse(data);
-			} catch {
-				return;
-			}
-			events.handle(event, this.info.label);
-		}, request.signal, { label: this.info.label, sawTerminal: () => events.finishReason !== undefined });
-		events.close();
-		reportUsage(this.info.id, request.model, events.usage.result());
-
+		const events = await this.readReply(request, response, delta => request.onToken?.(delta));
 		const toolCalls: ToolCall[] = events.blocksOf('tool_use')
-			.map(b => ({ id: b.id ?? '', name: b.name ?? 'unknown', args: parseToolArgs(b.json, events.finishReason === 'length') }));
+			.map(b => ({ id: b.id ?? '', name: b.name ?? 'unknown', args: parseToolArgs(b.json, events.cutShort) }));
 		const thinkingBlocks: ThinkingBlock[] = events.blocks()
 			.flatMap((b): ThinkingBlock[] => b.type === 'thinking'
 				? [{ type: 'thinking', thinking: b.thinking, signature: b.signature }]
@@ -391,6 +434,8 @@ class StreamState {
 	text = '';
 	finishReason: FinishReason | undefined;
 	refusalCategory: string | undefined;
+	/** Whether the reply may have ended early, so half-written tool arguments must not be completed. */
+	cutShort = false;
 	/** Token counts the stream reported, for the Usage view. */
 	readonly usage = new AnthropicUsageTally();
 	private readonly byIndex = new Map<number, StreamedBlock>();
@@ -404,6 +449,7 @@ class StreamState {
 		}
 		if (event?.type === 'message_delta' && event?.delta?.stop_reason) {
 			this.finishReason = normalizeFinishReason(event.delta.stop_reason);
+			this.cutShort = mayBeCutShort(event.delta.stop_reason);
 			const category = event.delta.stop_details?.category ?? event.stop_details?.category;
 			if (typeof category === 'string') {
 				this.refusalCategory = category;
@@ -444,7 +490,7 @@ class StreamState {
 				}
 			}
 		} else if (event?.type === 'error') {
-			throw new Error(`${label}: ${event?.error?.message ?? 'stream error'}`);
+			throw streamError(label, event?.error?.message ?? 'the provider reported an error mid-stream.', event?.error?.type);
 		}
 	}
 
@@ -503,19 +549,6 @@ function splitSystem(messages: ChatMessage[]): { system: string; messages: ChatM
 	return { system, messages: messages.filter(m => m.role !== 'system') };
 }
 
-/**
- * The index of the one assistant turn whose thinking blocks are replayed: the last assistant
- * turn, when it made tool calls and carries blocks — the tool round in progress. -1 for none.
- */
-function replayIndex(messages: ChatMessage[]): number {
-	for (let i = messages.length - 1; i >= 0; i--) {
-		if (messages[i].role === 'assistant') {
-			return messages[i].toolCalls?.length && messages[i].thinkingBlocks?.length ? i : -1;
-		}
-	}
-	return -1;
-}
-
 type CacheControl = { cache_control?: { type: 'ephemeral' } };
 type AnthropicBlock = CacheControl & (
 	| { type: 'text'; text: string }
@@ -533,10 +566,10 @@ type AnthropicMsg = { role: 'user' | 'assistant'; content: AnthropicBlock[] };
  * this, an attached-context user message followed by a history user message would be two
  * consecutive `user` turns and the API would reject the request (HTTP 400).
  *
- * `replayAt` names the one assistant turn whose thinking blocks go back, verbatim and ahead
- * of its text and tool calls as the API requires. See {@link replayIndex}.
+ * With `replay`, each assistant turn's thinking blocks go back verbatim, ahead of its text and
+ * tool calls as the API requires.
  */
-function toAnthropicMessages(messages: ChatMessage[], replayAt = -1): AnthropicMsg[] {
+function toAnthropicMessages(messages: ChatMessage[], replay = false): AnthropicMsg[] {
 	const out: AnthropicMsg[] = [];
 	const append = (role: 'user' | 'assistant', blocks: AnthropicBlock[]) => {
 		if (!blocks.length) {
@@ -550,15 +583,18 @@ function toAnthropicMessages(messages: ChatMessage[], replayAt = -1): AnthropicM
 		}
 	};
 
-	messages.forEach((m, index) => {
+	/** The blocks a turn came with; one whose signature never arrived would be refused. */
+	const thoughts = (m: ChatMessage): AnthropicBlock[] => !replay ? [] : (m.thinkingBlocks ?? [])
+		.filter(b => b.type !== 'thinking' || b.signature)
+		.map((b): AnthropicBlock => b.type === 'thinking'
+			? { type: 'thinking', thinking: b.thinking, signature: b.signature }
+			: { type: 'redacted_thinking', data: b.data });
+
+	messages.forEach(m => {
 		if (m.role === 'tool') {
 			append('user', [{ type: 'tool_result', tool_use_id: m.toolCallId ?? '', content: m.content }]);
 		} else if (m.role === 'assistant' && m.toolCalls?.length) {
-			const blocks: AnthropicBlock[] = index === replayAt
-				? (m.thinkingBlocks ?? []).map((b): AnthropicBlock => b.type === 'thinking'
-					? { type: 'thinking', thinking: b.thinking, signature: b.signature }
-					: { type: 'redacted_thinking', data: b.data })
-				: [];
+			const blocks: AnthropicBlock[] = thoughts(m);
 			// Whitespace-only text is rejected by the API ("text content blocks must contain
 			// non-whitespace text"), and narration before a tool call is often just a newline.
 			if (m.content.trim()) {
@@ -569,10 +605,10 @@ function toAnthropicMessages(messages: ChatMessage[], replayAt = -1): AnthropicM
 			}
 			append('assistant', blocks);
 		} else if (m.content.trim() || m.images?.length) {
-			const blocks: AnthropicBlock[] = (m.images ?? []).map(img => ({
+			const blocks: AnthropicBlock[] = [...(m.role === 'assistant' ? thoughts(m) : []), ...(m.images ?? []).map((img): AnthropicBlock => ({
 				type: 'image',
 				source: { type: 'base64', media_type: img.mimeType, data: img.data },
-			}));
+			}))];
 			if (m.content.trim()) {
 				blocks.push({ type: 'text', text: m.content });
 			}
@@ -588,16 +624,24 @@ function toAnthropicMessages(messages: ChatMessage[], replayAt = -1): AnthropicM
 }
 
 /**
- * Marks the final content block as a cache breakpoint, so the whole conversation up
- * to this request is a cache hit on the next step (the API caches the longest
- * previously-seen prefix; the moving breakpoint extends it step by step). Thinking blocks
- * cannot carry one, so it lands on the last block that can.
+ * Marks up to three cache breakpoints (four are allowed; `buildSystem` uses one). The API caches
+ * the prefix up to each marker and, on the next request, looks for the longest one it has seen:
+ *  - the end of the request, so the next step finds everything sent so far;
+ *  - the end of the turn before the last reply, where the previous step's own marker was: the
+ *    lookup only reaches about twenty blocks back, and a step with many tool calls adds more;
+ *  - the end of the history before the newest user message. The turn that describes the project's
+ *    state sits right after it and changes with every message, so without this marker a new
+ *    message found only the system prompt and tools in the cache.
+ * Thinking blocks cannot carry one, so each lands on the last block that can.
  */
-function withCacheBreakpoint(msgs: AnthropicMsg[]): AnthropicMsg[] {
-	const last = msgs[msgs.length - 1];
-	const block = last?.content.slice().reverse().find(b => b.type !== 'thinking' && b.type !== 'redacted_thinking');
-	if (block) {
-		block.cache_control = { type: 'ephemeral' };
+function withCacheBreakpoints(msgs: AnthropicMsg[]): AnthropicMsg[] {
+	const isRequest = (m: AnthropicMsg) => m.role === 'user' && !m.content.some(b => b.type === 'tool_result');
+	const newest = msgs.map(isRequest).lastIndexOf(true);
+	for (const index of new Set([msgs.length - 1, msgs.length - 3, newest - 1])) {
+		const block = msgs[index]?.content.slice().reverse().find(b => b.type !== 'thinking' && b.type !== 'redacted_thinking');
+		if (block) {
+			block.cache_control = { type: 'ephemeral' };
+		}
 	}
 	return msgs;
 }

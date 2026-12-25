@@ -1,4 +1,4 @@
-* { box-sizing: border-box; }
+* { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
 [hidden], .hidden { display: none !important; }
 
 html, body {
@@ -14,7 +14,7 @@ html, body {
 }
 button, input, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; background: none; border: 0; padding: 0; }
-:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .spacer { flex: 1 1 auto; }
 kbd {
 	display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 6px;
@@ -45,7 +45,7 @@ kbd {
 }
 .rail-mark { cursor: pointer; border: 0; padding: 0; }
 .rail-mark[aria-expanded="true"] { box-shadow: inset 0 0 0 1px var(--accent-line), 0 0 22px var(--glow); } /* taste-skill-ignore: accent glow on the active mark */
-.rail-mark:hover { transform: rotate(-6deg) scale(1.06); box-shadow: inset 0 0 0 1px var(--accent-line), 0 0 22px var(--glow); } /* taste-skill-ignore: accent glow on the active mark */
+.rail-mark:hover { box-shadow: inset 0 0 0 1px var(--accent-line), 0 0 22px var(--glow); } /* taste-skill-ignore: accent glow on the active mark */
 .rail-mark svg { width: 21px; height: 21px; }
 .rail-group { display: flex; flex-direction: column; align-items: center; gap: 4px; width: 100%; position: relative; }
 .rail-group + .rail-group { margin-top: 14px; padding-top: 14px; }
@@ -136,7 +136,8 @@ kbd {
 #progressBar span { position: absolute; inset: 0 auto 0 0; width: 30%; background: var(--accent-fill); animation: run 1.3s var(--ease-in-out) infinite; }
 
 /* ---------------------------------------------------------------- views */
-#views { flex: 1; position: relative; min-height: 0; background: var(--ground); }
+/* A view on its way out slides down 8px; clipped, or the page behind it would be that much taller than the window. */
+#views { flex: 1; position: relative; min-height: 0; overflow: clip; background: var(--ground); }
 .view {
 	position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--ground);
 	transition: opacity 260ms var(--ease-out), transform 360ms var(--ease-out), visibility 0s linear 0s;
@@ -168,11 +169,16 @@ kbd {
 }
 #paletteList li .label { color: var(--text); font-weight: 500; }
 #paletteList li .label mark { background: none; color: var(--accent); }
-#paletteList li .desc { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 50%; }
+#paletteList li .desc { margin-left: auto; padding-left: 12px; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 50%; }
 #paletteList li .detail { display: block; color: var(--muted); font-size: 12px; font-weight: 400; }
 #paletteList li[aria-selected="true"] { background: var(--active-bg); }
+#paletteList li[aria-selected="true"] .desc, #paletteList li[aria-selected="true"] .detail { color: var(--text-2); }
+#paletteList li .keys-k { flex: none; align-self: center; margin-left: auto; }
+#paletteList li .desc + .keys-k { margin-left: 0; }
+#paletteList li.head { min-height: 0; padding: 12px 12px 4px; cursor: default; font-size: var(--fs-small); font-weight: 600; color: var(--muted); }
+#paletteList li.head:first-child { padding-top: 6px; }
 #paletteList li[aria-selected="true"]::before { content: ""; position: absolute; left: 0; top: 9px; bottom: 9px; width: 2px; border-radius: 2px; background: var(--accent-fill); }
-#paletteList li .check { width: 14px; height: 14px; flex: none; align-self: center; border: 1px solid var(--control); border-radius: 4px; transition: background-color 120ms ease, border-color 120ms ease; }
+#paletteList li .check { width: 14px; height: 14px; flex: none; align-self: center; border: 1px solid var(--field-border); border-radius: 4px; transition: background-color 120ms ease, border-color 120ms ease; }
 #paletteList li .check.on { background: var(--accent); border-color: var(--accent); }
 #paletteList .empty { cursor: default; color: var(--muted); }
 .palette-foot { display: flex; gap: 14px; padding: 9px 18px; border-top: 1px solid var(--rule); color: var(--muted); font-size: var(--fs-small); }
@@ -191,6 +197,8 @@ kbd {
 .btn:active { transform: scale(.96); }
 .btn-primary { background: var(--accent-fill); color: var(--accent-ink); border-color: transparent; font-weight: 600; box-shadow: 0 4px 16px var(--glow); } /* taste-skill-ignore: accent glow on the primary action */
 .btn-primary:hover { color: var(--accent-ink); background: var(--accent-fill); filter: brightness(1.08); box-shadow: 0 6px 22px var(--accent-line); } /* taste-skill-ignore: accent glow on the primary action */
+.btn-danger { background: transparent; color: var(--pill-negative-ink); border-color: var(--negative); font-weight: 600; }
+.btn-danger:hover { color: var(--pill-negative-ink); background: var(--pill-negative-bg); }
 .btn[disabled], .btn:disabled { opacity: .45; cursor: default; }
 .btn[disabled]:hover, .btn:disabled:hover { color: var(--text-2); background: var(--panel); filter: none; }
 .btn[disabled]:active, .btn:disabled:active { transform: none; }
@@ -200,11 +208,13 @@ kbd {
 .editor-head { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--rule); }
 .editor-path { font-family: var(--mono); /* taste-skill-ignore: a file path */ font-size: 12px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55%; direction: rtl; text-align: left; }
 .editor-note { color: var(--muted); font-size: var(--fs-small); }
-.editor-note.bad { color: var(--negative); }
+.editor-note.bad { color: var(--pill-negative-ink); }
 #editorText { flex: 1; resize: none; border: 0; outline: none; background: var(--surface); padding: 16px 18px; font: 12.5px/1.65 var(--mono); /* taste-skill-ignore: file contents are code */ tab-size: 4; }
 
 /* ---------------------------------------------------------------- toasts */
-#toasts { position: fixed; right: 18px; bottom: 18px; z-index: 60; display: flex; flex-direction: column; gap: 10px; align-items: flex-end; max-width: min(430px, calc(100vw - 32px)); }
+/* Top right, under the header: the bottom of the window belongs to the message box and its Send button. */
+#toasts { position: fixed; right: 18px; top: 60px; z-index: 60; display: flex; flex-direction: column; gap: 10px; align-items: flex-end; width: 380px; max-width: calc(100vw - 32px); pointer-events: none; }
+#toasts > * { pointer-events: auto; }
 .toast {
 	position: relative; overflow: hidden; width: 100%; padding: 13px 16px; background: var(--raised);
 	border: 1px solid var(--border-strong); border-radius: 12px; box-shadow: var(--shadow-float); /* taste-skill-ignore: floating overlay */
@@ -220,6 +230,7 @@ kbd {
 .toast p { margin: 0; white-space: pre-wrap; word-break: break-word; }
 .toast .toast-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; color: var(--muted); font-size: 12px; font-weight: 500; }
 .toast .dot { display: none; }
+.toast-count { padding: 0 6px; border-radius: 999px; background: var(--pill-neutral-bg); color: var(--pill-neutral-ink); font-variant-numeric: tabular-nums; }
 .toast .toast-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
 .toast .btn { height: 30px; padding: 0 13px; }
 .toast-x { margin-left: auto; color: var(--muted); font-size: 17px; line-height: 1; border-radius: 6px; width: 22px; height: 22px; transition: background-color var(--t-hover) ease, color var(--t-hover) ease; }
@@ -274,6 +285,15 @@ kbd {
 #scope button, #scope input, #scope kbd, #scope .pill { -webkit-app-region: no-drag; }
 #rail { -webkit-app-region: drag; }
 #rail button { -webkit-app-region: no-drag; }
+/* The system treats a drag region as title bar whatever is painted over it, so everything that can cover one opts out. */
+.overlay, .toast { -webkit-app-region: no-drag; }
+/* macOS draws its window buttons over the page's top left corner: the rail starts below them. */
+@media (min-width: 521px) {
+	:root[data-platform="darwin"] #rail { width: 76px; padding-top: 46px; }
+}
+@media (min-width: 521px) and (display-mode: fullscreen) {
+	:root[data-platform="darwin"] #rail { padding-top: 12px; }
+}
 #scope h1 { font-size: 15px; letter-spacing: -.005em; }
 .scope-project { height: 28px; background: transparent; }
 .scope-project:hover { background: var(--hover); }

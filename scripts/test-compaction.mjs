@@ -265,7 +265,7 @@ assert.strictEqual(await m.compactMessages(convo(20, 4_000), async () => '   '),
 {
 	const asked = [];
 	const cut = await m.compactMessages(convo(20, 4_000), async (_, max) => { asked.push(max); return { text: 'half a summ', truncated: true }; });
-	assert.deepStrictEqual(asked, [m.SUMMARY_MAX_TOKENS, m.SUMMARY_MAX_TOKENS * 2]);
+	assert.deepStrictEqual(asked, [m.SUMMARY_MAX_TOKENS, 8_000], 'room for a model that thinks first');
 	assert.match(cut.messages[2].content, /half a summ\n\n\[this summary was cut off/);
 	let n = 0;
 	const whole = await m.compactMessages(convo(20, 4_000), async () => ({ text: n++ ? 'WHOLE' : 'WHO', truncated: n === 1 }));

@@ -229,7 +229,7 @@ async function play(steps, opts = {}, approver = {}) {
 	const mcp = {
 		tools: () => [{ name: 'mcp__web__shot', description: 'screenshot', parameters: { type: 'object', properties: {} } }],
 		isReadOnly: () => true,
-		call: async (_name, args, signal) => { signals.push(signal); return { result: `shot ${args.n}`, isError: false, images: [{ mimeType: 'image/png', data: `P${args.n}`, estimatedTokens: 1_600 }] }; },
+		call: async (_name, args, { signal }) => { signals.push(signal); return { result: `shot ${args.n}`, isError: false, images: [{ mimeType: 'image/png', data: `P${args.n}`, estimatedTokens: 1_600 }] }; },
 	};
 	const shots = () => [...Array.from({ length: 9 }, (_, i) => does(call('mcp__web__shot', { n: i + 1 }))), says('Done.')];
 	const seen = await play(shots(), { mcp });
@@ -309,7 +309,7 @@ async function play(steps, opts = {}, approver = {}) {
 	const host = {
 		registry: { getApiKey: async () => 'k', noteApiKeySuccess() { }, cooldowns: { clear() { } } },
 		configuredContextTokens: () => 24_000, windowFor: () => 32_000,
-		sessionStore: { applyCompaction: (_id, summary, replaced) => applied.push({ summary, replaced }) },
+		sessionStore: { compactionBasis: () => undefined, compactedBefore: () => undefined, applyCompaction: (_id, summary, replaced) => applied.push({ summary, replaced }) },
 	};
 	const provider = { info: { id: 'fake', label: 'Fake' }, async streamChat(req) { req.onToken('NEW SUMMARY'); return { truncated: false }; } };
 	const old = { role: 'user', content: `${COMPACT_MARKER}\n\nOLD SUMMARY` };

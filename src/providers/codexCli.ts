@@ -10,6 +10,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { buildPrompt } from './claudeCodeCli';
 import { allowlistedEnv } from './childEnv';
+import { missingBehindShell } from './cliLookup';
 import { ChatProvider, ChatRequest, ModelEntry, ProviderInfo, StreamChatResult } from './types';
 
 /** Binary name resolved from PATH when `stormcoder.codex-cli.cliPath` is unset. */
@@ -184,8 +185,13 @@ export class CodexCliProvider implements ChatProvider {
 						reject(code === 'ENOENT' ? new Error(installHint(binary)) : new Error(`Codex CLI: failed to start (${err.message}).`));
 					});
 				});
-				child.on('close', code => {
+				child.on('close', async code => {
+					const missing = viaShell && !aborted && await missingBehindShell(binary, code, !!(stdoutTail || pending));
 					settle(() => {
+						if (missing) {
+							reject(new Error(installHint(binary)));
+							return;
+						}
 						handle(pending);
 						if (timedOut && !request.signal.aborted) {
 							reject(new Error(`Codex CLI was stopped after ${Math.round(this.maxMs / 60_000)} minutes without finishing the review.`));

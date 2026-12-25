@@ -122,3 +122,16 @@ export function parseTodoUpdate(args: Record<string, unknown>): TodoUpdate {
 	}
 	return { items };
 }
+
+/** A message that only tells the agent to go on with what it was doing. */
+const CARRY_ON = /^\W*(?:please |ok(?:ay)?,? |yes,? )*(?:continue|carry on|go on|go ahead|keep going|proceed|resume|finish (?:it|this|the rest))\b.{0,80}$/is;
+
+/**
+ * The checklist to start a run with: the one the last run left open, when the newest message says
+ * to carry on, and none otherwise. A list kept under a new request would chase the agent about
+ * the old one.
+ */
+export function todosToResume(last: readonly TodoItem[] | undefined, messages: ReadonlyArray<{ readonly role: string; readonly content: string }>): TodoItem[] {
+	const request = [...messages].reverse().find(m => m.role === 'user')?.content ?? '';
+	return last?.some(t => t.status !== 'completed') && CARRY_ON.test(request) ? [...last] : [];
+}

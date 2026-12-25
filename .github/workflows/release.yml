@@ -9,8 +9,62 @@ on:
       version:
         description: Version to release (for example 1.0.0)
         required: true
+# Two pushes for one version (the branch and its tag) must not upload over each other.
+concurrency:
+  group: release
+permissions:
+  contents: read
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+    with:
+      android: false
+
+  # One draft, made before the builds: three of them starting at once would otherwise each make their own.
+  draft:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.draft.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        name: Take the version from the tag, the input or package.json
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) V="${GITHUB_REF_NAME#v}" ;;
+            refs/heads/release) V="$(node -p "require('./package.json').version")" ;;
+            *) V="${INPUT_VERSION#v}" ;;
+          esac
+          if ! printf '%s' "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::\"$V\" is not a version."; exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - id: draft
+        name: Open a draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          STATE="$(gh release view "v$V" --json isDraft --jq .isDraft 2>/dev/null || echo none)"
+          if [ "$STATE" = false ]; then
+            echo "::notice::v$V is already published; nothing to do."
+            echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ "$STATE" = none ]; then
+            case "$V" in *-*) PRE=--prerelease ;; *) PRE= ;; esac
+            gh release create "v$V" --draft $PRE --title "$V" --notes "" --target "$GITHUB_SHA"
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
   dist:
+    needs: draft
+    if: needs.draft.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -25,17 +79,11 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Stamp the version from the tag or input
+      - name: Stamp the version
         shell: bash
         env:
-          INPUT_VERSION: ${{ github.event.inputs.version }}
-        run: |
-          case "$GITHUB_REF" in
-            refs/tags/v*) V="${GITHUB_REF_NAME#v}" ;;
-            refs/heads/release) V="$(node -p "require('./package.json').version")" ;;
-            *) V="$INPUT_VERSION" ;;
-          esac
-          npm version --no-git-tag-version --allow-same-version "$V"
+          V: ${{ needs.draft.outputs.version }}
+        run: npm version --no-git-tag-version --allow-same-version "$V"
       - name: Build
         shell: bash
         env:
@@ -49,3 +97,22 @@ jobs:
       - run: npx electron-builder --publish always
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Installed apps look at the latest release, so it becomes public only when it is whole.
+  publish:
+    needs: [draft, dist]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that every platform's files are there, then publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V: ${{ needs.draft.outputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/feeds"
+          gh release download "v$V" --pattern '*.yml' --dir "$RUNNER_TEMP/feeds"
+          gh release view "v$V" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/assets.txt"
+          node scripts/check-release.mjs "$V" "$RUNNER_TEMP/assets.txt" "$RUNNER_TEMP/feeds"
+          gh release edit "v$V" --draft=false

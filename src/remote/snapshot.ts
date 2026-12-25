@@ -25,7 +25,7 @@ import { SessionState, SessionSummary } from '../session/types';
  * largest file for) — keep this in sync with `toSessionSummary` by hand if `SessionSummary`
  * gains a field.
  */
-function toSessionSummary(session: SessionState): SessionSummary {
+function toSessionSummary(session: SessionState, queuePaused: boolean): SessionSummary & { queuePaused?: boolean } {
 	return {
 		id: session.id,
 		title: session.title,
@@ -41,20 +41,25 @@ function toSessionSummary(session: SessionState): SessionSummary {
 		mode: session.mode,
 		provider: session.provider,
 		model: session.model,
+		// The sink cuts this to the branch name (`redactForRemote`).
+		...(session.worktree ? { worktree: session.worktree } : {}),
+		...(queuePaused ? { queuePaused } : {}),
+		effort: session.effort,
 	};
 }
 
 /**
  * Builds the catch-up frames for a remote sink that just connected: every session's metadata
  * (no transcripts — mirrors `postSessions()`), followed by the active session's tail-windowed
- * transcript (mirrors `postTranscript()`'s default window).
+ * transcript (mirrors `postTranscript()`'s default window). `isQueuePaused` tells whether Stop is
+ * holding a chat's queued follow-ups back.
  */
-export function buildCatchUpMessages(store: SessionStore): Array<Record<string, unknown> & { type: string }> {
+export function buildCatchUpMessages(store: SessionStore, isQueuePaused: (sessionId: string) => boolean = () => false): Array<Record<string, unknown> & { type: string }> {
 	const activeId = store.getActiveId();
 	return [
 		{
 			type: 'sessions',
-			sessions: store.getSessions().map(toSessionSummary),
+			sessions: store.getSessions().map(s => toSessionSummary(s, isQueuePaused(s.id))),
 			activeSessionId: activeId,
 		},
 		{

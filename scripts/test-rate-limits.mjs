@@ -311,7 +311,7 @@ const headers = obj => new Headers(obj);
 	answer({ 'retry-after': '3600' });
 	const res = await go();
 	assert.deepStrictEqual([calls, res.status, waits.length], [1, 429, 0]);
-	assert.match(await describeHttpError('X', res), /try again in ~3600s/);
+	assert.match(await describeHttpError('X', res), /usage limit is used up; it resets at \d/);
 	// The millisecond header is the more precise of the two and wins.
 	answer({ 'retry-after-ms': '700', 'retry-after': '3600' });
 	assert.strictEqual((await go()).status, 200);

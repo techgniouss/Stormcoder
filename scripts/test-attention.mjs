@@ -25,6 +25,11 @@ for (const type of ['approvalRequest', 'askRequest', 'done']) {
 	assert.equal(attentionFor({ type }, 'off'), undefined);
 }
 
+// A run of a minute or more is reported at the default level too, but never when notifications are off.
+assert.equal(attentionFor({ type: 'done' }, 'attention', 59_999), undefined);
+assert.equal(attentionFor({ type: 'done' }, 'attention', 60_000), 'done');
+assert.equal(attentionFor({ type: 'done' }, 'off', 600_000), undefined);
+
 // Everything else, and anything that is not a message, asks for nothing.
 for (const m of [{ type: 'token' }, { type: 'toolStart' }, {}, null, undefined, 'done', 7, [], { type: 5 }]) {
 	assert.equal(attentionFor(m, 'all'), undefined);

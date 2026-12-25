@@ -262,9 +262,9 @@ function beforeEach() {
 		[plan.ready, plan.problem, code.problem, codeWithImage.problem],
 		[
 			false,
-			'No configured provider can serve planning. Add an API key (⚙ Providers) or pin a model in settings.',
-			'No configured provider can serve implementation with a tool-capable model. Add an API key (⚙ Providers) or pin a model in settings.',
-			'No configured provider can serve implementation with a tool-capable, vision-capable model. Add an API key (⚙ Providers) or pin a model in settings.',
+			'No configured provider can serve planning. Add an API key under Settings, Providers, or pin a model under Auto routing.',
+			'No configured provider can serve implementation with a tool-capable model. Add an API key under Settings, Providers, or pin a model under Auto routing.',
+			'No configured provider can serve implementation with a tool-capable, vision-capable model. Add an API key under Settings, Providers, or pin a model under Auto routing.',
 		],
 		'an empty configuration explains itself',
 	);

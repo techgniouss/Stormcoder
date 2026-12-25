@@ -135,7 +135,7 @@ await test('the process gets an allow-listed environment: no provider key, but i
 		assert.equal(env.GITHUB_TOKEN, undefined);
 		assert.equal(env.CODEX_HOME, '/home/u/.codex');
 		assert.equal(env.CODEX_API_KEY, 'codex-key');
-		assert.ok(env.PATH);
+		assert.ok(Object.keys(env).some(k => k.toUpperCase() === 'PATH'), 'spelled Path on Windows');
 	} finally {
 		for (const k of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GITHUB_TOKEN', 'CODEX_HOME', 'CODEX_API_KEY']) { delete process.env[k]; }
 		Object.assign(process.env, saved);
@@ -249,6 +249,25 @@ await test('a missing binary names the install step and the setting', async () =
 	const enoent = Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' });
 	child.emit('error', enoent);
 	await assert.rejects(p, err => /was not found/.test(err.message) && /stormcoder\.codex-cli\.cliPath/.test(err.message));
+});
+
+await test('on Windows a missing CLI, which is only the shell\'s exit code there, names the install step too', async () => {
+	const real = Object.getOwnPropertyDescriptor(process, 'platform');
+	Object.defineProperty(process, 'platform', { value: 'win32' });
+	try {
+		const child = new FakeChild();
+		spawnImpl = binary => {
+			if (binary !== 'where') { return child; }
+			const lookup = new FakeChild();
+			setImmediate(() => lookup.emit('close', 1));
+			return lookup;
+		};
+		const promise = new CodexCliProvider().streamChat(request());
+		child.emit('close', 1);
+		await assert.rejects(promise, /was not found.*Install the Codex CLI/s);
+	} finally {
+		Object.defineProperty(process, 'platform', real);
+	}
 });
 
 await test('Stop kills the process politely, then hard, and reports an abort', async () => {

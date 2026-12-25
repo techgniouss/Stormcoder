@@ -19,9 +19,10 @@ import { AsyncLocalStorage } from 'async_hooks';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
-import { GitIgnore } from './gitignore';
+import { GitIgnore, OuterIgnores } from './gitignore';
 import * as path from 'path';
 import { host, quarantineFile, readJsonFileChecked, ViewId, writeJsonFile } from './env';
+import { findRipgrep, ripgrep } from './ripgrep';
 import CONFIG_DEFAULTS from './config-defaults.json';
 
 // ---------------------------------------------------------------------------------------------
@@ -354,27 +355,20 @@ function logHost(line: string): void {
 /**
  * Reads a JSON object file. A missing file is `{}`; an unparseable one is moved aside to
  * `*.corrupt-<timestamp>` (so it can be recovered by hand) and logged, instead of being
- * silently replaced by `{}` and overwritten on the next write.
+ * silently replaced by `{}` and overwritten on the next write. A file that exists but cannot
+ * be opened (another program holds it) comes back as `undefined`: it may be perfectly good,
+ * so the caller must not write over it.
  */
-function readObjectFile<V>(file: string): Record<string, V> {
-	const read = readJsonFileChecked<unknown>(file, {});
+function readObjectFile<V>(file: string, waitMs?: number): Record<string, V> | undefined {
+	const read = readJsonFileChecked<unknown>(file, {}, waitMs);
 	if (!read.error && isPlainObject(read.value)) {
 		return read.value as Record<string, V>;
 	}
-	// A file that could not even be read (locked by a scanner, a permission error) may be perfectly
-	// good: keep a copy for recovery rather than moving the only one away.
-	const unreadable = !!read.error && /\b(EBUSY|EACCES|EPERM|EMFILE|ENFILE|EIO|EAGAIN|EISDIR)\b/.test(read.error);
-	let moved: string | undefined;
-	if (unreadable) {
-		try {
-			moved = `${file}.unreadable-${Date.now()}`;
-			fs.copyFileSync(file, moved);
-		} catch {
-			moved = undefined;
-		}
-	} else {
-		moved = quarantineFile(file);
+	if (read.unreadable) {
+		logHost(`${file} could not be opened (${read.error}); it is left alone and will be tried again.`);
+		return undefined;
 	}
+	const moved = quarantineFile(file);
 	logHost(`${file} could not be read (${read.error ?? 'not a JSON object'}); ${moved ? `moved to ${moved}` : 'left in place'} and starting empty.`);
 	return {};
 }
@@ -414,23 +408,117 @@ function migrateLegacyKeys<V>(data: Record<string, V>, file: string): Record<str
 	return migrated;
 }
 
-/** A JSON-file-backed key/value store, written through on every update. */
-class FileMemento implements Memento {
-	private data: Record<string, unknown>;
+/** How often a file that could not be opened is tried again while something asks for its contents. */
+const REOPEN_INTERVAL_MS = 1_000;
+
+/**
+ * The contents of one JSON object file, written through on every change. When the file could not
+ * be opened, changes are kept in memory only and the file is never written over; once it can be
+ * read, they are applied on top of what it holds and saved.
+ */
+class ObjectFile<V> {
+	private data: Record<string, V> = {};
+	/** Keys changed while the file could not be opened (`undefined` = removed). Set only while that is so. */
+	private unsaved: Map<string, V | undefined> | undefined;
+	private lastTry = 0;
+	private told = false;
+
 	constructor(private readonly file: string) {
-		this.data = migrateLegacyKeys(readObjectFile<unknown>(file), file);
+		this.load();
 	}
-	keys(): readonly string[] { return Object.keys(this.data); }
-	get<T>(key: string, defaultValue?: T): T | undefined {
-		return key in this.data ? this.data[key] as T : defaultValue;
+
+	/** Reads the file again (a new engine starting on it), keeping changes that never reached the disk. */
+	load(waitMs?: number): void {
+		const read = readObjectFile<V>(this.file, waitMs);
+		this.lastTry = Date.now();
+		if (!read) {
+			this.unsaved ??= new Map();
+			return;
+		}
+		this.data = migrateLegacyKeys(read, this.file);
+		const waiting = this.unsaved;
+		this.unsaved = undefined;
+		if (waiting?.size) {
+			for (const [key, value] of waiting) {
+				this.put(key, value);
+			}
+			writeJsonFile(this.file, this.data);
+		}
 	}
-	async update(key: string, value: unknown): Promise<void> {
+
+	keys(): string[] {
+		this.reopen();
+		return Object.keys(this.data);
+	}
+
+	get(key: string): V | undefined {
+		this.reopen();
+		return Object.prototype.hasOwnProperty.call(this.data, key) ? this.data[key] : undefined;
+	}
+
+	/** Sets (or, with `undefined`, removes) a key and saves. */
+	set(key: string, value: V | undefined): void {
+		this.reopen();
+		this.put(key, value);
+		if (!this.unsaved) {
+			writeJsonFile(this.file, this.data);
+			return;
+		}
+		this.unsaved.set(key, value);
+		if (!this.told) {
+			this.told = true;
+			void window.showErrorMessage(`Stormcoder cannot open ${path.basename(this.file)}: another program is using it. Changes are kept until it can be saved. Close the app only after that program has let go of the file.`);
+		}
+	}
+
+	private put(key: string, value: V | undefined): void {
 		if (value === undefined) {
 			delete this.data[key];
 		} else {
 			this.data[key] = value;
 		}
-		writeJsonFile(this.file, this.data);
+	}
+
+	/** Tries a file that could not be opened again, at most once a second and without waiting. */
+	private reopen(): void {
+		if (this.unsaved && Date.now() - this.lastTry >= REOPEN_INTERVAL_MS) {
+			this.load(0);
+		}
+	}
+}
+
+/**
+ * One instance per file for the life of the app. A folder switch builds a new engine while
+ * something the old one started (a sign-in waiting on the browser) may still finish: with a
+ * copy each, the old one's save dropped every key stored since, and the new one never saw it.
+ */
+const mementos = new Map<string, FileMemento>();
+const secretStores = new Map<string, SecretStorage>();
+
+/** A JSON-file-backed key/value store, written through on every update. */
+class FileMemento implements Memento {
+	private readonly store: ObjectFile<unknown>;
+	constructor(file: string) {
+		this.store = new ObjectFile(file);
+	}
+	/** The store for `file`, read from disk again. */
+	static open(file: string): FileMemento {
+		const existing = mementos.get(file);
+		if (existing) {
+			existing.store.load();
+			return existing;
+		}
+		const created = new FileMemento(file);
+		mementos.set(file, created);
+		return created;
+	}
+	keys(): readonly string[] { return this.store.keys(); }
+	get<T>(key: string, defaultValue?: T): T | undefined {
+		const value = this.store.get(key);
+		return value === undefined ? defaultValue : value as T;
+	}
+	async update(key: string, value: unknown): Promise<void> {
+		this.store.set(key, value);
 	}
 }
 
@@ -440,12 +528,23 @@ export interface SecretStorageChangeEvent { key: string }
 export class SecretStorage {
 	private readonly emitter = new EventEmitter<SecretStorageChangeEvent>();
 	readonly onDidChange = this.emitter.event;
-	private data: Record<string, string>;
-	constructor(private readonly file: string) {
-		this.data = migrateLegacyKeys(readObjectFile<string>(file), file);
+	private readonly saved: ObjectFile<string>;
+	constructor(file: string) {
+		this.saved = new ObjectFile(file);
+	}
+	/** The store for `file`, read from disk again. */
+	static open(file: string): SecretStorage {
+		const existing = secretStores.get(file);
+		if (existing) {
+			existing.saved.load();
+			return existing;
+		}
+		const created = new SecretStorage(file);
+		secretStores.set(file, created);
+		return created;
 	}
 	async get(key: string): Promise<string | undefined> {
-		const raw = this.data[key];
+		const raw = this.saved.get(key);
 		if (raw === undefined) {
 			return undefined;
 		}
@@ -458,13 +557,11 @@ export class SecretStorage {
 		}
 	}
 	async store(key: string, value: string): Promise<void> {
-		this.data[key] = (await host().encrypt(value)).toString('base64');
-		writeJsonFile(this.file, this.data);
+		this.saved.set(key, (await host().encrypt(value)).toString('base64'));
 		this.emitter.fire({ key });
 	}
 	async delete(key: string): Promise<void> {
-		delete this.data[key];
-		writeJsonFile(this.file, this.data);
+		this.saved.set(key, undefined);
 		this.emitter.fire({ key });
 	}
 }
@@ -488,7 +585,10 @@ let settingsFile = '';
 let settings: Record<string, unknown> = {};
 /** Why settings.json could not be parsed; while set, writes are refused so the file is never clobbered. */
 let settingsError: string | undefined;
-
+/** Set while settings.json could not be read and there is nothing in memory to fall back on. */
+let settingsUnknown = false;
+/** Identifies the version of settings.json that `settings` came from; empty when it must be read again. */
+let settingsStamp = '';
 
 /**
  * Moves settings saved under the pre-rename `openvsChat.` namespace to `stormcoder.` and
@@ -520,37 +620,99 @@ function migrateLegacySettings(loaded: Record<string, unknown>, file: string): R
 	return migrated;
 }
 
+/** What tells one version of settings.json from another. */
+function stampOf(file: string): string {
+	try {
+		const stat = fs.statSync(file);
+		return stat.size ? `${stat.mtimeMs}:${stat.size}:${stat.ino}` : 'missing';
+	} catch {
+		return 'missing';
+	}
+}
+
+/** How often settings.json is checked for a change made outside the app. */
+const SETTINGS_POLL_MS = 1000;
+let watchedSettings: string | undefined;
+const onSettingsFileChange = () => syncSettings();
+
+/** Notices edits made to settings.json in another program. One `stat` a second, and no handle held on the folder. */
+function watchSettings(file: string): void {
+	if (watchedSettings === file) {
+		return;
+	}
+	if (watchedSettings) {
+		fs.unwatchFile(watchedSettings, onSettingsFileChange);
+	}
+	watchedSettings = file;
+	fs.watchFile(file, { persistent: false, interval: SETTINGS_POLL_MS }, onSettingsFileChange);
+}
+
+/**
+ * Loads settings.json again if it is not the version in memory. A file that is missing or
+ * empty is an editor halfway through saving it (or a user who deleted it): the settings in
+ * memory, guardrails included, stay in force.
+ */
+function syncSettings(): void {
+	const stamp = settingsFile ? stampOf(settingsFile) : 'missing';
+	if (stamp !== 'missing' && stamp !== settingsStamp) {
+		reloadSettings();
+	}
+}
+
 function loadSettings(): void {
 	const file = path.join(host().userDataDir, 'settings.json');
 	if (file !== settingsFile) {
 		settings = {};
+		settingsUnknown = true;
 	}
 	settingsFile = file;
+	watchSettings(file);
+	const stamp = stampOf(file);
 	const read = readJsonFileChecked<unknown>(file, {});
 	if (!read.error && isPlainObject(read.value)) {
 		settings = migrateLegacySettings(read.value, file);
+		settingsStamp = settings === read.value ? stamp : stampOf(file);
 		settingsError = undefined;
+		settingsUnknown = false;
 		return;
+	}
+	settingsStamp = stamp;
+	if (read.error && /\b(EBUSY|EACCES|EPERM|EMFILE|ENFILE|EIO|EAGAIN)\b/.test(read.error)) {
+		// The file itself may be fine and held by another program (a virus scanner), in which
+		// case nothing about it will change when it is let go: look again shortly.
+		settingsStamp = '';
+		setTimeout(syncSettings, 2000).unref();
 	}
 	// Keep the settings already in memory (guardrails included) rather than reverting to defaults.
 	const first = settingsError === undefined;
 	settingsError = read.error ?? 'not a JSON object';
 	if (first) {
 		logHost(`settings.json is not valid (${settingsError}); keeping the previous settings and refusing to overwrite it until it is fixed.`);
-		host().request({ kind: 'message', level: 'error', text: 'settings.json could not be read, so changes to settings are disabled until it is fixed.', detail: settingsError, modal: false, actions: [] }).catch(() => undefined);
+		host().request({
+			kind: 'message', level: 'error', modal: false, actions: [], detail: settingsError,
+			text: settingsUnknown
+				? 'settings.json could not be read. Until it is fixed the agent asks before every edit and command, and settings cannot be changed.'
+				: 'settings.json could not be read, so changes to settings are disabled until it is fixed.',
+		}).catch(() => undefined);
 	}
 }
 
-/** Reads the user's settings file again (called when it was edited in the built-in editor). */
+/** Reads the user's settings file again (called when it was edited, in the app or outside it). */
 export function reloadSettings(): void {
 	const before = settings;
+	const wasUnknown = settingsUnknown;
 	loadSettings();
 	const keys = new Set([...Object.keys(before), ...Object.keys(settings)]);
 	const changed = [...keys].filter(k => JSON.stringify(before[k]) !== JSON.stringify(settings[k]));
+	if (wasUnknown !== settingsUnknown) {
+		changed.push(APPROVAL_KEY);
+	}
 	if (changed.length) {
 		configEmitter.fire({ affectsConfiguration: s => changed.some(k => k === s || k.startsWith(s + '.') || s.startsWith(k + '.')) });
 	}
 }
+
+const APPROVAL_KEY = 'stormcoder.guardrails.approval';
 
 /** Every setting key the app declares, with its default. */
 export function settingDefaults(): Readonly<Record<string, unknown>> {
@@ -558,6 +720,10 @@ export function settingDefaults(): Readonly<Record<string, unknown>> {
 }
 
 function lookup(fullKey: string): unknown {
+	if (settingsUnknown && settingsError !== undefined && fullKey === APPROVAL_KEY) {
+		// The file may well ask for the strictest policy; the looser default must not stand in for it.
+		return 'always';
+	}
 	if (fullKey in settings) {
 		return settings[fullKey];
 	}
@@ -580,6 +746,8 @@ function makeConfiguration(section: string): WorkspaceConfiguration {
 		has: key => full(key) in settings || full(key) in settingDefaults(),
 		inspect: <T>(key: string) => ({ key: full(key), defaultValue: settingDefaults()[full(key)] as T | undefined, globalValue: settings[full(key)] as T | undefined }),
 		async update(key: string, value: unknown): Promise<void> {
+			// Merge into what is on disk now, not into what was read at startup: the user may have edited the file since.
+			syncSettings();
 			if (settingsError !== undefined) {
 				throw new Error(`settings.json is not valid JSON (${settingsError}); fix it before changing settings.`);
 			}
@@ -593,6 +761,7 @@ function makeConfiguration(section: string): WorkspaceConfiguration {
 			}
 			try {
 				writeJsonFile(settingsFile, settings);
+				settingsStamp = stampOf(settingsFile);
 			} catch (err) {
 				// Memory must not say what the disk does not: put the old value back before reporting.
 				if (had) {
@@ -726,13 +895,19 @@ export function globToRegExp(glob: string): RegExp {
 	return new RegExp(`^${re}$`);
 }
 
-async function findFiles(include: GlobPattern, exclude?: GlobPattern | null, maxResults?: number): Promise<Uri[]> {
-	const folders = workspaceFolderList();
-	const roots = include instanceof RelativePattern ? [{ dir: include.baseUri.fsPath }] : folders.map(f => ({ dir: f.uri.fsPath }));
+/** The folders a glob applies to: its own base, or every open folder. */
+function globRoots(include: GlobPattern): Array<{ dir: string }> {
+	return include instanceof RelativePattern ? [{ dir: include.baseUri.fsPath }] : workspaceFolderList().map(f => ({ dir: f.uri.fsPath }));
+}
+
+/**
+ * Yields matching files one at a time as the walk reaches them, shallow folders first. There
+ * is no cap: the caller stops when it has enough, or has spent enough time, and nothing more
+ * is read from the disk after that. The rules are those of {@link findFiles}.
+ */
+async function* walkFiles(roots: Array<{ dir: string }>, include: GlobPattern, exclude?: GlobPattern | null): AsyncGenerator<Uri, void, undefined> {
 	const includeRe = globToRegExp(typeof include === 'string' ? include : include.pattern);
 	const excludeRe = exclude ? globToRegExp(typeof exclude === 'string' ? exclude : exclude.pattern) : undefined;
-	const limit = maxResults ?? 10_000;
-	const results: Uri[] = [];
 	const pruneDirs = /(^|\/)(node_modules|\.git)$/;
 	for (const root of roots) {
 		// Breadth first, so a capped result holds the shallow files (the project's own source)
@@ -740,6 +915,7 @@ async function findFiles(include: GlobPattern, exclude?: GlobPattern | null, max
 		const queue = [''];
 		// `.gitignore` files met on the way down, keyed by the directory holding each.
 		const ignores = new Map<string, GitIgnore>();
+		const outer = new OuterIgnores(root.dir);
 		const ignored = (childRel: string, isDir: boolean): boolean => {
 			let dir = childRel;
 			// The nearest `.gitignore` that has an opinion decides, as git does.
@@ -751,12 +927,13 @@ async function findFiles(include: GlobPattern, exclude?: GlobPattern | null, max
 					return verdict;
 				}
 				if (!dir) {
-					return false;
+					return outer.ignores(childRel, isDir);
 				}
 			}
 		};
-		while (queue.length && results.length < limit) {
-			const rel = queue.shift() as string;
+		// An index rather than `shift()`, which moves every remaining entry each time.
+		for (let next = 0; next < queue.length; next++) {
+			const rel = queue[next];
 			let entries: fs.Dirent[];
 			try {
 				entries = await fs.promises.readdir(path.join(root.dir, rel), { withFileTypes: true });
@@ -785,15 +962,84 @@ async function findFiles(include: GlobPattern, exclude?: GlobPattern | null, max
 						queue.push(childRel);
 					}
 				} else if (isFile && includeRe.test(childRel) && !(excludeRe && excludeRe.test(childRel)) && !ignored(childRel, false)) {
-					results.push(Uri.file(path.join(root.dir, childRel)));
-					if (results.length >= limit) {
-						break;
-					}
+					yield Uri.file(path.join(root.dir, childRel));
 				}
 			}
 		}
 	}
+}
+
+async function findFiles(include: GlobPattern, exclude?: GlobPattern | null, maxResults?: number): Promise<Uri[]> {
+	const limit = maxResults ?? 10_000;
+	const results: Uri[] = [];
+	if (limit <= 0) {
+		return results;
+	}
+	for await (const uri of walkFiles(globRoots(include), include, exclude)) {
+		results.push(uri);
+		if (results.length >= limit) {
+			break;
+		}
+	}
 	return results;
+}
+
+export interface TextSearchQuery { pattern: string; isRegExp?: boolean; isCaseSensitive?: boolean }
+export interface TextSearchOptions {
+	include?: GlobPattern;
+	exclude?: GlobPattern | null;
+	maxResults?: number;
+	/** Lines wanted around each match; they arrive as {@link TextSearchContext} results. */
+	beforeContext?: number;
+	afterContext?: number;
+	/** Gives up after this long (not part of the editor API). */
+	timeoutMs?: number;
+	/** Stops the search (not part of the editor API). */
+	signal?: AbortSignal;
+}
+
+/**
+ * Text search through the user's own ripgrep, in the shape of the editor's proposed API.
+ * Only offered when `rg` is on the PATH (see `workspace.findTextInFiles` below), and it
+ * throws when ripgrep cannot run a query, so callers keep their scan as the fallback.
+ */
+async function findTextInFiles(query: TextSearchQuery, options: TextSearchOptions, callback: (result: TextSearchMatch | TextSearchContext) => void): Promise<{ limitHit: boolean }> {
+	const rg = findRipgrep(host().workspaceFolder);
+	if (!rg) {
+		throw new Error('ripgrep is not installed.');
+	}
+	const include = options.include;
+	const includeRe = include === undefined ? undefined : globToRegExp(typeof include === 'string' ? include : include.pattern);
+	const exclude = options.exclude ? (typeof options.exclude === 'string' ? options.exclude : options.exclude.pattern) : undefined;
+	let left = options.maxResults ?? 10_000;
+	let limitHit = false;
+	for (const root of globRoots(include ?? '**')) {
+		if (left <= 0) {
+			limitHit = true;
+			break;
+		}
+		const found = await ripgrep(rg, {
+			root: root.dir, pattern: query.pattern, isRegExp: query.isRegExp === true, caseSensitive: query.isCaseSensitive === true,
+			// Filtered here, not with `--glob`: a glob given to ripgrep also brings ignored files back in.
+			accept: file => !includeRe || includeRe.test(file),
+			exclude, maxResults: left, before: options.beforeContext, after: options.afterContext, timeoutMs: options.timeoutMs, signal: options.signal,
+		});
+		limitHit ||= found.limitHit;
+		for (const l of found.lines) {
+			const uri = Uri.file(path.join(root.dir, l.file));
+			if (!l.matches.length) {
+				callback({ uri, text: l.text, lineNumber: l.line });
+				continue;
+			}
+			left--;
+			callback({
+				uri,
+				ranges: l.matches.map(([from, to]) => new Range(l.line - 1, from, l.line - 1, to)),
+				preview: { text: l.text, matches: l.matches.map(([from, to]) => new Range(0, from, 0, to)) },
+			});
+		}
+	}
+	return { limitHit };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -889,6 +1135,12 @@ export const workspace = {
 		return includeWorkspaceFolder ? `${folder.name}/${rel}` : rel;
 	},
 	findFiles,
+	/**
+	 * As {@link findFiles}, one file at a time and without a cap. Not part of the editor API:
+	 * for a scan that stops at a number of matches or a time limit, which a cap on the number
+	 * of files cannot express.
+	 */
+	findFilesLazily: (include: GlobPattern, exclude?: GlobPattern | null): AsyncIterable<Uri> => walkFiles(globRoots(include), include, exclude),
 	async openTextDocument(arg: Uri | string): Promise<TextDocument> {
 		const uri = typeof arg === 'string' ? Uri.file(arg) : arg;
 		let text = '';
@@ -923,8 +1175,9 @@ export const workspace = {
 			return false;
 		}
 	},
-	// `findTextInFiles` is intentionally absent: tools.ts feature-detects it and falls back
-	// to its own sweep, which is what runs here.
+	// Present only while `rg` is on the PATH: tools.ts feature-detects it and otherwise falls
+	// back to its own sweep.
+	get findTextInFiles(): typeof findTextInFiles | undefined { return findRipgrep(host().workspaceFolder) ? findTextInFiles : undefined; },
 } as {
 	workspaceFolders: WorkspaceFolder[] | undefined;
 	projectFolders: WorkspaceFolder[] | undefined;
@@ -944,13 +1197,21 @@ export const workspace = {
 	findFiles(include: GlobPattern, exclude?: GlobPattern | null, maxResults?: number): Thenable<Uri[]>;
 	openTextDocument(arg: Uri | string): Thenable<TextDocument>;
 	applyEdit(edit: WorkspaceEdit): Thenable<boolean>;
-	findTextInFiles?: (query: unknown, options: unknown, callback: (m: TextSearchMatch) => void) => Thenable<unknown>;
+	findFilesLazily(include: GlobPattern, exclude?: GlobPattern | null): AsyncIterable<Uri>;
+	readonly findTextInFiles?: (query: TextSearchQuery, options: TextSearchOptions, callback: (result: TextSearchMatch | TextSearchContext) => void) => Thenable<{ limitHit: boolean }>;
 };
 
 export interface TextSearchMatch {
 	uri: Uri;
 	ranges: Range | Range[];
 	preview: { text: string; matches: Range | Range[] };
+}
+
+/** An unmatched line reported around a {@link TextSearchMatch}. `lineNumber` is 1-based. */
+export interface TextSearchContext {
+	uri: Uri;
+	text: string;
+	lineNumber: number;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1016,7 +1277,7 @@ type QuickPickFn = {
 async function showQuickPick<T extends QuickPickItem | string>(items: readonly T[] | Thenable<readonly T[]>, options?: QuickPickOptions): Promise<T | T[] | undefined> {
 	const list = await items;
 	const entries = list.map(i => typeof i === 'string' ? { label: i } : { label: i.label, description: i.description, detail: i.detail, picked: i.picked });
-	const answer = await host().request({ kind: 'pick', title: options?.title, placeholder: options?.placeHolder, many: options?.canPickMany === true, items: entries });
+	const answer = await host().request({ kind: 'pick', title: options?.title, placeholder: options?.placeHolder, many: options?.canPickMany === true, items: entries, sticky: options?.ignoreFocusOut === true });
 	if (answer === undefined || answer === null) {
 		return undefined;
 	}
@@ -1075,6 +1336,9 @@ export interface TextEditor {
 	edit(cb: (b: { insert(p: Position, t: string): void }) => void): Thenable<boolean>;
 }
 
+/** An output log is started afresh past this size, keeping one earlier generation. */
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+
 export const window = {
 	showInformationMessage: show('info'),
 	showWarningMessage: show('warn'),
@@ -1082,7 +1346,7 @@ export const window = {
 	async showInputBox(options?: InputBoxOptions): Promise<string | undefined> {
 		let value = options?.value;
 		for (;;) {
-			const v = await host().request({ kind: 'input', title: options?.title, prompt: options?.prompt, placeholder: options?.placeHolder, value, password: options?.password });
+			const v = await host().request({ kind: 'input', title: options?.title, prompt: options?.prompt, placeholder: options?.placeHolder, value, password: options?.password, sticky: options?.ignoreFocusOut === true });
 			if (typeof v !== 'string') {
 				return undefined;
 			}
@@ -1128,15 +1392,30 @@ export const window = {
 		const file = path.join(host().userDataDir, 'logs', `${name.replace(/[^\w.-]+/g, '_')}.log`);
 		fs.mkdirSync(path.dirname(file), { recursive: true });
 		// The log is append-only; keep one previous generation so it cannot grow without bound.
-		try {
-			if (fs.statSync(file).size > 5 * 1024 * 1024) {
-				fs.renameSync(file, `${file}.1`);
+		let size = 0;
+		const rotate = () => {
+			try {
+				size = fs.statSync(file).size;
+				if (size > MAX_LOG_BYTES) {
+					fs.renameSync(file, `${file}.1`);
+					size = 0;
+				}
+			} catch {
+				// no log yet, or it cannot be rotated; appending still works
+				size = 0;
 			}
-		} catch {
-			// no log yet, or it cannot be rotated; appending still works
-		}
+		};
+		rotate();
+		// One write at a time, so lines keep their order and a rotation never races an append.
+		let queue: Promise<void> = Promise.resolve();
 		const write = (line: string) => {
-			fs.appendFile(file, line, () => undefined);
+			queue = queue.then(async () => {
+				size += Buffer.byteLength(line);
+				if (size > MAX_LOG_BYTES) {
+					rotate();
+				}
+				await fs.promises.appendFile(file, line).catch(() => undefined);
+			});
 			host().notify({ kind: 'log', channel: name, line });
 		};
 		return {
@@ -1145,7 +1424,7 @@ export const window = {
 			appendLine: v => write(v + '\n'),
 			show: () => { void host().request({ kind: 'edit', path: file }); },
 			hide: () => undefined,
-			clear: () => { fs.writeFile(file, '', () => undefined); },
+			clear: () => { queue = queue.then(() => fs.promises.writeFile(file, '').catch(() => undefined)); },
 			dispose: () => undefined,
 		};
 	},
@@ -1283,6 +1562,14 @@ export const env = {
 	language: 'en',
 	get machineId(): string { return crypto.createHash('sha256').update(os.hostname() + os.userInfo().username).digest('hex'); },
 	openExternal: (uri: Uri | string): Thenable<boolean> => host().openExternal(typeof uri === 'string' ? uri : uri.toExternalString()),
+	/**
+	 * Opens a file of the user's in their code editor (at a line), or shows it in the file
+	 * manager. False when the embedder cannot. Not part of the real API: the caller checks the path.
+	 */
+	openFile: async (uri: Uri, how: { line?: number; reveal?: boolean } = {}): Promise<boolean> => {
+		const open = host().openFile;
+		return uri.scheme === 'file' && open ? open(uri.fsPath, how) : false;
+	},
 	asExternalUri: async (uri: Uri): Promise<Uri> => uri,
 	clipboard: {
 		readText: (): Thenable<string> => host().readClipboard(),
@@ -1321,9 +1608,9 @@ export function createContext(): ExtensionContext {
 		subscriptions: [],
 		extensionPath: env.appRoot,
 		extensionUri: Uri.file(env.appRoot),
-		globalState: new FileMemento(path.join(stateDir, 'global.json')),
-		workspaceState: new FileMemento(path.join(stateDir, `workspace-${wsKey}.json`)),
-		secrets: new SecretStorage(path.join(env.userDataDir, 'secrets.json')),
+		globalState: FileMemento.open(path.join(stateDir, 'global.json')),
+		workspaceState: FileMemento.open(path.join(stateDir, `workspace-${wsKey}.json`)),
+		secrets: SecretStorage.open(path.join(env.userDataDir, 'secrets.json')),
 		globalStorageUri: Uri.file(path.join(env.userDataDir, 'storage')),
 		storageUri: env.workspaceFolder ? Uri.file(path.join(env.userDataDir, 'storage', wsKey)) : undefined,
 	};

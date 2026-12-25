@@ -378,7 +378,8 @@ function reset(initial = {}, options = {}) {
 	globMatches = [];
 	const miss = await run('glob_files', { pattern: 'tools.ts' });
 	assert.strictEqual(miss.isError, false, 'no matches is an answer, not a failure');
-	assert.match(miss.result, /\*\*\/tools\.ts/, 'the model is told how to match at any depth');
+	assert.match(String(lastGlob), /\*\*\/tools\.ts/, 'a lone name is looked for at any depth');
+	assert.match(miss.result, /No files match "tools\.ts"/);
 }
 
 // 21. glob_files confines results to the workspace, and — like read_file and search_files —
@@ -449,8 +450,15 @@ function reset(initial = {}, options = {}) {
 {
 	reset({ '/repo/a.ts': 'if (a) {\r\n\t\tgo();\r\n\t}\r\n' });
 	// The model has `}` deeper than `go();`; the file has it shallower — no uniform shift.
-	await run('edit_file', { path: 'a.ts', oldText: 'go();\n\t}', newText: 'stop();\n\t}' });
+	// (The trailing space keeps it from being an exact match.)
+	await run('edit_file', { path: 'a.ts', oldText: 'go(); \n\t}', newText: 'stop();\n\t}' });
 	assert.strictEqual(files.get('/repo/a.ts'), 'if (a) {\r\nstop();\r\n\t}\r\n');
+
+	// Without it the text is in the file to the letter but for the CRLF, so it is an exact match and
+	// may start in the middle of a line, as in an LF file.
+	reset({ '/repo/a.ts': 'if (a) {\r\n\t\tgo();\r\n\t}\r\n' });
+	await run('edit_file', { path: 'a.ts', oldText: 'go();\n\t}', newText: 'stop();\n\t}' });
+	assert.strictEqual(files.get('/repo/a.ts'), 'if (a) {\r\n\t\tstop();\r\n\t}\r\n');
 }
 
 // 24c. Exact matches are not reindented — the model asked for that text byte for byte —
@@ -752,12 +760,17 @@ dangling: {
 		fsMod.symlinkSync(pathMod.join(outside, 'new.txt'), pathMod.join(ws, 'dangling'));
 		fsMod.symlinkSync(pathMod.join(outside, 'nodir'), pathMod.join(ws, 'dir'));
 		fsMod.symlinkSync(pathMod.join(ws, 'inner.txt'), pathMod.join(ws, 'inside'));
+		// The same project under a second name, which a link inside it uses.
+		fsMod.symlinkSync(ws, pathMod.join(base, 'alias'), 'junction');
+		fsMod.symlinkSync(pathMod.join(base, 'alias', 'other.txt'), pathMod.join(ws, 'by-alias'));
 	} catch {
 		canLink = false; // creating symlinks needs elevation on Windows: nothing to assert here
 	}
+	const savedJoin = vscodeStub.Uri.joinPath;
 	try {
 		if (!canLink) { break dangling; }
 		reset({});
+		vscodeStub.Uri.joinPath = (b, ...parts) => uri(pathMod.join(b.fsPath, ...parts));
 		setFolders([[ws, 'ws']]);
 		for (const p of ['dangling', 'dir/f.txt']) {
 			const got = await run('write_file', { path: p, content: 'x' });
@@ -767,9 +780,12 @@ dangling: {
 		assert.strictEqual(files.size, 0, 'nothing was written');
 		const ok = await run('write_file', { path: 'inside', content: 'x' });
 		assert.strictEqual(ok.isError, false, 'a dangling link that stays inside the workspace is fine');
+		const alias = await run('write_file', { path: 'by-alias', content: 'x' });
+		assert.strictEqual(alias.isError, false, `and so is one that names the project another way: ${alias.result}`);
 		const fresh = await run('write_file', { path: 'new/dir/a.txt', content: 'x' });
 		assert.strictEqual(fresh.isError, false, 'an ordinary new path is fine');
 	} finally {
+		vscodeStub.Uri.joinPath = savedJoin;
 		fsMod.rmSync(base, { recursive: true, force: true });
 		setFolders([[ROOT, 'repo']]);
 	}

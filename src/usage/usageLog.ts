@@ -3,6 +3,7 @@
  *  Licensed under the MIT License.
  *--------------------------------------------------------------------------------------------*/
 
+import { AsyncLocalStorage } from 'async_hooks';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -244,11 +245,27 @@ export function setUsageSink(log: UsageLog | undefined): void {
 	sink = log;
 }
 
+/** Who is waiting for the size of the request being made right now; several chats may be asking the same model at once. */
+const listening = new AsyncLocalStorage<(usage: TokenUsage) => void>();
+
+/** Runs `request` and hands what its provider reports to `onUsage` as well as to the log. */
+export function withUsage<T>(onUsage: (usage: TokenUsage) => void, request: () => Promise<T>): Promise<T> {
+	return listening.run(onUsage, request);
+}
+
+/** The whole prompt a provider counted, however it was served. */
+export function promptTokens(usage: TokenUsage): number {
+	return usage.input + usage.cacheRead + usage.cacheWrite;
+}
+
 /**
  * Called by a provider once per model request, with what the backend reported. A provider
  * whose backend reports nothing simply never calls this: nothing is estimated.
  */
 export function reportUsage(provider: string, model: string, usage: TokenUsage | undefined): void {
+	if (usage) {
+		listening.getStore()?.(usage);
+	}
 	if (usage && sink) {
 		sink.record(provider, model, usage);
 	}

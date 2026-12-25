@@ -31,7 +31,8 @@ Not protected:
   an installed PWA, treat the relay as trusted to deliver the app, but not to read or change your traffic.
 - A compromised phone or desktop.
 - Metadata: the room id, device ids and names, connection times, message sizes and timing.
-- Push notifications carry only generic text ("Stormcoder needs your attention").
+- Push notifications carry only generic text ("Stormcoder needs your attention"). The relay can raise
+  them, but the phone app does not subscribe yet, so none arrive.
 
 ## Encodings
 
@@ -113,6 +114,45 @@ Every envelope with `t: 'm'` carries, as its payload `p`:
 - A frame that fails authentication, is malformed or is for an unknown device is dropped.
 
 The relay's own `seq`/`ack` replay buffer is unchanged and sees only ciphertext.
+
+One device has one accepted stream at a time, so of two copies of the phone app that share a pairing
+(the browser tab it was paired in and the installed app) only the one opened last can send. The app
+holds a Web Lock per room for this: opening a second copy takes it, and the first stops and says so.
+
+## Acknowledged messages
+
+Everything here is inside sealed frames; the relay sees none of it.
+
+A frame sent into a connection that is already dead is lost without an error, and the phone may not
+notice for up to a minute. So a message that must not get lost (`send`, `steer`, `stop`, `slash`,
+`promptResponse`) also carries `cid`, a random id (8 to 64 characters of `A-Z a-z 0-9 _ -`):
+
+- The desktop answers that device alone with `{ type: 'ack', id, applied }` before acting on it.
+  `applied` is false only for a `promptResponse` whose prompt was already settled.
+- The desktop remembers the last 200 ids per device, across restarts, and acts on each once. A
+  repeated id is answered again with the same `applied` and otherwise ignored.
+- The phone shows a message as sent only once it is acknowledged, and an approval as "Allowed" only
+  when `applied` is true.
+- After a break in the link, or when an acknowledgement is late, the phone puts the ids it is unsure
+  of in `unacked` on its next `ready` or `sync`. The desktop answers with
+  `{ type: 'remoteState', protocol, prompts, received: [{ id, applied }], missing: [id] }`, where
+  `prompts` lists the prompts still waiting (the phone retires every other card). Only a message
+  reported `missing` is sent again, with the same id.
+
+A replayed or repeated frame is still refused by the stream counter above; `cid` protects against
+the phone's own retries, not against the relay.
+
+## Versions
+
+The key agreement and frame format are `stormcoder-e2e-v1` and did not change. What is said inside
+the frames has a version of its own: the phone states `protocol` in `ready`, the desktop in
+`remoteState`. Version 2 added acknowledged messages; version 1 never stated a version.
+
+- An older phone page with a newer desktop: its messages are taken as before, and the desktop tells
+  it, in the chat, that it is out of date and to reload.
+- A newer phone app with an older desktop: no `remoteState` follows the settings message, so the
+  phone treats messages as delivered once sent, and says that Stormcoder on the computer is older
+  and needs updating.
 
 ## What stays visible to the relay
 

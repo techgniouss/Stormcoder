@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { OAuthProxyChatProvider, WireSession } from './oauthProxy';
-import { AgentRequest, AgentStep, ChatRequest, ModelEntry, ProviderInfo, StreamChatResult, apiFetch, describeHttpError } from './types';
+import { AgentRequest, AgentStep, ChatRequest, ModelEntry, ProviderInfo, StreamChatResult, apiFetch, httpError } from './types';
 
 /** Lifetime assumed for a Copilot token whose exchange named no expiry (they last ~30 minutes). */
 const DEFAULT_TOKEN_TTL_MS = 25 * 60_000;
@@ -37,7 +37,7 @@ export class CopilotProvider extends OAuthProxyChatProvider {
 		requiresApiKey: true,
 		supportsTools: true,
 		toolModelPatterns: [],
-		visionModelPatterns: ['gpt-4o', 'gpt-4\\.1'],
+		visionModelPatterns: ['gpt-4o', 'gpt-4\\.1', 'gpt-(?:[5-9]|\\d\\d)', 'claude', 'gemini'],
 	};
 
 	private static readonly COPILOT_VERSION = '0.26.7';
@@ -71,7 +71,7 @@ export class CopilotProvider extends OAuthProxyChatProvider {
 			},
 		}, signal, { timeoutMs: 15_000, retries: 0 });
 		if (!response.ok) {
-			throw new Error(await describeHttpError('GitHub Copilot', response));
+			throw await httpError('GitHub Copilot', response);
 		}
 		const body = await response.json() as { token?: string; expires_at?: number; chat_enabled?: boolean; endpoints?: { api?: string } };
 		if (body.chat_enabled === false) {

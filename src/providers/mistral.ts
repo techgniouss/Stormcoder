@@ -3,9 +3,10 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { OpenAICompatibleProvider } from './openaiCompatible';
+import { mistralEfforts } from './effort';
+import { OpenAICompatibleProvider, ReasoningForm } from './openaiCompatible';
 import { shortToolCallId } from './toolCalls';
-import { ModelEntry, ProviderInfo } from './types';
+import { ModelEntry, ProviderInfo, ReasoningEffort } from './types';
 
 /**
  * Provider for Mistral's La Plateforme API, which speaks the OpenAI Chat Completions
@@ -66,6 +67,15 @@ export class MistralProvider extends OpenAICompatibleProvider {
 	 */
 	protected override fimUrl(baseUrl: string): string {
 		return this.url(baseUrl, '/fim/completions');
+	}
+
+	override effortLevels(model: string): ReasoningEffort[] {
+		return [...mistralEfforts(model)];
+	}
+
+	/** Thinking comes as chunks inside `content` and is to be sent back the same way (docs.mistral.ai/capabilities/reasoning). */
+	protected override reasoningForm(): ReasoningForm {
+		return 'thinking_chunks';
 	}
 
 	override async listModels(apiKey: string, baseUrl: string, signal: AbortSignal): Promise<ModelEntry[]> {

@@ -6,6 +6,7 @@
 import { execFile } from 'child_process';
 import * as vscode from 'vscode';
 import { resolveAgentShell } from '../agent/shell';
+import { dayOf } from '../usage/usageLog';
 
 const CACHE_MS = 30_000;
 const MAX_CHARS = 1_500;
@@ -116,7 +117,7 @@ export async function buildEnvContext(): Promise<EnvContext> {
 	// run_command executes through a real shell, so the model has to emit syntax that
 	// shell accepts. Left unsaid it defaults to POSIX and every command fails on Windows.
 	lines.push(`Shell for run_command: ${sanitize(agentShell())}`);
-	lines.push(`Date: ${new Date().toISOString().slice(0, 10)}`);
+	lines.push(`Date: ${dayOf(new Date())}`);
 
 	// Never run git in an untrusted workspace: a malicious repo's .git/config
 	// (core.fsmonitor, hooks, pager) can turn `git status` into code execution.

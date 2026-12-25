@@ -42,9 +42,27 @@
 			return;
 		}
 		// Palette and navigation shortcuts work wherever focus is.
-		if ((e.ctrlKey || e.metaKey) && /^[1-5,k]$/i.test(e.key)) {
+		if (e.ctrlKey && e.key === 'Tab') {
+			parent.postMessage({ mj: 'key', key: e.shiftKey ? 'shift+tab' : 'tab' }, location.origin);
+			e.preventDefault();
+			return;
+		}
+		if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && /^[1-5,kwn]$/i.test(e.key)) {
 			parent.postMessage({ mj: 'key', key: e.key.toLowerCase() }, location.origin);
 			e.preventDefault();
 		}
 	});
+	// A folder dropped on the chat opens as a project. The shell does that, so it gets the folder;
+	// the UI's own drop handling, which is for files, never sees it.
+	window.addEventListener('drop', function (e) {
+		var items = e.dataTransfer ? Array.prototype.slice.call(e.dataTransfer.items) : [];
+		var folder = items.filter(function (item) { var entry = item.webkitGetAsEntry && item.webkitGetAsEntry(); return entry && entry.isDirectory; })[0];
+		var file = folder && folder.getAsFile();
+		if (!file) { return; }
+		e.preventDefault();
+		e.stopImmediatePropagation();
+		parent.postMessage({ mj: 'folderDrop', file: file }, location.origin);
+		// Takes the drop highlight away again.
+		window.dispatchEvent(new Event('blur'));
+	}, true);
 }());

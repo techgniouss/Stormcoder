@@ -32,6 +32,11 @@ import http from 'node:http';
 import { Readable } from 'node:stream';
 
 const PORT = Number(process.env.PORT || 7345);
+// Only this computer can reach the server unless HOST says otherwise (0.0.0.0 for a network).
+const HOST = process.env.HOST || '127.0.0.1';
+// The one address a token is ever sent to. Any other redirect_uri would let a web page the
+// user visits collect it.
+const EDITOR_CALLBACK = 'stormcoder://openvs.openvs-chat/auth-callback';
 
 // Optional proxy mode: when UPSTREAM + UPSTREAM_KEY are set, this server also forwards
 // OpenAI-compatible /v1 requests to the real provider, injecting the real key on the
@@ -48,6 +53,11 @@ function html(strings, ...values) {
 function escapeHtml(text) {
 	return String(text).replace(/[&<>"']/g, c =>
 		({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/** Whether `redirectUri` is the editor's own callback, with or without its query string. */
+function isEditorCallback(redirectUri) {
+	return redirectUri === EDITOR_CALLBACK || redirectUri.startsWith(`${EDITOR_CALLBACK}?`);
 }
 
 /** Appends token to the editor callback URI (and state only if it isn't already present). */
@@ -69,9 +79,9 @@ const server = http.createServer((req, res) => {
 		const state = url.searchParams.get('state') || '';
 		const provider = url.searchParams.get('provider') || 'provider';
 
-		if (!redirectUri) {
+		if (!isEditorCallback(redirectUri)) {
 			res.writeHead(400, { 'Content-Type': 'text/plain' });
-			res.end('Missing redirect_uri');
+			res.end(`redirect_uri must be ${EDITOR_CALLBACK}`);
 			return;
 		}
 
@@ -118,9 +128,9 @@ const server = http.createServer((req, res) => {
 			const redirectUri = form.get('redirect_uri') || '';
 			const token = (form.get('token') || '').trim();
 			const state = form.get('state') || '';
-			if (!redirectUri || !token) {
+			if (!isEditorCallback(redirectUri) || !token) {
 				res.writeHead(400, { 'Content-Type': 'text/plain' });
-				res.end('Missing redirect_uri or token');
+				res.end('Missing token, or redirect_uri is not the editor');
 				return;
 			}
 			res.writeHead(302, { Location: buildRedirect(redirectUri, token, state) });
@@ -171,8 +181,8 @@ const server = http.createServer((req, res) => {
 	res.end('Not found');
 });
 
-server.listen(PORT, () => {
-	console.log(`Stormcoder AI Chat reference auth server listening on http://localhost:${PORT}`);
+server.listen(PORT, HOST, () => {
+	console.log(`Stormcoder AI Chat reference auth server listening on http://${HOST}:${PORT}`);
 	console.log(`Sign-in:  set a provider authUrl to http://localhost:${PORT}/login`);
 	if (UPSTREAM && UPSTREAM_KEY) {
 		console.log(`Proxy:    forwarding /v1 -> ${UPSTREAM} (set baseUrl to http://localhost:${PORT}/v1)`);

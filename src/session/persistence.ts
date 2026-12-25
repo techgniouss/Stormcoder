@@ -3,15 +3,17 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { ChatMode, HistoryEntry, SessionDeps, SessionMemento, SessionState, SessionWorktree, TranscriptEntry, Thenable } from './types';
+import { isEffort } from '../providers/effort';
+import { boundEvents } from './events';
+import { modelText, newTurnId } from './store';
+import { ChatMode, HistoryEntry, SessionDeps, SessionMemento, SessionState, SessionWorktree, TranscriptEntry } from './types';
 
-/** Workspace-state key this store's persisted payload is saved under. */
+/** Workspace-state key all chats used to be saved under together; read once to move them to files of their own (see `chatFiles.ts`). */
 export const PERSISTENCE_KEY = 'stormcoder.sessions';
 
 /**
- * Total base64 image data kept in a persisted payload, newest message first, across every
- * session combined. Mirrors `MAX_PERSISTED_IMAGE_BYTES` at `media/main.js:229`: attachments
- * live in `messages` as base64, and the whole payload is re-serialized on every save, so a few
+ * Total base64 image data kept in one chat's file, newest message first: attachments
+ * live in `messages` as base64, and the file is written again on every save, so a few
  * multi-megabyte screenshots would turn each save into a large synchronous write. Recent
  * images are the ones still worth restoring; older ones are replaced by a marker so the
  * transcript still shows one was there. Only what gets persisted is affected — a live
@@ -19,16 +21,14 @@ export const PERSISTENCE_KEY = 'stormcoder.sessions';
  */
 export const MAX_PERSISTED_IMAGE_BYTES = 2 * 1024 * 1024;
 
-/** Remaining image-byte allowance, threaded through {@link messagesForState} across sessions. */
+/** Remaining image-byte allowance for {@link messagesForState}. */
 export interface PersistedImageBudget {
 	left: number;
 }
 
 /**
  * Copies `messages` for persistence, keeping image data only while `budget` allows it.
- * `budget` is threaded through by the caller (see {@link buildPersistedState}) so the cap
- * applies globally, not per session. Ported from `messagesForState` at `media/main.js:237`:
- * spends the budget newest-message-first, since the tail of a conversation is what a reload
+ * Spends the budget newest-message-first, since the tail of a conversation is what a reload
  * most needs intact.
  */
 export function messagesForState(
@@ -38,7 +38,7 @@ export function messagesForState(
 	const out: TranscriptEntry[] = [];
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const m = messages[i];
-		if (!m.images?.length) {
+		if (!Array.isArray(m.images) || !m.images.length) {
 			out.push(m);
 			continue;
 		}
@@ -65,7 +65,17 @@ export function withoutImages(entry: TranscriptEntry): TranscriptEntry {
 	return rest;
 }
 
-/** One session's persisted shape — a {@link SessionState} minus its live-run fields. */
+/** A run that was going when its chat was saved. Still there on the next start, it means the run never ended. */
+export interface StoredRun {
+	readonly runId: string;
+	readonly startedAt?: number;
+	/** What had been streamed of the reply in progress. */
+	readonly partial?: string;
+	/** What the run had read, changed and run by then. */
+	readonly notes?: string;
+}
+
+/** One chat as saved: a {@link SessionState} minus its live-run fields. */
 export interface PersistedSession {
 	readonly id: string;
 	readonly title: string;
@@ -76,96 +86,125 @@ export interface PersistedSession {
 	readonly mode: ChatMode;
 	readonly provider?: string;
 	readonly model?: string;
+	readonly effort?: string;
 	readonly worktree?: SessionWorktree;
+	readonly running?: StoredRun;
 }
 
-/** The full payload saved under {@link PERSISTENCE_KEY}. */
+/** The payload builds up to 1.4.6 kept every chat in, under {@link PERSISTENCE_KEY}. */
 export interface PersistedState {
 	readonly sessions: PersistedSession[];
 	readonly activeSessionId: string;
 	readonly history: HistoryEntry[];
 }
 
-/**
- * Builds the payload to persist for a set of live sessions plus their archive. Ported from the
- * budget-allocation ordering in `saveState` at `media/main.js:259`: the image budget is spent
- * newest-message-first *within* a session (via {@link messagesForState}) and sessions are
- * given first claim on that shared budget active-first, so the tab the user is actually
- * looking at keeps its screenshots even if a background tab would otherwise have spent the
- * budget first. Archived history is always given a zero image budget, since archived messages
- * are never re-sent to a model and so buy nothing by staying attached.
- *
- * `sessions` and `history` are read but not mutated; the tab-strip order of the returned
- * `sessions` array matches the input, independent of the priority order used only to spend
- * the budget.
- */
-export function buildPersistedState(
-	sessions: readonly SessionState[],
-	activeSessionId: string,
-	history: readonly HistoryEntry[],
-): PersistedState {
-	const budget: PersistedImageBudget = { left: MAX_PERSISTED_IMAGE_BYTES };
-	const byPriority = [...sessions].sort((a, b) =>
-		(a.id === activeSessionId ? 0 : 1) - (b.id === activeSessionId ? 0 : 1));
-	const kept = new Map<string, TranscriptEntry[]>();
-	for (const s of byPriority) {
-		kept.set(s.id, messagesForState(s.messages, budget));
-	}
+/** What to save of an open chat. */
+export function persistedSession(s: SessionState): PersistedSession {
 	return {
-		sessions: sessions.map(s => ({
-			id: s.id,
-			title: s.title,
-			messages: kept.get(s.id) ?? s.messages,
-			queue: s.queue,
-			compactSummary: s.compactSummary,
-			compactedUpTo: s.compactedUpTo,
-			mode: s.mode,
-			provider: s.provider,
-			model: s.model,
-			worktree: s.worktree,
-		})),
-		activeSessionId,
-		// Archived conversations are never re-sent to a model, so their image bytes buy
-		// nothing at all and are dropped outright (a zero budget).
-		history: history.map(h => ({ ...h, messages: messagesForState(h.messages, { left: 0 }) })),
-	};
-}
-
-/** Persists `state` under {@link PERSISTENCE_KEY}. */
-export function saveState(memento: SessionMemento, state: PersistedState): Thenable<void> {
-	return memento.update(PERSISTENCE_KEY, state);
-}
-
-/**
- * The live tabs a saved payload describes, as {@link SessionState}s ready for
- * `SessionStore.hydrate`. A run cannot survive the extension host restarting, so every tab
- * comes back idle — no stream, no pending prompt, no checklist — with its transcript, queue and
- * compaction state intact.
- */
-export function restoredSessions(saved: PersistedState | undefined): SessionState[] {
-	// The file is read back as data: a non-array payload or a null / id-less entry must be skipped, not thrown on.
-	const entries = Array.isArray(saved?.sessions) ? saved.sessions : [];
-	return entries.filter(s => s && typeof s === 'object' && typeof s.id === 'string' && s.id).map(s => ({
 		id: s.id,
-		title: typeof s.title === 'string' ? s.title : '',
-		messages: Array.isArray(s.messages) ? s.messages.filter(m => m && typeof m === 'object') : [],
-		queue: Array.isArray(s.queue) ? s.queue.filter(q => typeof q === 'string') : [],
+		title: s.title,
+		messages: messagesForState(boundEvents(s.messages), { left: MAX_PERSISTED_IMAGE_BYTES }),
+		queue: s.queue,
 		compactSummary: s.compactSummary,
 		compactedUpTo: s.compactedUpTo,
 		mode: s.mode,
 		provider: s.provider,
 		model: s.model,
-		// Saved state is read back as data: a damaged entry must not become a folder to work in.
-		worktree: s.worktree && typeof s.worktree.path === 'string' && typeof s.worktree.branch === 'string' && s.worktree.path && s.worktree.branch
-			? { path: s.worktree.path, branch: s.worktree.branch }
-			: undefined,
+		effort: s.effort,
+		worktree: s.worktree,
+		...(s.streaming ? {
+			running: { runId: s.runId ?? '', startedAt: s.runStartedAt, ...(s.pending ? { partial: s.pending } : {}), ...(s.runNotes ? { notes: s.runNotes } : {}) },
+		} : {}),
+	};
+}
+
+/** Shown in a chat whose run was still going when the app went away. */
+export const INTERRUPTED_NOTICE = 'This run was interrupted: Stormcoder closed before it finished. What it did up to then is kept, including changes to files.';
+
+/** The transcript entries in `messages`, each with an id (chats saved by older builds have none). Read back as data: anything that is not an entry is skipped. */
+export function restoredMessages(messages: unknown): TranscriptEntry[] {
+	return (Array.isArray(messages) ? messages as unknown[] : [])
+		.filter((m): m is TranscriptEntry => !!m && typeof m === 'object' && typeof (m as { content?: unknown }).content === 'string')
+		.map(m => {
+			// Damaged pictures would fail every later save, of all chats.
+			const pictures = m.images === undefined || (Array.isArray(m.images) && m.images.every(i => typeof i?.data === 'string'));
+			const entry = pictures ? m : { ...withoutImages(m), ...(Array.isArray(m.images) ? { images: m.images.filter(i => typeof i?.data === 'string') } : {}) };
+			return typeof entry.id === 'string' && entry.id ? entry : { ...entry, id: newTurnId() };
+		});
+}
+
+/** A saved chat's summary and how many of its turns that stands for: never more than there are, or the next message would be taken for summarized too. */
+export function restoredCompaction(s: { readonly compactSummary?: string; readonly compactedUpTo?: number }, messages: readonly TranscriptEntry[]): { compactSummary?: string; compactedUpTo?: number } {
+	const upTo = Number.isInteger(s.compactedUpTo) && s.compactedUpTo! > 0 ? s.compactedUpTo! : 0;
+	return {
+		compactSummary: typeof s.compactSummary === 'string' ? s.compactSummary : undefined,
+		compactedUpTo: upTo ? Math.min(upTo, messages.filter(m => modelText(m) !== undefined).length) : s.compactedUpTo === 0 ? 0 : undefined,
+	};
+}
+
+/**
+ * The open chat a saved one describes. A run cannot survive the app closing, so it comes back idle
+ * with its transcript, queue and compaction state intact. If a run was going, what it had said and
+ * done is put in the transcript, with a notice that offers to continue.
+ */
+export function restoredSession(s: PersistedSession): SessionState {
+	const messages = restoredMessages(s.messages);
+	const run = s.running && typeof s.running === 'object' ? s.running : undefined;
+	if (run) {
+		const runId = typeof run.runId === 'string' ? run.runId : '';
+		const partial = typeof run.partial === 'string' ? run.partial.trim() : '';
+		const notes = typeof run.notes === 'string' ? run.notes : '';
+		for (const { event } of messages) {
+			if (event?.type === 'tool' && event.running) {
+				event.running = undefined;
+				event.stopped = true;
+			}
+		}
+		if (partial) {
+			messages.push({ id: newTurnId(), runId, role: 'assistant', content: partial, interrupted: 'closed' });
+		}
+		if (notes) {
+			const last = messages.slice().reverse().find(m => m.role === 'assistant' && !m.kind && m.runId === runId);
+			if (last) {
+				last.workNotes = notes;
+			} else {
+				messages.push({ id: newTurnId(), runId, role: 'assistant', content: '', workNotes: notes });
+			}
+		}
+		messages.push({ id: newTurnId(), runId, role: 'assistant', content: INTERRUPTED_NOTICE, kind: 'info', action: 'continue' });
+	}
+	return {
+		id: s.id,
+		title: typeof s.title === 'string' ? s.title : '',
+		messages,
+		queue: Array.isArray(s.queue) ? s.queue.filter(q => typeof q === 'string') : [],
+		...restoredCompaction(s, messages),
+		mode: s.mode,
+		provider: s.provider,
+		model: s.model,
+		effort: isEffort(s.effort) ? s.effort : undefined,
+		worktree: restoredWorktree(s.worktree),
 		streaming: false,
 		pending: null,
 		todos: [],
-	}));
+	};
 }
 
-/** Reads back a previously {@link saveState}d payload, or `undefined` if none was ever saved. */
+/** Saved state is read back as data: a damaged entry must not become a folder to work in. */
+export function restoredWorktree(worktree: SessionWorktree | undefined): SessionWorktree | undefined {
+	return worktree && typeof worktree.path === 'string' && typeof worktree.branch === 'string' && worktree.path && worktree.branch
+		? { path: worktree.path, branch: worktree.branch }
+		: undefined;
+}
+
+/** The open chats an old payload (see {@link PersistedState}) describes. */
+export function restoredSessions(saved: PersistedState | undefined): SessionState[] {
+	// The file is read back as data: a non-array payload or a null / id-less entry must be skipped, not thrown on.
+	const entries = Array.isArray(saved?.sessions) ? saved.sessions : [];
+	return entries.filter(s => s && typeof s === 'object' && typeof s.id === 'string' && s.id).map(restoredSession);
+}
+
+/** Reads the payload older builds saved, or `undefined` when there is none (left). */
 export function loadState(memento: SessionMemento): PersistedState | undefined {
 	return memento.get<PersistedState | undefined>(PERSISTENCE_KEY, undefined);
 }

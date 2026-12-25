@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 // @ts-check
 /**
- * A minimal QR Code encoder: byte mode, error-correction level L, versions 1–6 (up to 134
+ * A minimal QR Code encoder: byte mode, error-correction level L, versions 1–10 (up to 271
  * bytes of payload) — enough for a pairing URL like `https://relay.example/p/<roomId>#<code>`.
  * Pure encoding logic only; `media/pairing.js` turns the returned module matrix into an SVG.
  *
@@ -98,7 +98,7 @@
 		return msg.slice(dataBytes.length);
 	}
 
-	// ---- Version/block tables (versions 1–6, error correction level L only) --------
+	// ---- Version/block tables (versions 1–10, error correction level L only) -------
 
 	/**
 	 * Per-version codeword layout at ECC level L: how many EC codewords each block carries, and
@@ -112,12 +112,26 @@
 		4: { ecPerBlock: 20, blocks: [80] },
 		5: { ecPerBlock: 26, blocks: [108] },
 		6: { ecPerBlock: 18, blocks: [68, 68] },
+		7: { ecPerBlock: 20, blocks: [78, 78] },
+		8: { ecPerBlock: 24, blocks: [97, 97] },
+		9: { ecPerBlock: 30, blocks: [116, 116] },
+		10: { ecPerBlock: 18, blocks: [68, 68, 69, 69] },
 	};
 
-	/** Byte-mode header size in bits: a 4-bit mode indicator plus an 8-bit character count (versions 1–9). */
-	const HEADER_BITS = 12;
+	/** The largest version this encoder makes. */
+	const MAX_VERSION = 10;
 
-	/** Matrix side length, in modules, for `version` (1–6): `4*version + 17`. */
+	/** Width of the character count that follows the 4-bit mode indicator: 8 bits up to version 9, 16 from version 10. */
+	function countBits(version) {
+		return version < 10 ? 8 : 16;
+	}
+
+	/** Where alignment patterns are centred, on both axes, per version (none in version 1). ISO/IEC 18004 Annex E. */
+	const ALIGNMENT_CENTRES = {
+		1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34], 7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50],
+	};
+
+	/** Matrix side length, in modules, for `version` (1–10): `4*version + 17`. */
 	function sizeForVersion(version) {
 		return 4 * version + 17;
 	}
@@ -129,20 +143,20 @@
 	 */
 	function byteCapacity(version) {
 		const dataCodewords = VERSION_INFO[version].blocks.reduce((a, b) => a + b, 0);
-		return Math.floor((dataCodewords * 8 - HEADER_BITS) / 8);
+		return Math.floor((dataCodewords * 8 - 4 - countBits(version)) / 8);
 	}
 
 	/**
-	 * The smallest version (1–6) whose byte-mode capacity fits `byteLen` bytes of payload.
+	 * The smallest version (1–10) whose byte-mode capacity fits `byteLen` bytes of payload.
 	 * @param {number} byteLen
 	 */
 	function chooseVersion(byteLen) {
-		for (let v = 1; v <= 6; v++) {
+		for (let v = 1; v <= MAX_VERSION; v++) {
 			if (byteLen <= byteCapacity(v)) {
 				return v;
 			}
 		}
-		throw new Error(`StormQr: ${byteLen} bytes is too large for a version 1-6 QR code (max ${byteCapacity(6)} bytes).`);
+		throw new Error(`StormQr: ${byteLen} bytes is too large for a version 1-${MAX_VERSION} QR code (max ${byteCapacity(MAX_VERSION)} bytes).`);
 	}
 
 	// ---- Bit stream -----------------------------------------------------------------
@@ -177,7 +191,7 @@
 
 		const writer = makeBitWriter();
 		writer.push(0b0100, 4); // byte mode
-		writer.push(bytes.length, 8); // character count (versions 1-9)
+		writer.push(bytes.length, countBits(version));
 		for (const b of bytes) {
 			writer.push(b, 8);
 		}
@@ -212,7 +226,7 @@
 	 * Splits `dataCodewords` into per-block arrays, computes each block's EC codewords, and
 	 * interleaves both (data codewords column-major across blocks, then EC codewords the same
 	 * way) per the QR spec's "block interleaving" step — a no-op reshuffle when there is only
-	 * one block (every version here except 6).
+	 * one block (versions 1–5).
 	 * @param {Uint8Array} dataCodewords
 	 * @param {number} version
 	 * @returns {Uint8Array} the final codeword sequence, ready for module placement.
@@ -248,9 +262,9 @@
 		return Uint8Array.from(out);
 	}
 
-	/** Remainder bits appended after the interleaved codewords, before module placement. Version 1 has none; versions 2–6 have 7. */
+	/** Remainder bits appended after the interleaved codewords, before module placement. Versions 2–6 have 7; version 1 and versions 7–10 have none. */
 	function remainderBits(version) {
-		return version === 1 ? 0 : 7;
+		return version >= 2 && version <= 6 ? 7 : 0;
 	}
 
 	// ---- Matrix construction ---------------------------------------------------------
@@ -311,23 +325,52 @@
 	}
 
 	/**
-	 * Draws the single alignment pattern versions 2–6 have (a 5×5 pattern centered at `(p, p)`,
-	 * where `p = 4*version + 10`). Versions 1–6 never have more than one, and the standard
-	 * position-list combinations that would overlap a finder pattern are exactly the ones
-	 * skipped by using this single center for versions in this range.
+	 * Draws the alignment patterns (5×5, dark ring and centre) at every pair of
+	 * {@link ALIGNMENT_CENTRES} except the three corners that hold a finder pattern.
 	 * @param {Matrix} m @param {number} version
 	 */
-	function drawAlignmentPattern(m, version) {
-		if (version < 2) {
+	function drawAlignmentPatterns(m, version) {
+		const centres = ALIGNMENT_CENTRES[version];
+		const last = centres.length - 1;
+		for (let r = 0; r <= last; r++) {
+			for (let c = 0; c <= last; c++) {
+				if ((r === 0 && c === 0) || (r === 0 && c === last) || (r === last && c === 0)) {
+					continue; // a finder pattern is there
+				}
+				for (let dr = -2; dr <= 2; dr++) {
+					for (let dc = -2; dc <= 2; dc++) {
+						const onBorder = dr === -2 || dr === 2 || dc === -2 || dc === 2;
+						const isCenter = dr === 0 && dc === 0;
+						setModule(m, centres[r] + dr, centres[c] + dc, (onBorder || isCenter) ? 1 : 0);
+					}
+				}
+			}
+		}
+	}
+
+	/**
+	 * Writes the version number, which symbols from version 7 up state twice: 6 bits protected by a
+	 * BCH(18,6) code (generator `0x1F25`), in a 6×3 block beside the top-right finder pattern and
+	 * its mirror image above the bottom-left one. Smaller symbols are told apart by their size.
+	 * @param {Matrix} m @param {number} version
+	 */
+	function drawVersionInfo(m, version) {
+		if (version < 7) {
 			return;
 		}
-		const p = 4 * version + 10;
-		for (let dr = -2; dr <= 2; dr++) {
-			for (let dc = -2; dc <= 2; dc++) {
-				const onBorder = dr === -2 || dr === 2 || dc === -2 || dc === 2;
-				const isCenter = dr === 0 && dc === 0;
-				setModule(m, p + dr, p + dc, (onBorder || isCenter) ? 1 : 0);
+		let rem = version << 12;
+		for (let i = 17; i >= 12; i--) {
+			if ((rem >>> i) & 1) {
+				rem ^= 0x1f25 << (i - 12);
 			}
+		}
+		const bits = (version << 12) | rem;
+		for (let i = 0; i < 18; i++) {
+			const value = (bits >>> i) & 1;
+			const far = m.size - 11 + (i % 3);
+			const near = Math.floor(i / 3);
+			setModule(m, near, far, value);
+			setModule(m, far, near, value);
 		}
 	}
 
@@ -335,7 +378,7 @@
 	 * Reserves (marks function, value irrelevant here — {@link writeFormatBits} fills it in
 	 * after mask selection) the two format-info strips flanking the top-left finder pattern,
 	 * plus their mirrored copy along the top-right and bottom-left patterns, and the one fixed
-	 * dark module every version 1–6 symbol has at `(4*version+9, 8)`.
+	 * dark module every symbol has at `(4*version+9, 8)`.
 	 * @param {Matrix} m @param {number} version
 	 */
 	function reserveFormatInfo(m, version) {
@@ -554,7 +597,7 @@
 
 	/**
 	 * Encodes `text` (as UTF-8 bytes, byte mode) into a QR code matrix at ECC level L, choosing
-	 * the smallest version (1–6) that fits and the mask pattern with the lowest penalty score.
+	 * the smallest version (1–10) that fits and the mask pattern with the lowest penalty score.
 	 * @param {string} text
 	 * @returns {{ size: number, modules: boolean[][] }}
 	 */
@@ -581,7 +624,8 @@
 		drawFinderPattern(base, 0, size - 7);
 		drawFinderPattern(base, size - 7, 0);
 		drawTimingPatterns(base);
-		drawAlignmentPattern(base, version);
+		drawAlignmentPatterns(base, version);
+		drawVersionInfo(base, version);
 		reserveFormatInfo(base, version);
 		placeData(base, bitStream);
 

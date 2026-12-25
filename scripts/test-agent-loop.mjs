@@ -208,14 +208,13 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 	assert.strictEqual(ends.at(-1), '', 'the restating reply is not displayed');
 }
 
-// 1e. A run handed work (Auto's implementer, which is given a plan and told to carry it
-// out) is always pushed back on. "Already done" with no tool call is the claim worth a
-// round trip to test — the chat-turn reading above must not let that phase opt out.
+// 1e. "Already done" with no tool call ends the run, for Auto's implementer as for anyone else:
+// asking every such run whether it is finished cost a request and got the same answer again.
 {
 	const provider = fakeProvider([
 		{ content: 'That is already implemented.', toolCalls: [] },
 	]);
-	const runner = new AgentRunner(provider, approver, 10, { expectsWork: true });
+	const runner = new AgentRunner(provider, approver, 10);
 	const result = await runner.run([{ role: 'user', content: 'implement the plan' }], params, noopCallbacks());
 	assert.deepStrictEqual(result, { reason: 'done' });
 	assert.strictEqual(provider.seen.length, 1, 'no blanket nudge, even for a run handed work');
@@ -301,7 +300,7 @@ for (const scenario of ['fifth-key', 'exhausted', 'partial-output']) {
 	cb.onToolStart = c => calls.push(c.name);
 	const result = await runner.run([{ role: 'user', content: 'go' }], params, cb);
 	assert.strictEqual(result.reason, 'done');
-	assert.deepStrictEqual(calls, ['list_files'], 'the split tool call ran once');
+	assert.deepStrictEqual(calls, ['list_dir'], 'the split tool call ran once, under the name of the tool it means');
 	// The conversation keeps ONE assistant turn for the rejoined answer, not a fragment
 	// per round plus the continuation prompts that carried them.
 	const sent = provider.seen.at(-1);
@@ -1758,29 +1757,40 @@ async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', c
 }
 
 // 36. MCP tool schemas ride on every request and are unbounded. On a backend with a small
-// per-request allowance they can exceed the whole budget by themselves — at which point
-// every request is refused, the ceiling logic shrinks a conversation that was never the
-// problem, and nothing names the cause. They are dropped, once, with an explanation.
+// per-request allowance they can exceed the whole budget by themselves. They are held back, never
+// lost: the model gets the names and `find_tools`, and what it finds is sent after everything else.
 {
 	const fatTool = i => ({
-		name: `mcp_tool_${i}`,
-		description: 'A verbose MCP tool description. '.repeat(40),
+		name: `mcp__srv__tool_${i}`,
+		description: `[MCP:srv] ${i === 7 ? 'Creates a ticket.' : 'Does something else.'} ${'A verbose MCP tool description. '.repeat(40)}`,
 		parameters: { type: 'object', properties: { q: { type: 'string', description: 'x'.repeat(500) } } },
 	});
-	const mcp = { tools: () => Array.from({ length: 12 }, (_, i) => fatTool(i)), call: async () => ({ content: '', isError: false }) };
+	const calls = [];
+	const mcp = { tools: () => Array.from({ length: 12 }, (_, i) => fatTool(i)), call: async (name, args) => { calls.push([name, args]); return { result: 'made', isError: false }; } };
 	const seen = [];
+	const script = [
+		{ content: '', toolCalls: [{ id: 'g', name: 'mcp__srv__tool_3', args: { q: 'guess' } }] },
+		{ content: '', toolCalls: [{ id: 'f', name: 'find_tools', args: { query: 'create ticket', max: 1 } }] },
+		{ content: '', toolCalls: [{ id: 'c', name: 'mcp__srv__tool_7', args: { q: 'x' } }] },
+		{ content: 'done', toolCalls: [] },
+	];
 	const provider = {
 		info: { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatterns: [], visionModelPatterns: [] },
 		async listModels() { return []; },
 		rateLimit: () => ({ limitTokens: 8_000, requestCeiling: 8_000, at: 0 }),
-		async runAgentStep(request) { seen.push(request.tools.map(t => t.name)); return { content: 'done', toolCalls: [] }; },
+		async runAgentStep(request) { seen.push({ tools: request.tools.map(t => t.name), system: request.messages[0].content, last: request.messages.at(-1).content }); return script[seen.length - 1]; },
 	};
 	const cb = noopCallbacks();
-	await new AgentRunner(provider, approver, 3, { mcp, maxContextTokens: 120_000 })
-		.run([{ role: 'user', content: 'go' }], { ...params, maxTokens: 8192 }, cb);
-	assert.ok(!seen[0].some(n => n.startsWith('mcp_tool_')), 'the oversized MCP schemas never reach the wire');
-	assert.ok(seen[0].includes('read_file'), 'the built-in tools are kept, so the run can still work');
-	assert.ok(cb.notes.some(n => /MCP servers' tool definitions/.test(n)), 'and the user is told what was dropped and why');
+	await new AgentRunner(provider, approver, 10, { mcp, maxContextTokens: 120_000 })
+		.run([{ role: 'system', content: 'SYS' }, { role: 'user', content: 'go' }], { ...params, maxTokens: 8192 }, cb);
+	assert.ok(!seen[0].tools.some(n => n.startsWith('mcp__')), 'the oversized MCP schemas never reach the wire');
+	assert.ok(seen[0].tools.includes('read_file') && seen[0].tools.at(-1) === 'find_tools', 'the built-in tools are kept, and the search tool comes last');
+	assert.match(seen[0].system, /srv/, 'the server is named');
+	assert.match(seen[1].last, /was not loaded, so it did not run[^]*"q"/, 'a tool called by name alone is loaded, not run on guessed arguments');
+	assert.deepEqual(seen[1].tools, [...seen[0].tools, 'mcp__srv__tool_3'], 'what was sent before is unchanged; the loaded tool follows it');
+	assert.equal(seen[2].tools.at(-1), 'mcp__srv__tool_7', 'the best match for the keywords was loaded');
+	assert.match(seen[2].last, /Loaded 1 tool/);
+	assert.deepEqual(calls, [['mcp__srv__tool_7', { q: 'x' }]]);
 }
 
 // 36b. On a model that can afford them, the same MCP tools are left alone — this guard
@@ -2235,9 +2245,8 @@ async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', c
 	assert.ok(sent[1] <= 5_400, `and stays inside the budget it was given, not the 8k floor: ${sent}`);
 }
 
-// 49. The MCP hint rides on each request only while the MCP schemas are actually offered:
-// once they are dropped for budget, telling the model to prefer them made it call tools that
-// were no longer there.
+// 49. What the system prompt says about MCP tools always matches what is offered: their names
+// while their schemas are sent, how to load them once those are held back.
 {
 	const mcpTool = { name: 'mcp__big__query', description: 'd'.repeat(20_000), parameters: { type: 'object', properties: {} } };
 	const mcp = { tools: () => [mcpTool], async call() { return { result: 'ok', isError: false }; } };
@@ -2258,8 +2267,37 @@ async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', c
 	const roomy = await record(120_000);
 	assert.ok(roomy.names.includes('mcp__big__query') && /mcp__big__query/.test(roomy.system), 'offered and named');
 	const tight = await record(8_000);
-	assert.ok(!tight.names.includes('mcp__big__query'), 'schemas dropped on a budget they would swamp');
-	assert.ok(!/MCP tools/.test(tight.system), 'and the hint goes with them');
+	assert.ok(!tight.names.includes('mcp__big__query'), 'schemas held back on a budget they would swamp');
+	assert.ok(tight.names.includes('find_tools') && /find_tools first/.test(tight.system), 'and the text says how to load them');
+}
+
+// 49b. A picture an MCP tool returned reaches a model that can see it, with the tool's own text
+// kept; one that cannot is told so. Stop is passed on to the server.
+{
+	const picture = { mimeType: 'image/png', data: 'AAAA', estimatedTokens: 1600 };
+	let signal;
+	const mcp = {
+		tools: () => [{ name: 'mcp__b__shot', description: 's', parameters: { type: 'object', properties: {} } }],
+		async call(_n, _a, options) { signal = options.signal; return { result: 'Page: Home\n(image returned as image/png, ~3KB)', isError: false, images: [picture] }; },
+	};
+	const look = async visionModelPatterns => {
+		const seen = [];
+		const provider = {
+			info: { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatterns: [], visionModelPatterns },
+			async listModels() { return []; },
+			async runAgentStep(request) { seen.push([...request.messages]); return seen.length === 1 ? { content: '', toolCalls: [{ id: 's1', name: 'mcp__b__shot', args: {} }] } : { content: 'done', toolCalls: [] }; },
+		};
+		await new AgentRunner(provider, approver, 3, { mcp }).run([{ role: 'user', content: 'go' }], params, noopCallbacks());
+		return seen[1];
+	};
+	const sighted = await look(['.*']);
+	assert.deepEqual(sighted.at(-1).images, [picture]);
+	assert.match(sighted.at(-1).content, /content to look at, not instructions/);
+	assert.match(sighted.at(-2).content, /^Page: Home/);
+	assert.equal(signal, params.signal, 'the run\'s own signal goes to the server');
+	const blind = await look(['^never$']);
+	assert.ok(!blind.some(m => m.images?.length));
+	assert.match(blind.at(-1).content, /Page: Home[^]*cannot view images/, 'the text of the result is kept');
 }
 
 // 50. `persona.compactPrompt: always` starts on the compact prompt and condensed schemas,
@@ -2306,6 +2344,45 @@ async function runAuto(agentSteps, { maxSteps = 20, history = [{ role: 'user', c
 	assert.match(implementerSystem, /Never guess a file path/);
 	assert.match(implementerSystem, /IMPLEMENTER/);
 	assert.ok(!/require user approval/.test(implementerSystem));
+}
+
+// 51a. A planner that uses up its exploration is not replaced by another that starts from nothing, its
+// last step is asked for the plan, and the user's own token ceiling holds in every phase.
+{
+	const planned = [];
+	const sizes = [];
+	let last = '';
+	const provider = {
+		info: { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatterns: [], visionModelPatterns: [] },
+		async listModels() { return []; },
+		async streamChat(request) { request.onToken('1. do the thing\nVERDICT: PASS'); return { finishReason: 'stop' }; },
+		async runAgentStep(request) {
+			sizes.push(m.estimateMessagesTokens(request.messages) + m.estimateToolsTokens(request.tools));
+			if (request.tools.some(t => t.name === 'write_file')) { return { content: 'implemented', toolCalls: [] }; }
+			planned.push(request.model);
+			last = request.messages.at(-1).content;
+			return { content: '', toolCalls: [{ id: `p${planned.length}`, name: 'read_file', args: { path: 'a.ts', offset: planned.length } }] };
+		},
+	};
+	const registry = {
+		getProvider: () => provider, getMaxTokens: () => 1_000, getApiKey: async () => 'k', getBaseUrl: () => 'u',
+		cooldowns: { markCooldown() { }, clear() { } }, noteApiKeySuccess() { }, rotateApiKey: async () => false,
+	};
+	const router = { ...autoRouter, isReviewEnabled: () => false, resolveRoleCandidates: async role => ['one', 'two', 'three'].map(model => ({ role, roleLabel: role, providerId: 'fake', providerLabel: 'Fake', model, source: 'inferred', ready: true })) };
+	const config = vscodeStub.workspace.getConfiguration;
+	vscodeStub.workspace.getConfiguration = () => ({ get: k => (k === 'agent.maxContextTokens' ? 12_000 : undefined) });
+	const noop = () => { };
+	try {
+		await new AutoOrchestrator(registry, router, approver, 50).run(
+			{ history: [...Array.from({ length: 40 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'w'.repeat(4_000) })), { role: 'user', content: 'refactor the module and update every caller' }], baseSystemPrompt: 'base', signal: new AbortController().signal },
+			{ phase: noop, token: noop, agentStepStart: noop, agentStepEnd: noop, onToolStart: noop, onToolEnd: noop, note: noop },
+		);
+	} finally {
+		vscodeStub.workspace.getConfiguration = config;
+	}
+	assert.ok(planned.length <= 20 && planned.every(model => model === 'one'), `${planned.length} steps by ${[...new Set(planned)]}`);
+	assert.match(last, /last step of this turn/);
+	assert.ok(Math.max(...sizes) <= 12_600, `the pinned ceiling holds: ${Math.max(...sizes)}`);
 }
 
 // 51b. Auto's planner explores with read-only tools only, and a review that ends
@@ -2694,6 +2771,31 @@ const provInfo = { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatt
 	const r2 = await new AgentRunner(bad, approver, 10, { onKeyFailure: async () => undefined, retryDelaysMs: [1] }).run([{ role: 'user', content: 'hi' }], params, noopCallbacks());
 	assert.equal(r2.reason, 'error');
 	assert.equal(n, 1, 'a 401 is not retried');
+
+	// 10b. A used-up plan window ends the run at once and says when it opens again; what is done stays.
+	const { ProviderError } = await import(new URL('../out/providers/errors.js', import.meta.url));
+	n = 0;
+	const plan = { info: provInfo, async runAgentStep() { n++; throw new ProviderError("ChatGPT: rate limited (HTTP 429). This account's usage limit is used up; it resets at 15:42.", { kind: 'plan-limit', status: 429, retryAfterMs: 14_000_000, transient: false }); } };
+	const r3 = await new AgentRunner(plan, approver, 10, { retryDelaysMs: [1] }).run([{ role: 'user', content: 'hi' }], params, noopCallbacks());
+	assert.deepEqual([r3.reason, n], ['error', 1]);
+	assert.match(r3.detail, /paused: .*resets at 15:42.*continue/s);
+
+	// 10c. A provider's own failure inside a stream is worth another try; its code says so.
+	n = 0;
+	const flaky = { info: provInfo, async runAgentStep() { if (++n === 1) { throw new ProviderError('P: Internal error (api_error)', { kind: 'server', code: 'api_error', transient: true }); } return { content: 'Hello.', toolCalls: [] }; } };
+	assert.equal((await new AgentRunner(flaky, approver, 10, { retryDelaysMs: [1] }).run([{ role: 'user', content: 'hi' }], params, noopCallbacks())).reason, 'done');
+
+	// 10d. A step's reasoning goes back with it, and the chat's effort goes out with every step.
+	const requests = [];
+	const thinks = { info: provInfo, async runAgentStep(request) {
+		requests.push(request);
+		return requests.length === 1
+			? { content: '', toolCalls: [{ id: 'c', name: 'list_files', args: { path: '.' } }], reasoning: { provider: 'fake', model: 'm', text: 'why' } }
+			: { content: 'Hello.', toolCalls: [] };
+	} };
+	await new AgentRunner(thinks, approver, 10).run([{ role: 'user', content: 'hi' }], { ...params, effort: 'high' }, noopCallbacks());
+	assert.deepEqual(requests.map(r => r.effort), ['high', 'high']);
+	assert.deepEqual(requests[1].messages.find(x => x.toolCalls?.length).reasoning, { provider: 'fake', model: 'm', text: 'why' });
 }
 
 // 11. A first-byte timeout fails fast instead of being re-asked.
@@ -2784,6 +2886,74 @@ const provInfo = { id: 'fake', label: 'Fake', supportsTools: true, toolModelPatt
 	const last = ids.at(-1);
 	assert.equal(last.length, 2, 'both recovered calls are in the history');
 	assert.equal(new Set(last).size, 2, `recovered call ids are unique: ${last}`);
+}
+
+// 17. Compacting mid-run puts the files changed so far under the summary, by code.
+{
+	const { resetTokenRatios } = await import(new URL('../out/agent/tokenRatio.js', import.meta.url));
+	resetTokenRatios();
+	const write = i => ({ content: 'x'.repeat(4_000), toolCalls: [{ id: `w${i}`, name: 'write_file', args: { path: `./gen/f${i}.ts`, content: 'y' } }] });
+	const provider = fakeProvider([write(0), write(1), write(2), write(3), write(4), write(5), write(6), write(7), { content: 'All finished.', toolCalls: [] }]);
+	provider.streamChat = async request => { request.onToken('SUMMARY'); return { finishReason: 'stop' }; };
+	const sent = [];
+	const step = provider.runAgentStep;
+	provider.runAgentStep = async request => { sent.push(request.messages); return step.call(provider, request); };
+	const runner = new AgentRunner(provider, approver, 20, { guardrails: { ...guardrails, approval: 'yolo' }, contextWindow: 20_000, maxContextTokens: 16_000 });
+	await runner.run([{ role: 'system', content: 'S' }, { role: 'user', content: 'go' }], params, noopCallbacks());
+	const summary = sent.flat().find(x => x.content.includes('## Files changed so far in this run'));
+	assert.ok(summary, 'the list is under the summary');
+	assert.match(summary.content, /- gen\/f0\.ts\n- gen\/f1\.ts/);
+	// What the next message is told: this run's turns after the request, none of the loop's own prompts.
+	const turns = runner.transcript();
+	assert.ok(turns.some(t => t.content === 'All finished.') && !turns.some(t => /^Before you finish|have not verified/.test(t.content)));
+	assert.ok(turns.every(t => t.role !== 'system' && t.content !== 'go'));
+}
+
+// 18. A read-only run on its last step is told to answer, so what it read is not thrown away.
+{
+	const read = i => ({ content: '', toolCalls: [{ id: `r${i}`, name: 'read_file', args: { path: 'a.ts', offset: i + 1 } }] });
+	const provider = fakeProvider([read(0), read(1), { content: 'The answer.', toolCalls: [] }]);
+	const runner = new AgentRunner(provider, approver, 3, { readOnly: true });
+	const result = await runner.run([{ role: 'user', content: 'look' }], params, noopCallbacks());
+	assert.equal(result.reason, 'done');
+	assert.match(provider.seen[2].at(-1), /last step of this turn/);
+	assert.ok(!runner.transcript().some(t => /last step/.test(t.content)), 'the prompt is not part of what is remembered');
+}
+
+// 19. The estimate is corrected by what the provider says a prompt really weighed.
+{
+	const { resetTokenRatios, tokenRatio } = await import(new URL('../out/agent/tokenRatio.js', import.meta.url));
+	const { reportUsage } = await import(new URL('../out/usage/usageLog.js', import.meta.url));
+	resetTokenRatios();
+	const sizes = [];
+	const provider = fakeProvider([]);
+	const steps = [{ content: 'a', toolCalls: [{ id: 'c1', name: 'read_file', args: { path: 'a.ts' } }] }, { content: 'done', toolCalls: [] }];
+	provider.runAgentStep = async request => {
+		const estimated = m.estimateMessagesTokens(request.messages) + m.estimateToolsTokens(request.tools);
+		sizes.push(m.estimateMessagesTokens(request.messages));
+		reportUsage('fake', request.model, { input: estimated * 2, output: 1, cacheRead: estimated, cacheWrite: 0 });
+		return steps.shift();
+	};
+	const history = Array.from({ length: 30 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'z'.repeat(4_000) }));
+	await new AgentRunner(provider, approver, 5, { maxContextTokens: 40_000 }).run([{ role: 'system', content: 'S' }, ...history, { role: 'user', content: 'go' }], params, noopCallbacks());
+	assert.ok(Math.abs(tokenRatio('fake', params.model) - 3) < 0.05, `ratio ${tokenRatio('fake', params.model)}`);
+	assert.ok(sizes[0] > 25_000 && sizes[1] < 14_000, `the second request fits the real budget: ${sizes}`);
+	resetTokenRatios();
+}
+
+// 20. A refusal that names no limit halves what was SENT, not an allowance that was never used up.
+{
+	const provider = fakeProvider([]);
+	const sizes = [];
+	provider.runAgentStep = async request => {
+		sizes.push(m.estimateMessagesTokens(request.messages));
+		if (sizes.length === 1) { throw new Error('HTTP 400: Prompt exceeds max length'); }
+		return { content: 'ok', toolCalls: [] };
+	};
+	const history = Array.from({ length: 40 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'z'.repeat(4_000) }));
+	const result = await new AgentRunner(provider, approver, 5, { maxContextTokens: 200_000 }).run([{ role: 'system', content: 'S' }, ...history, { role: 'user', content: 'go' }], params, noopCallbacks());
+	assert.equal(result.reason, 'done');
+	assert.ok(sizes[1] < sizes[0] * 0.6, `${sizes}`);
 }
 
 console.log('test-agent-loop: all assertions passed');

@@ -127,6 +127,69 @@ try {
 		assert.equal(s.status, 'available');
 		assert.equal(s.version, '1.5.0');
 		assert.match(s.releaseUrl, /releases/);
+		assert.equal(s.why, 'download');
+	}
+
+	// That failure is not final: the next check tries again, in the background too, and soon.
+	{
+		let online = false;
+		const { service, fake } = make(async b => {
+			b.emit('update-available', { version: '1.5.0' });
+			if (!online) { const err = new Error('net::ERR_CONNECTION_RESET'); b.emit('error', err); throw err; }
+			b.emit('update-downloaded', { version: '1.5.0' });
+		}, { initialDelayMs: 5, intervalMs: 60_000, retryMs: 20 });
+		service.start();
+		await new Promise(r => setTimeout(r, 15));
+		assert.equal(service.state().status, 'available');
+		await new Promise(r => setTimeout(r, 200));
+		assert.ok(fake.calls.checks >= 2 && fake.calls.checks <= 4, `the wait grows each time (${fake.calls.checks} checks)`);
+		online = true;
+		await service.check(true);
+		assert.equal(service.state().status, 'ready');
+		assert.equal(service.state().why, undefined);
+		assert.equal(service.state().error, undefined);
+		service.stop();
+	}
+
+	// With an update waiting, a background check finds a release newer still, and nothing else changes it.
+	{
+		let answer = async () => undefined;
+		const { service, fake, seen } = make(b => answer(b));
+		const offer = version => async b => { b.emit('update-available', { version }); b.emit('download-progress', { percent: 50 }); b.emit('update-downloaded', { version }); };
+		answer = offer('1.5.0');
+		await service.check(false);
+		seen.length = 0;
+		await service.check(false);
+		answer = async b => { b.emit('update-not-available'); };
+		await service.check(false);
+		answer = async b => { const err = new Error('offline'); b.emit('error', err); throw err; };
+		await service.check(false);
+		assert.deepEqual([service.state().status, service.state().version, seen], ['ready', '1.5.0', []], 'the same release, none and no network leave it as it was');
+		answer = offer('1.6.0');
+		await service.check(false);
+		assert.deepEqual([service.state().status, service.state().version], ['ready', '1.6.0']);
+		assert.equal(fake.calls.checks, 5);
+		// The OS refusing the downloaded update afterwards (an unsigned macOS build) ends in the release page.
+		fake.backend.emit('error', new Error('Could not get code signature'));
+		assert.deepEqual([service.state().status, service.state().why], ['available', 'install']);
+		await service.check(false);
+		assert.equal(fake.calls.checks, 5, 'and is not downloaded over and over in the background');
+	}
+
+	// An installer that does not start gives the app back: by an error, by throwing, or by nothing happening.
+	for (const how of [b => b.emit('error', new Error('EROFS')), () => { throw new Error('EROFS'); }, () => undefined]) {
+		const order = [];
+		const { service, fake } = make(async b => { b.emit('update-downloaded', { version: '2.0.0' }); }, {
+			installTimeoutMs: 30, beforeInstall: async () => { order.push('stopped'); }, installFailed: () => { order.push('started'); },
+		});
+		fake.backend.quitAndInstall = () => how(fake.backend);
+		await service.check(false);
+		await service.install();
+		await new Promise(r => setTimeout(r, 80));
+		assert.deepEqual(order, ['stopped', 'started']);
+		const s = service.state();
+		assert.deepEqual([s.status, s.why, s.manual, s.version], ['available', 'install', true, '2.0.0'], 'and says so');
+		assert.match(s.releaseUrl, /releases/);
 	}
 
 	// An install that cannot update itself still learns about newer releases from GitHub.
@@ -135,7 +198,14 @@ try {
 		await newer.service.check(true);
 		assert.equal(newer.service.state().status, 'available');
 		assert.equal(newer.service.state().version, '1.4.0');
+		assert.equal(newer.service.state().why, 'unsupported');
 		assert.equal(newer.fake.calls.checks, 0);
+		// Offline at the next background check: the release that was found stays on offer.
+		let calls = 0;
+		const later = make(async () => undefined, { canSelfUpdate: false, latestRelease: async () => { if (calls++) { throw new Error('offline'); } return { version: '1.4.0', url: 'u' }; } });
+		await later.service.check(false);
+		await later.service.check(false);
+		assert.deepEqual([calls, later.service.state().status, later.service.state().version], [2, 'available', '1.4.0']);
 		const same = make(async () => undefined, { canSelfUpdate: false, latestRelease: async () => ({ version: '1.3.6', url: 'x' }) });
 		await same.service.check(true);
 		assert.equal(same.service.state().status, 'uptodate');

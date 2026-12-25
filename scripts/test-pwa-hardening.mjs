@@ -11,6 +11,8 @@
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
+import fs from 'node:fs';
+import vm from 'node:vm';
 
 class Node_ {
 	constructor(tag) {
@@ -105,6 +107,36 @@ const cards = await import(pathToFileURL(path.join(dir, 'cards.js')).href);
 	const ask = controller.render({ id: 'q1', type: 'askRequest', question: 'Which database?', options: [{ label: 'sqlite' }] });
 	assert.equal(ask.getAttribute('role'), 'alertdialog');
 	assert.equal(ask.getAttribute('aria-label'), 'Which database?');
+}
+
+// 4. The installed app opens from its cache when the computer is not there. A tunnel whose computer
+//    is asleep still answers, with Cloudflare's own error page, which used to be shown instead.
+{
+	const listeners = {};
+	const store = new Map(['/index.html', '/app.js'].map(k => [k, { status: 200, body: `cached ${k}` }]));
+	const pathOf = r => typeof r === 'string' ? r : new URL(r.url).pathname;
+	const sandbox = {
+		URL, Promise, setTimeout: (fn, ms) => setTimeout(fn, ms / 100), clearTimeout,
+		self: { addEventListener: (t, h) => { listeners[t] = h; }, location: { origin: 'https://remote.example.com' } },
+		caches: { match: async k => store.get(pathOf(k)), open: async () => ({ put: async (k, v) => void store.set(pathOf(k), v) }) },
+		Response: { error: () => ({ status: 0, body: 'browser error' }) },
+	};
+	vm.runInNewContext(fs.readFileSync(path.join(dir, 'sw.js'), 'utf8'), sandbox);
+	const open = async (pathname, network) => {
+		sandbox.fetch = network;
+		let answer;
+		listeners.fetch({ request: { method: 'GET', mode: pathname.endsWith('.js') ? 'no-cors' : 'navigate', url: `https://remote.example.com${pathname}` }, respondWith: p => { answer = p; }, waitUntil: () => { } });
+		return (await answer)?.body;
+	};
+	const says = (status, body) => async () => ({ status, ok: status < 300, body, clone() { return this; } });
+	assert.equal(await open('/p/ROOM', says(530, 'Cloudflare error')), 'cached /index.html');
+	assert.equal(await open('/app.js', says(502, 'Cloudflare error')), 'cached /app.js');
+	assert.equal(await open('/app.js', async () => { throw new Error('offline'); }), 'cached /app.js');
+	assert.equal(await open('/p/ROOM', () => new Promise(() => { })), 'cached /index.html', 'a network that never answers counts too');
+	assert.equal(await open('/other.js', says(503, 'Cloudflare error')), 'Cloudflare error', 'with nothing cached the answer is passed on');
+	assert.equal(await open('/app.js', says(200, 'new app')), 'new app', 'the network still comes first');
+	assert.equal(await open('/app.js', says(530, '')), 'new app', 'and refreshes the copy');
+	assert.equal(await open('/p/ROOM', says(404, 'not found')), 'not found', 'an answer from the relay itself is shown');
 }
 
 console.log('test-pwa-hardening: all assertions passed');

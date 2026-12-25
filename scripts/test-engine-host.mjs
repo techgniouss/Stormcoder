@@ -16,7 +16,7 @@ Module._load = function (request, parent, isMain) {
 	if (request === 'vscode') {
 		return {
 			Uri: { file: p => ({ fsPath: p }) },
-			workspace: { getConfiguration: () => ({ get: key => settings[key] }), workspaceFolders: [], isTrusted: true },
+			workspace: { getConfiguration: () => ({ get: key => settings[key], inspect: key => ({ key, globalValue: settings[key] }) }), workspaceFolders: [], isTrusted: true },
 			window: {}, commands: {}, env: {}, ConfigurationTarget: { Global: 1 }, EventEmitter: class { }, Disposable: class { },
 		};
 	}
@@ -24,7 +24,7 @@ Module._load = function (request, parent, isMain) {
 };
 
 const host = await import(new URL('../out/engine/engineHost.js', import.meta.url));
-const { EngineHost, buildTranscriptSeed, engineSelectedAtStart, parseTarget, readEngineSetting } = host;
+const { EngineHost, buildTranscriptSeed, engineSelectedAtStart, parseTarget, readEngineSetting, seedBudget } = host;
 
 let passed = 0;
 async function test(name, fn) {
@@ -84,6 +84,12 @@ await test('buildTranscriptSeed: oldest first, clipped, bounded, no system or to
 	assert.ok(bounded.length <= 2000 + 400, 'stays near its budget');
 	assert.ok(bounded.includes('message number 49'), 'keeps the most recent messages');
 	assert.ok(!bounded.includes('message number 0 '), 'drops the oldest first');
+});
+
+await test('seedBudget: a larger window is given more of the earlier conversation, within bounds', () => {
+	assert.deepEqual(seedBudget(32_000), [6_400, 800]);
+	assert.deepEqual(seedBudget(1_000), [4_000, 600]);
+	assert.deepEqual(seedBudget(2_000_000), [40_000, 5_000]);
 });
 
 // --- routes --------------------------------------------------------------------------------------
@@ -291,6 +297,57 @@ await test('a harness that keeps failing to start is left alone for a while; a w
 		Date.now = realNow;
 		delete settings['engine.claudeCode.sdkPath'];
 		delete settings['engine.claudeCode.auth'];
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await test('the gateway limits replies only when the user set a limit of their own', async () => {
+	const seen = [];
+	const own = { info: { ...info, id: 'own', label: 'Own' }, streamChat: async () => ({}), runAgentStep: async request => { seen.push(request.maxTokens); return { content: 'x', toolCalls: [], finishReason: 'stop' }; } };
+	const h = new EngineHost({
+		...options(),
+		catalog: () => [{ id: 'm', contextLength: 400_000 }],
+		registry: { getProvider: () => own, getApiKey: async () => '', getBaseUrl: () => '', getMaxTokens: () => settings.maxTokens ?? 8_192, noteApiKeySuccess() { }, getAccounts: async () => [], cooldowns: { markCooldown() { }, clear() { } } },
+	});
+	const gateway = await h.ensureStarted();
+	const target = { providerId: 'own', model: 'm' };
+	const { token } = gateway.registerSession({ id: 's', route: { main: target, fast: target } });
+	const ask = () => fetch(`${gateway.baseUrl}/v1/messages`, {
+		method: 'POST', headers: { authorization: `Bearer ${token}` },
+		body: JSON.stringify({ model: 'stormcoder-main', max_tokens: 32_000, tools: [{ name: 'Read', input_schema: {} }], messages: [{ role: 'user', content: 'go' }] }),
+	}).then(r => r.text());
+	try {
+		await ask();
+		settings.maxTokens = 4_096;
+		await ask();
+		assert.deepEqual(seen, [32_000, 4_096]);
+	} finally {
+		delete settings.maxTokens;
+		await h.dispose();
+	}
+});
+
+await test('the engine is not replaced while a chat runs on it', async () => {
+	const fs = await import('node:fs');
+	const os = await import('node:os');
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'busy-'));
+	const pkg = path.join(dir, 'node_modules', '@anthropic-ai', 'claude-agent-sdk');
+	fs.mkdirSync(pkg, { recursive: true });
+	fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ name: '@anthropic-ai/claude-agent-sdk', version: '0.3.1' }));
+	settings['engine.claudeCode.sdkPath'] = dir;
+	settings['engine.claudeCode.auth'] = 'own-login';
+	settings['engine.registry'] = 'http://127.0.0.1:1';
+	try {
+		let finish;
+		const h = new EngineHost({ ...options(), engine: { run: () => new Promise(resolve => { finish = resolve; }) } });
+		const running = h.run({ sessionId: 's' }, {});
+		while (!finish) { await new Promise(r => setTimeout(r, 5)); }
+		await assert.rejects(h.installSdk(() => { }, new AbortController().signal), /A chat is running on the engine/);
+		finish({ reason: 'done', started: true });
+		await running;
+		await assert.rejects(h.installSdk(() => { }, new AbortController().signal), /Could not reach the package registry/, 'and is once it is over');
+	} finally {
+		for (const key of ['engine.claudeCode.sdkPath', 'engine.claudeCode.auth', 'engine.registry']) { delete settings[key]; }
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });

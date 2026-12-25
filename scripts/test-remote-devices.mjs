@@ -28,6 +28,10 @@ const HOUR_MS = 3_600_000;
 		'just under the threshold is not revoked');
 	assert.equal(shouldRevokeForTokenAge(createdAt, days, days * DAY_MS + 1), true,
 		'just over the threshold is revoked');
+	// What is measured is the time since it was last used: a phone in daily use used to be revoked on
+	// day 31, because the age of the pairing was what was passed in.
+	const { readFileSync } = await import('node:fs');
+	assert.match(readFileSync(new URL('../src/remote/remoteService.ts', import.meta.url), 'utf8'), /shouldRevokeForTokenAge\(Math\.max\(device\.createdAt, device\.lastSeenAt \?\? 0\)/);
 	// A freshly created device (age 0) is never revoked, regardless of the configured threshold.
 	assert.equal(shouldRevokeForTokenAge(1_000, days, 1_000), false, 'age zero is never revoked');
 }

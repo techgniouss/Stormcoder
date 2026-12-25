@@ -166,6 +166,19 @@ const run = async (name, args) => tools.executeTool({ id: '1', name, args }, app
 	assert.match(notes, /- ran `npm test` \(failed\) → …lots of output 3 failing/);
 	assert.doesNotMatch(notes, /update_todos/);
 
+	// What the user decided during the run is kept in their words: an answer, and why a step was refused.
+	const decided = new WorkLog();
+	decided.record({ id: '1', name: 'ask_user', args: { question: 'Which database?' } }, 'The user answered: Postgres, not SQLite', false);
+	decided.record({ id: '2', name: 'run_command', args: { command: 'npm i left-pad' } }, 'The user denied the command and said: "no new packages". Follow that instruction instead of retrying as-is.', true);
+	decided.record({ id: '3', name: 'write_file', args: { path: 'a.ts' } }, 'The user denied the write. Do not retry it unchanged — ask what they would prefer, or take a different approach.', true);
+	decided.record({ id: '4', name: 'mcp__db__drop', args: {} }, 'The user denied the MCP tool call and said: "never".', true);
+	assert.strictEqual(decided.render(), [
+		'- asked "Which database?" → the user answered: Postgres, not SQLite',
+		'- ran `npm i left-pad` (refused by the user), who said: "no new packages"',
+		'- wrote a.ts (refused by the user)',
+		'- tried mcp__db__drop (refused by the user), who said: "never"',
+	].join('\n'));
+
 	const big = new WorkLog();
 	for (let i = 0; i < 400; i++) { big.record({ id: String(i), name: 'read_file', args: { path: `src/file${i}.ts` } }, '', false); }
 	assert.ok(big.render().length < 3_100 && big.render().includes('file399.ts') && !big.render().includes('file0.ts'), 'newest activity is kept when the digest is cut');
@@ -328,7 +341,10 @@ const run = async (name, args) => tools.executeTool({ id: '1', name, args }, app
 	assert.ok(!a.includes('--unshare-net'), 'network allowed in workspace mode');
 	assert.ok(a.endsWith('--chdir /w -- /bin/sh -c npm test'));
 	assert.ok(sandboxedSpawn({ ...base, mode: 'workspace-offline', platform: 'linux', exists: () => false, which: n => n }).args.includes('--unshare-net'));
+	const hooked = sandboxedSpawn({ ...base, platform: 'linux', exists: p => present.has(p) || p === '/w/.git/hooks', which: n => n }).args.join(' ');
+	assert.match(hooked, /--bind \/w \/w .*--ro-bind \/w\/\.git\/hooks \/w\/\.git\/hooks/, 'a hook planted from inside would run outside later');
 	const mac = sandboxedSpawn({ ...base, mode: 'workspace-offline', platform: 'darwin', exists: p => present.has(p), which: n => n });
+	assert.match(mac.args[1], /\(deny file-write\* \(subpath "\/w\/\.git\/hooks"\)\)/);
 	assert.strictEqual(mac.file, 'sandbox-exec');
 	assert.match(mac.args[1], /\(deny file-write\*\)[\s\S]*\(subpath "\/w"\)[\s\S]*\(deny network\*\)/);
 	for (const platform of ['linux', 'darwin']) {

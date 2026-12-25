@@ -86,7 +86,7 @@ try {
 	assert.ok(!String(request.messages[0].content).includes('FAKE HARNESS SYSTEM PROMPT'), 'the model was not reached through the harness');
 	assert.ok(request.tools?.some(t => ['read_file', 'write_file', 'run_command'].includes(t.function?.name)), 'the built-in agent\'s tools were offered');
 	assert.equal(harnessCalls(), 1, 'the harness was not started again');
-	assert.equal(await ui.chat.getByText(/Claude Code engine · /).count(), 0, 'no engine banner');
+	assert.equal(await ui.chat.getByText(/Claude Code engine · /).count(), 1, 'no new engine banner: only the one the first turn left in the kept transcript');
 	assert.equal(await ui.chat.getByText(/engine is not available|handled by the built-in agent instead/).count(), 0, 'no fallback notice: this is the default path, not a fallback');
 
 	// 3. The earlier conversation survived the switch.

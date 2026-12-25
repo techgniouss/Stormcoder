@@ -8,17 +8,20 @@ import * as vscode from 'vscode';
 import { AgentA2A, AgentMessageDelivery, AgentOptions, AgentRunner, AgentSessionInfo, RunResult } from './agent/agentRunner';
 import { MEMORY_TYPES, MemoryScope, MemoryStore, appendMemory, buildPromptBlock, buildProposalPrompt, configureMemory, goalOf, memoryEnabled, parseProposals, projectStore, searchTranscripts, userStore } from './memory/projectMemory';
 import { WorkLog } from './agent/workLog';
-import { thinkingStyle } from './providers/anthropic';
 import { streamBudgeted } from './agent/budgetedStream';
-import { describeRestore, FileWrite, RunCheckpoint } from './agent/checkpoint';
+import { behindLink, describeRestore, FileWrite, realFile, RunCheckpoint, undoneForModel } from './agent/checkpoint';
+import { UndoStore } from './agent/undoStore';
 import { CommandTracker } from './agent/workspaceSnapshot';
-import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, hasTurnsToCompact, shouldCompact } from './agent/compaction';
-import { contextTurn, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
-import { contextWindowFor, requestBudgets } from './agent/contextWindow';
-import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, applyApprovalFloor, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, RunOrigin } from './agent/guardrails';
-import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, renameCommandOwner, stopBackgroundCommands, stopOwnerCommands } from './agent/tools';
+import { CACHED_COMPACT_TRIGGER, COMPACT_MARKER, COMPACT_TRIGGER, SUMMARY_MAX_TOKENS, canCompact, compactMessages, compactionThreshold, hasTurnsToCompact, shouldCompact } from './agent/compaction';
+import { ATTACHED_SHARE, contextTurn, estimateMessagesTokens, estimateTokens, needsCompactPrompt, unfittableRequest, withSystemPrompt } from './agent/context';
+import { compactionWindowFor, contextWindowFor, outputFloorFor, replyHeadroom, requestBudgets, summaryThinkingRoom } from './agent/contextWindow';
+import { inEstimate, tokenRatio } from './agent/tokenRatio';
+import { ContextUsage, contextUsage, describeContextUsage, RequestParts } from './agent/contextUsage';
+import { APPROVAL_POLICIES, ApprovalPolicy, DEFAULT_PROTECTED_PATHS, LiveApproval, checkPath, Guardrails, loadGuardrails, parseApprovalPolicy, resolveWorkspacePath, RunOrigin } from './agent/guardrails';
+import { ApprovalRequest, ApprovalResult, ToolApprover, UserQuestion, renameCommandOwner, renderDiff, stopBackgroundCommands, stopOwnerCommands } from './agent/tools';
+import { lineStat, previewText } from './agent/diffStat';
 import { AutoOrchestrator, describePinnedModelError, fallbackNote, isModelError, nextCandidate, reviewSystem } from './auto/orchestrator';
-import { EngineHost, buildTranscriptSeed, parseTarget, readEngineSetting } from './engine/engineHost';
+import { EngineHost, buildTranscriptSeed, parseTarget, readEngineSetting, seedBudget } from './engine/engineHost';
 import type { EngineCallbacks } from './engine/claudeEngine';
 import { reportUsage, USAGE_FILE, UsageLog, usageReport } from './usage/usageLog';
 import { MAX_AUDIO_BYTES, defaultVoiceModel, transcribe, voiceProvider } from './voice/transcribe';
@@ -30,6 +33,7 @@ import * as path from 'path';
 import { McpManager } from './mcp/manager';
 import { activeSkillsPrompt, selectEngineSkills, writeSkillsPlugin } from './engine/engineSkills';
 import { supportsNativeSignIn } from './oauth';
+import { todosToResume } from './persona/todos';
 import { buildEnvContext } from './persona/envContext';
 import { modeDoctrine, personaBase } from './persona/prompts';
 import { smallTalkKind } from './persona/smallTalk';
@@ -39,28 +43,34 @@ import { GrokProvider } from './providers/grok';
 import { rateLimitStatus } from './providers/rateLimits';
 import { ProviderRegistry } from './providers/registry';
 import { withProviderResilience } from './providers/resilience';
+import { missingModel, replacementFor } from './providers/defaultModel';
+import { EFFORT_LABELS, isEffort, parseEffort } from './providers/effort';
 import { ModelCatalog } from './providers/modelCatalog';
-import { ChatImage, ChatMessage, ChatProvider, entrySupportsTools, isAbortError, modelSupportsVision, streamChatWithContinuation } from './providers/types';
+import { ChatImage, ChatMessage, ChatProvider, ModelEntry, ProviderError, ReasoningEffort, entrySupportsTools, entrySupportsVision, isAbortError, streamChatWithContinuation } from './providers/types';
 import { defaultChromeProfilePath } from './providers/webCookie/chromeCookies';
 import { AttachImageChunk, UploadAssembler, readPickedImages, sanitizeInlineImages } from './remote/attachments';
-import { buildMentionContext, isSensitive, mentionable, rankFiles, sensitiveTest } from './mentions';
+import { buildMentionContext, fitAttachment, isSensitive, mentionable, rankFiles, sensitiveTest } from './mentions';
 import { DiffSection, addWorktree, mentionFiles, changedFileDiffs, changedSections, removeWorktree, renderSections, workingTreeSections, worktreeBranchName, worktreeDirty } from './git/repo';
 import { projectFolders } from './projectFolders';
 import { pageIdsIn, prunePages } from './pages/prune';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import { QueueDrainGate } from './session/queueDrain';
-import { appendRules, COMPACT_RULES_CHARS, RulesProvider } from './rules';
+import { appendRules, COMPACT_RULES_CHARS, RulesProvider, rulesLimit } from './rules';
+import { dayOf } from './usage/usageLog';
 
 /** What the compact system prompt may carry of project memory (about 400 tokens). */
 const COMPACT_MEMORY_CHARS = 1_600;
 import { MessageSink, SessionBus } from './session/bus';
-import { adoptLegacyState, buildPersistedState, LegacyPersistedState, loadState, restoredSessions, saveState } from './session/persistence';
+import { ChatFiles } from './session/chatFiles';
+import { adoptLegacyState, LegacyPersistedState, loadState, PERSISTENCE_KEY, restoredMessages, restoredSessions } from './session/persistence';
 import { PromptRegistry } from './session/prompts';
-import { REVIEW_PROMPT, runSlash, SLASH_COMMANDS, SlashEffects } from './session/slash';
-import { SessionStore } from './session/store';
-import { HistoryEntry as SessionHistoryEntry, SessionDeps, SessionMemento, SessionState, SessionSummary, TranscriptImage } from './session/types';
-import { SkillRegistry } from './skills';
+import { REVIEW_PROMPT, runSlash, SLASH_COMMANDS, SlashEffects, SlashResult, startsRun } from './session/slash';
+import { newTurnId, SessionStore } from './session/store';
+import { ReplayTarget, ToolReplay } from './session/toolReplay';
+import { ChangedFile, HistoryEntry, SessionDeps, SessionMemento, SessionState, SessionSummary, SessionTodo, TranscriptEntry } from './session/types';
+import { offeredSkills, skillList, skillText } from './agent/skillTool';
+import { Skill, SkillRegistry } from './skills';
 import { CHAT_APP_HTML } from './webviewHtml';
 
 /**
@@ -138,6 +148,10 @@ const DEFAULT_MAX_RUN_MINUTES = 30;
  */
 const MAX_SKILL_CHARS = 16_000;
 const MAX_ALL_SKILLS_CHARS = 24_000;
+/** About what the built-in tool definitions take of a request, for deciding how much of earlier runs fits beside them. */
+const TOOL_DEFINITION_TOKENS = 3_000;
+/** Said once results of earlier messages are in a request: they show files as they were then. */
+const OLD_RESULTS_NOTE = 'Tool results further up come from earlier messages. Files may have changed since: read one again before you rely on its exact text.';
 /** Below this an allowance buys only a fragment of a skill, which is worse than omitting it. */
 const MIN_SKILL_CHARS = 2_000;
 
@@ -157,8 +171,20 @@ const RATE_LIMIT_NOTICE_COOLDOWN_MS = 5 * 60_000;
 
 /** Runs per tab whose file changes `/undo` can still take back, newest last. */
 const MAX_CHECKPOINTS_PER_SESSION = 10;
+/** Where the commands allowed for good are kept, in the project's own part of the app's data. */
+const SAVED_COMMANDS_KEY = 'stormcoder.savedCommands';
+const MAX_SAVED_COMMANDS = 200;
+/** How soon after a change the undo list is written, so a burst of edits is one write. */
+const UNDO_SAVE_DELAY_MS = 500;
+/** When, after the first use, old undo data is tidied away. */
+const UNDO_PRUNE_DELAY_MS = 30_000;
 
 /** A unique id for one send, used to fence out messages from a superseded run. */
+/** The id a client gave a turn it already shows, if it is one we would mint ourselves. */
+function turnIdOf(message: WebviewToHost): string | undefined {
+	return typeof message.turnId === 'string' && /^[A-Za-z0-9_-]{4,40}$/.test(message.turnId) ? message.turnId : undefined;
+}
+
 function newRunId(): string {
 	return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -179,7 +205,7 @@ const LOOPBACK_SINK_ID = 'loopback';
 const MAX_TRANSCRIPT_PAGE = 100;
 
 /** Paths a run started from a paired phone may not write: instructions and process config that outlive the run. */
-const REMOTE_PROTECTED_PATHS = /(^|\/)(\.stormcoder|\.openvs)\/(skills(\/|$)|mcp\.json$)|(^|\/)\.vscode\/mcp\.json$/i;
+const REMOTE_PROTECTED_PATHS = /(^|\/)(\.stormcoder|\.openvs)\/(skills(\/|$)|mcp\.json$)|(^|\/)(\.vscode\/mcp|\.mcp)\.json$/i;
 
 /**
  * Message `type`s that must never reach a `wantsChat: false` sink (the detached Settings tab
@@ -193,8 +219,8 @@ const REMOTE_PROTECTED_PATHS = /(^|\/)(\.stormcoder|\.openvs)\/(skills(\/|$)|mcp
  */
 const CHAT_ONLY_MESSAGE_TYPES: ReadonlySet<string> = new Set([
 	'token', 'agentStepStart', 'agentStepEnd', 'toolStart', 'toolEnd',
-	'done', 'newChat', 'inline', 'autoPhase', 'autoSummary', 'editProposal', 'compacted', 'steerable', 'steerRejected',
-	'approvalRequest', 'askRequest', 'promptCancel',
+	'done', 'newChat', 'inline', 'autoPhase', 'autoSummary', 'editProposal', 'compacted', 'steerable', 'steerRejected', 'turnRejected',
+	'historyResults', 'approvalRequest', 'askRequest', 'promptCancel',
 	'sessions', 'transcript', 'runStart', 'userTurn', 'commands',
 ]);
 
@@ -239,6 +265,11 @@ interface WebviewToHost {
 	/** `mentionSearch`: what follows the `@`, and which request this answers. */
 	mentionQuery?: string;
 	mentionRequest?: number;
+	/** `fileRefs`: file names found in an answer. `openFile`: one of them, the line, and where to open it. */
+	paths?: string[];
+	path?: string;
+	line?: number;
+	where?: string;
 	/** `send`: project files named with `@`, read into the turn's attached context by the host. */
 	mentions?: string[];
 	provider?: string;
@@ -290,6 +321,10 @@ interface WebviewToHost {
 	/** Attachments on a `send`'s new user turn — see `handleSend`'s append of it below. */
 	images?: ChatImage[];
 	approval?: string;
+	/** `savedCommands` only: the entry to take off the list. */
+	forget?: { command?: unknown; dir?: unknown };
+	/** `setEffort` only: a level, or `auto` for the model's own default. */
+	effort?: string;
 	maxTokens?: number;
 	maxSteps?: number;
 	maxRunMinutes?: number;
@@ -298,8 +333,6 @@ interface WebviewToHost {
 	sessionId?: string;
 	/** Identifies one run within a tab, so a superseded run's messages can be ignored. */
 	runId?: string;
-	/** Archived conversations mirrored from the webview for cross-restart persistence. */
-	history?: HistoryEntry[];
 	/** Correlates a `promptResponse` with the approval/question the host is waiting on. */
 	promptId?: string;
 	/** The user's reply to that prompt (shape depends on the prompt type). */
@@ -308,11 +341,19 @@ interface WebviewToHost {
 	historyId?: string;
 	/** The replacement queue for `setQueue` — a wholesale set, not an incremental push. */
 	queue?: string[];
+	/** `send`, `steer`: the id the client gave the turn it already shows, kept as the turn's id here. */
+	turnId?: string;
 	/**
-	 * `send` only, desktop only: the transcript index of an earlier user prompt this turn
-	 * replaces ("Edit and resend"). The chat is cut back to just before it first.
+	 * `send` only, desktop only: the id of an earlier user prompt this turn replaces ("Edit and
+	 * resend", Retry). The chat is cut back to just before it first.
 	 */
-	editIndex?: number;
+	editTurnId?: string;
+	/** With `editTurnId`: what was attached to that prompt stays attached to its new wording. */
+	keepAttachments?: boolean;
+	/** `renameHistory`, `pinHistory`, `searchHistory`. */
+	title?: string;
+	pinned?: boolean;
+	query?: string;
 	/** `createSession` only: `false` opens the chat without making it the host's active one (a phone opening its own chat). */
 	activate?: boolean;
 	/** `createSession` only, desktop only: start the chat in its own git worktree. */
@@ -343,14 +384,6 @@ interface WebviewToHost {
 	audio?: string;
 	/** The device `revokeDevice` targets — see `src/remote/policy.ts`'s `REMOTE_DENIED` entry for why a remote client may never send this itself. */
 	deviceId?: string;
-}
-
-/** An archived conversation shown in the History panel; persisted in workspace state. */
-interface HistoryEntry {
-	id: string;
-	title: string;
-	messages: ChatMessage[];
-	savedAt: number;
 }
 
 /**
@@ -390,10 +423,50 @@ interface DevicesHandler {
 	revoke(deviceId: string): Promise<boolean>;
 }
 
+/** How a send differs from one typed into the composer; see `ChatViewProvider.sendFollowUp`. */
+interface SendOptions {
+	/** No client shows this turn yet (it was typed as a slash command), so every one is told of it. */
+	readonly unechoed?: boolean;
+	/** The mode is for this message only: the chat keeps the one it is in. */
+	readonly once?: boolean;
+}
+
+/** Longest a chat whose run is going may be behind on disk. */
+const SAVE_INTERVAL_MS = 2_000;
+/** Longest a `/compact` may take before it is given up. */
+const COMPACT_TIMEOUT_MS = 3 * 60_000;
+/** Longest text kept with a turn as its attachment. */
+const MAX_ATTACHMENT_CHARS = 400_000;
+/** How many of the newest closed chats `recall` and the History search read. */
+const HISTORY_READ_LIMIT = 200;
+const MAX_CHAT_TITLE = 120;
+
+/** `history` with the images of earlier turns replaced by a note, for a model that cannot see them: one screenshot used to make every later message to a text-only model fail. */
+function withoutOldImages(history: ChatMessage[], canSee: boolean): ChatMessage[] {
+	return canSee ? history : history.map((m, i) => m.images?.length && i < history.length - 1
+		? { ...m, images: undefined, content: `${m.content}\n\n[${m.images.length === 1 ? 'An image was' : `${m.images.length} images were`} attached here. This model cannot view images.]`.trim() }
+		: m);
+}
+
+/**
+ * What `RemoteService` adds to a connection status: whether a phone can reach a relay hosted on
+ * this computer (`tunnel`), whether its address changes at the next start, and why it is not working.
+ */
+interface RemoteStatusDetail {
+	readonly tunnel?: 'starting' | 'up' | 'down';
+	readonly temporaryAddress?: boolean;
+	readonly reason?: string;
+}
+
 /** A function that posts to the webview with a session id pre-bound. */
 type SessionPost = (message: Record<string, unknown> & { type: string }) => void;
 
 const CHAT_MODE_VALUES: readonly string[] = ['ask', 'plan', 'edit', 'agent'];
+
+/** What a chat says when its worktree folder no longer exists. No path in it: this goes to every client, a paired phone included. */
+function worktreeGone(branch: string): string {
+	return `This chat's worktree folder is gone. What was committed there is on branch ${branch}. Start a new chat to go on.`;
+}
 
 /** A chat mode from a message field that crossed a transport boundary: anything else falls back. */
 function asChatMode(value: unknown, fallback: ChatMode = 'ask'): ChatMode {
@@ -432,6 +505,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	private readonly activeRequests = new Map<string, AbortController>();
 	/** Admits one queue drain per finished run — see {@link QueueDrainGate}. */
 	private readonly queueDrains = new QueueDrainGate();
+
+	/** When each chat's current run began, for "Worked for 2m 14s". */
+	private readonly runBegan = new Map<string, number>();
 	/**
 	 * Steering messages typed while an agent run is in flight, per chat tab.
 	 *
@@ -439,9 +515,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * message posted as one run ends arrives after the next has started — so delivering
 	 * the whole queue to whoever drains it next handed the user's correction to the wrong
 	 * task. An empty `runId` comes from a webview that predates the stamp and is accepted
-	 * by whichever run drains it, which is the old behaviour.
+	 * by whichever run drains it, which is the old behaviour. `origin` is the client that typed
+	 * it, for handing it back; another chat's agent has none.
 	 */
-	private readonly steerQueues = new Map<string, Array<{ runId: string; text: string }>>();
+	private readonly steerQueues = new Map<string, Array<{ runId: string; text: string; turnId?: string; origin?: string }>>();
 
 	/**
 	 * The runs that will actually drain {@link steerQueues}, by tab.
@@ -487,10 +564,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
 	/**
 	 * Per tab, the file changes of its recent runs, so `/undo` can take the latest back (see
-	 * {@link RunCheckpoint}). In memory only: after a reload the text needed to restore is gone,
-	 * and `/undo` says so rather than guessing.
+	 * {@link RunCheckpoint}). Read through {@link checkpointsOf}: a chat opened again brings its
+	 * list back from {@link undoStore}.
 	 */
 	private readonly checkpoints = new Map<string, RunRecord[]>();
+
+	/** Each chat's approval policy as its latest run reads it. */
+	private readonly liveApprovals = new Map<string, LiveApproval>();
+
+	/** Per chat, the private files the user let the agent read (see `ApprovalRequest.once`). */
+	private readonly allowedReads = new Map<string, Set<string>>();
+
+	/** Undos the Claude Code engine has not been told about: it keeps its own copy of the conversation. */
+	private readonly undoNotes = new Map<string, string>();
+
+	/** Keeps what `/undo` needs on disk, so it survives a restart. Created on first use. */
+	private undoStore?: UndoStore;
+
+	/** Chats whose undo list changed and is about to be written. */
+	private readonly undoTimers = new Map<string, NodeJS.Timeout>();
 
 	/** Per run, why some of what its commands changed cannot be undone, for the notice at its end. */
 	private readonly undoGaps = new Map<string, { readonly why: Set<string>; seen: boolean }>();
@@ -508,7 +600,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * `idleDisabled` (Phase 7c) is set only when the connection was auto-disconnected by
 	 * `stormcoder.remote.idleDisableHours`, so the status indicator can say why.
 	 */
-	private remoteStatus: { enabled: boolean; connected: boolean; idleDisabled?: boolean } = { enabled: false, connected: false };
+	private remoteStatus: { enabled: boolean; connected: boolean; idleDisabled?: boolean } & RemoteStatusDetail = { enabled: false, connected: false };
 
 	/**
 	 * Requests a fresh pairing code from `RemoteService`, when remote control is running.
@@ -597,10 +689,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * where they were lost. Returned, the tab sends them as an ordinary follow-up, which is
 	 * what already happens to anything else typed while a run was in flight.
 	 */
-	private bounceUndelivered(sessionId: string, runId: string, post: SessionPost): void {
+	private bounceUndelivered(sessionId: string, runId: string): void {
 		for (const entry of this.steerQueues.get(sessionId) ?? []) {
-			if (!entry.runId || entry.runId === runId) {
-				post({ type: 'steerRejected', text: entry.text });
+			// Without a turn id it came from another chat's agent: it is an ordinary turn of this
+			// chat already, and the next run reads it there.
+			if (entry.turnId && (!entry.runId || entry.runId === runId)) {
+				// The client sends it again as a follow-up, which makes it a turn of its own.
+				this.sessionStore.removeTurn(sessionId, entry.turnId);
+				// To whoever typed it: broadcast, every client would send it, and the desktop would send a
+				// phone's words without the phone's approval floor.
+				this.bus.postTo(entry.origin ?? WEBVIEW_SINK_ID, { type: 'steerRejected', sessionId, runId, text: entry.text, turnId: entry.turnId });
+				if (entry.origin && entry.origin !== WEBVIEW_SINK_ID) {
+					this.bus.postTo(WEBVIEW_SINK_ID, { type: 'turnRejected', sessionId, runId: '', turnId: entry.turnId, text: '', editTurnId: '', restore: false });
+				}
 			}
 		}
 	}
@@ -630,8 +731,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	private readonly editProposals = new Map<string, { target: EditTarget; content: string }>();
 	private readonly router: RoleRouter;
 	private readonly rules = new RulesProvider();
+	/** What the agent did in earlier messages of each chat, call by call; see {@link ToolReplay}. */
+	private readonly toolReplay = new ToolReplay();
 	private readonly skills: SkillRegistry;
 	private static readonly ACTIVE_SKILL_KEY = 'stormcoder.activeSkill';
+	/** Where builds up to 1.4.6 kept a second copy of History; read once, when its chats are moved to files. */
 	private static readonly HISTORY_KEY = 'stormcoder.chatHistory';
 	/**
 	 * Shared brevity directive appended to the chat modes so replies stay dense — this both
@@ -661,6 +765,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * real `Promise` sidesteps that without loosening either type to `any`/`unknown`.
 	 */
 	private readonly sessionMemento: SessionMemento;
+	/** The files the chats are kept in, one each. */
+	private readonly chatFiles: ChatFiles;
 	/**
 	 * The same id/timestamp scheme `SessionStore`'s own internal `REAL_DEPS` uses (see
 	 * `store.ts`), needed here only for `adoptLegacyState`'s one-shot migration: that function
@@ -683,6 +789,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	private readonly engineAnnounced = new Set<string>();
 	/** The MCP servers the harness failed to connect to, as last reported to each chat (so a repeat is not repeated). */
 	private readonly engineMcpNoted = new Map<string, string>();
+	/** The same for the servers Stormcoder connects to itself. */
+	private readonly mcpNoted = new Map<string, string>();
+	/** The settings panel has asked for the MCP list, so it is kept up to date from then on. */
+	private mcpWatched = false;
+	private mcpPosting?: ReturnType<typeof setTimeout>;
 	/** Why servers were left out of the last engine turn (consent refused, bad config), for the settings panel. */
 	private engineMcpIssues: string[] = [];
 	/** A review that found problems, to be put in front of the engine at the start of the chat's next turn. */
@@ -702,14 +813,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		this.skills = new SkillRegistry(context.extensionUri);
 		this.sessionOutput = vscode.window.createOutputChannel('Stormcoder: Sessions');
 		context.subscriptions.push(this.sessionOutput);
+		registry.setCatalogSource(id => this.modelCache.get(id));
 		this.engineHost = new EngineHost({ context, registry, catalog: id => this.modelCache.get(id), log: line => this.sessionOutput.appendLine(line) });
 		this.engineSessions = loadEngineSessions(context.workspaceState.get<unknown>(ENGINE_SESSIONS_KEY));
 		this.sessionMemento = {
 			get: (key, defaultValue) => context.workspaceState.get(key, defaultValue),
 			update: (key, value) => Promise.resolve(context.workspaceState.update(key, value)),
 		};
+		this.chatFiles = new ChatFiles(path.join((context.storageUri ?? context.globalStorageUri).fsPath, 'chats'), line => this.sessionOutput.appendLine(`[chats] ${line}`));
+		this.sessionStore.setHistoryLoader(id => this.chatFiles.readClosed(id));
 		this.bus.setChatOnlyTypes(CHAT_ONLY_MESSAGE_TYPES);
 		this.restoreSessionState();
+		// Servers connect in the background; the list in Settings follows them.
+		context.subscriptions.push(mcp.onDidChange(() => {
+			if (!this.mcpWatched || this.mcpPosting) {
+				return;
+			}
+			this.mcpPosting = setTimeout(() => {
+				this.mcpPosting = undefined;
+				this.post({ type: 'mcp', status: this.mcp.getStatus(), toolCount: this.mcp.tools().length });
+			}, 150);
+		}), { dispose: () => clearTimeout(this.mcpPosting) });
 		configureMemory({
 			userDir: vscode.Uri.joinPath(context.globalStorageUri, 'memory'),
 			searchChats: (words, limit) => this.searchChats(words, limit),
@@ -768,15 +892,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * {@link COMPACT_RULES_CHARS} and leaves the active skills out: on a budget that small a
 	 * skill (up to 16k characters) cannot fit whole, and half a skill is worse than none.
 	 */
-	private async basePrompts(sessionId?: string): Promise<{ full: string; compact: string }> {
+	private async basePrompts(sessionId?: string, budgetTokens?: number, tools = false): Promise<{ full: string; compact: string }> {
 		const env = this.environmentEnabled() ? (await buildEnvContext()).stable : '';
 		const userBase = this.registry.getSystemPrompt();
-		const rules = await this.rules.getRules();
+		const rules = await this.rules.getRules(rulesLimit(budgetTokens));
 		const memory = await this.memoryBlock(sessionId);
-		return {
-			full: await this.withSkills(appendMemory(appendRules(personaBase(env, userBase), rules), memory)),
-			compact: appendMemory(appendRules(personaBase(env, userBase, true), rules, COMPACT_RULES_CHARS), memory, COMPACT_MEMORY_CHARS),
-		};
+		const plain = { full: personaBase(env, userBase), compact: personaBase(env, userBase, true) };
+		const full = await this.withSkills(appendMemory(appendRules(plain.full, rules), memory), tools, budgetTokens);
+		const compact = appendMemory(appendRules(plain.compact, rules, COMPACT_RULES_CHARS), memory, COMPACT_MEMORY_CHARS);
+		if (sessionId) {
+			this.guidanceTokens.set(sessionId, {
+				full: estimateTokens(full) - estimateTokens(plain.full), compact: estimateTokens(compact) - estimateTokens(plain.compact),
+				// The mode's own instructions come on top; the full prompt is longer than this by far.
+				compactSystem: estimateTokens(compact) + 400,
+			});
+		}
+		return { full, compact };
 	}
 
 	/** Project memory as read when each chat session first needed it; see {@link memoryBlock}. */
@@ -831,7 +962,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				return;
 			}
 			await memory.appendJournal({
-				date: new Date().toISOString().slice(0, 10), goal, files, verified: workLog.verified(),
+				date: dayOf(new Date()), goal, files, verified: workLog.verified(),
 				...(workLog.verifyCommand() ? { verify: workLog.verifyCommand() } : {}),
 				...(workLog.verifyFailed() ? { verifyFailed: true } : {}),
 			});
@@ -878,7 +1009,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 					signal: controller.signal,
 					onToken: () => { /* nothing is shown while this runs */ },
 				}));
-				const today = new Date().toISOString().slice(0, 10);
+				const today = dayOf(new Date());
 				const proposals = parseProposals(result.text, await memory.facts(), goal, today);
 				if (!proposals.length) {
 					return;
@@ -898,7 +1029,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	private searchChats(words: string[], limit: number): string[] {
 		return searchTranscripts([
 			...this.sessionStore.getSessions().map(s => ({ title: s.title || 'Untitled chat', messages: s.messages })),
-			...this.sessionStore.getHistory().map(h => ({ title: h.title, when: new Date(h.savedAt).toISOString().slice(0, 10), messages: h.messages })),
+			...this.sessionStore.getHistory().slice(0, HISTORY_READ_LIMIT).map(h => ({
+				title: h.title, when: dayOf(new Date(h.savedAt)), messages: h.messages ?? this.chatFiles.readClosed(h.id)?.messages ?? [],
+			})),
 		], words, limit);
 	}
 
@@ -990,8 +1123,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	/** `base` followed by every active skill, within the combined skills budget. */
-	private async withSkills(prompt: string): Promise<string> {
-		let base = prompt;
+	private async withSkills(prompt: string, tools: boolean, budgetTokens?: number): Promise<string> {
+		const list = tools ? skillList(await this.runSkills(), this.activeSkillIds(), budgetTokens) : '';
+		let base = list ? `${prompt}\n\n${list}` : prompt;
 		// Skills go in the system prompt, which every request and every agent step carries,
 		// so their combined size is a per-step cost paid for the whole run. The per-skill cap
 		// bounded one skill; nothing bounded the set, and the bundled skills are large enough
@@ -1013,12 +1147,37 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				continue;
 			}
 			const instructions = skill.instructions.length > allowance
-				? `${skill.instructions.slice(0, allowance)}\n\n…[skill truncated to fit the prompt budget]`
+				? `${skill.instructions.slice(0, allowance)}\n\n…[skill truncated to fit the prompt budget${tools ? `; use_skill {id:"${skill.id}"} has all of it` : ''}]`
 				: skill.instructions;
 			remaining -= instructions.length;
 			base = `${base}\n\n## Active skill: ${skill.name}\n${instructions}`;
 		}
 		return base;
+	}
+
+	/** The skills a run with tools may open by itself: the offered ones, and those switched on, whose text the prompt may only carry in part. */
+	private async runSkills(): Promise<Skill[]> {
+		const all = await this.skills.list();
+		const active = this.activeSkillIds();
+		const offered = offeredSkills(all, vscode.workspace.isTrusted);
+		return all.filter(s => offered.includes(s) || active.includes(s.id));
+	}
+
+	/**
+	 * `/<skill id> text` as a message: the skill goes along as an attachment and the text stands as
+	 * the request. Undefined when the line names no skill.
+	 */
+	private async skillMessage(line: string): Promise<{ text: string; context: AttachedContext } | undefined> {
+		const typed = /^\/([\w.-]+)(?:\s+([\s\S]*))?$/.exec(line.trim());
+		const skill = typed && (await this.skills.list()).find(s => s.id.toLowerCase() === typed[1].toLowerCase() && s.instructions.trim() && (s.source !== 'file' || vscode.workspace.isTrusted));
+		if (!typed || !skill) {
+			return undefined;
+		}
+		const rest = (typed[2] ?? '').trim();
+		return {
+			text: `Use the skill "${skill.name}"${rest ? `: ${rest}` : '.'}`,
+			context: { label: `Skill: ${skill.name}`, content: `The user asked for this skill to be followed.\n\n${skillText(skill)}`.replace(/\$ARGUMENTS/g, () => rest) },
+		};
 	}
 
 	/** Currently active skill ids, migrating the legacy single-string value to an array. */
@@ -1096,32 +1255,42 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		};
 	}
 
-	/**
-	 * Mirrors {@link sessionStore}'s archive to `HISTORY_KEY` and pushes it to the webview.
-	 * `SessionStore.getHistory()` is what actually changes on `closeSession`/`clearSession`/
-	 * `restoreSession` now that archiving happens host-side — `postHistory()` alone only
-	 * re-reads the persisted copy, it never re-derives it from the store, so without this the
-	 * History panel would silently stop reflecting tabs closed or cleared after this phase.
-	 */
-	private async persistAndPostHistory(): Promise<void> {
-		const history: HistoryEntry[] = this.sessionStore.getHistory().map(h => ({
-			id: h.id,
-			title: h.title,
-			// Every field kept: this used to be a hand-picked list that dropped `kind` — so after a
-			// reload a restored chat's notices became real turns sent to the model — and
-			// `fromEditor`, which keeps selected editor code off paired phones.
-			messages: h.messages.map(m => ({ ...m })),
-			savedAt: h.savedAt,
-		}));
-		await this.context.workspaceState.update(ChatViewProvider.HISTORY_KEY, history);
-		this.postHistory();
+	/** Pushes the list History shows. Only the list: a conversation is read when it is reopened. */
+	private postHistory(): void {
+		this.post({
+			type: 'history',
+			history: this.sessionStore.getHistory().map(h => ({
+				id: h.id, title: h.title, savedAt: h.savedAt, pinned: h.pinned === true,
+				count: h.count ?? (h.messages ?? []).filter(m => !m.kind && m.content).length,
+			})),
+		});
 	}
 
-	/** Pushes the archived conversations persisted in workspace state to the webview. */
-	private postHistory(): void {
-		const history = this.context.workspaceState.get<HistoryEntry[]>(ChatViewProvider.HISTORY_KEY) ?? [];
-		this.post({ type: 'history', history });
+	/** Answers the History panel's search box: which closed chats mention `query`, each with the words around it. */
+	private async searchHistory(query: string, origin: string): Promise<void> {
+		const wanted = query.trim().toLowerCase();
+		const found: { id: string; snippet: string }[] = [];
+		this.historySearch = wanted;
+		for (const [i, h] of this.sessionStore.getHistory().slice(0, HISTORY_READ_LIMIT).entries()) {
+			if (!wanted || this.historySearch !== wanted) {
+				break; // nothing asked, or something else was typed meanwhile
+			}
+			for (const m of h.messages ?? this.chatFiles.readClosed(h.id)?.messages ?? []) {
+				const at = m.kind ? -1 : m.content.toLowerCase().indexOf(wanted);
+				if (at >= 0) {
+					found.push({ id: h.id, snippet: m.content.slice(Math.max(0, at - 40), at + wanted.length + 80).replace(/\s+/g, ' ').trim() });
+					break;
+				}
+			}
+			if (i % 20 === 19) {
+				await new Promise(resolve => setImmediate(resolve)); // a run may be streaming
+			}
+		}
+		this.bus.postTo(origin, { type: 'historyResults', query, results: found });
 	}
+
+	/** What the History panel last searched for; an older search stops when it changes. */
+	private historySearch = '';
 
 	/** {@link SessionState} minus its transcript — see the type's own doc for why. */
 	private toSessionSummary(session: SessionState): SessionSummary {
@@ -1137,10 +1306,31 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			steerable: session.steerable,
 			compactSummary: session.compactSummary,
 			compactedUpTo: session.compactedUpTo,
+			compactedBefore: this.sessionStore.compactedBefore(session.id),
 			mode: session.mode,
 			provider: session.provider,
 			model: session.model,
+			effort: session.effort,
+			contextUsage: this.contextUse.get(session.id),
 			worktree: session.worktree,
+			// Set only while Stop holds the queue back: see `pauseQueue`.
+			...(this.queueDrains.isPaused(session.id) ? { queuePaused: true } : {}),
+		};
+	}
+
+	/** The `sessions` message. The reply in progress goes to the desktop window alone: a phone keeps its own copy of it. */
+	private sessionList(local: boolean): { sessions: SessionSummary[]; activeSessionId: string } {
+		return {
+			sessions: this.sessionStore.getSessions().map(s => {
+				if (!local) {
+					return { ...this.toSessionSummary(s), pending: null };
+				}
+				// After a restart the run is known only from the transcript it left.
+				const runId = s.runId ?? s.messages.findLast(m => m.runId)?.runId;
+				const last = s.streaming ? undefined : this.checkpointsOf(s.id).find(c => c.runId === runId && !c.checkpoint.isEmpty);
+				return { ...this.toSessionSummary(s), ...(last ? { undo: { runId: last.runId, files: last.checkpoint.describe() } } : {}) };
+			}),
+			activeSessionId: this.sessionStore.getActiveId(),
 		};
 	}
 
@@ -1149,11 +1339,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * client can render its tab strip without paying for every session's full history.
 	 */
 	private postSessions(): void {
-		this.post({
-			type: 'sessions',
-			sessions: this.sessionStore.getSessions().map(s => this.toSessionSummary(s)),
-			activeSessionId: this.sessionStore.getActiveId(),
-		});
+		this.bus.postTo(WEBVIEW_SINK_ID, { type: 'sessions', ...this.sessionList(true) });
+		this.bus.postExcept(WEBVIEW_SINK_ID, { type: 'sessions', ...this.sessionList(false) });
 	}
 
 	/**
@@ -1173,8 +1360,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * if one is ever genuinely wanted; nothing currently does.
 	 */
 	private postTranscript(sessionId: string, options?: { tailTurns?: number; tailBytes?: number }): void {
-		const window = this.sessionStore.windowedMessages(sessionId, options ?? { tailTurns: Infinity, tailBytes: Infinity });
-		this.post({ type: 'transcript', sessionId, ...window });
+		const wanted = options ?? { tailTurns: Infinity, tailBytes: Infinity };
+		// Only the desktop window builds tool cards from the transcript; see `SessionStore.shownMessages`.
+		this.bus.postTo(WEBVIEW_SINK_ID, { type: 'transcript', sessionId, ...this.sessionStore.windowedMessages(sessionId, { ...wanted, events: true }), pending: this.sessionStore.getSession(sessionId)?.pending ?? null });
+		this.bus.postExcept(WEBVIEW_SINK_ID, { type: 'transcript', sessionId, ...this.sessionStore.windowedMessages(sessionId, wanted) });
 	}
 
 	/** Pushes the slash-command catalog the composer's autocomplete menu filters and shows. */
@@ -1196,8 +1385,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * meaningful only to whichever sink asked.
 	 */
 	private postRemote(sinkId?: string, pairing?: PairingHandlerResult, devices?: DeviceInfo[], error?: string): void {
-		const { enabled, connected, idleDisabled } = this.remoteStatus;
-		const idle = idleDisabled ? { idleDisabled } : {};
+		const { enabled, connected, idleDisabled, ...detail } = this.remoteStatus;
+		const idle = { ...(idleDisabled ? { idleDisabled } : {}), ...detail };
 		if (sinkId) {
 			// Answers one sink only — see this method's own doc for why pairing/devices/error
 			// never broadcast. Written as a literal `bus.postTo(sinkId, { type: 'remote', ...`
@@ -1242,6 +1431,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			(m: WebviewToHost) => this.dispatchMessage(m, WEBVIEW_SINK_ID));
 
 		const sub = vscode.workspace.onDidChangeConfiguration(e => {
+			if (e.affectsConfiguration('stormcoder.guardrails.approval')) {
+				// However it was changed: stricter reaches the runs going on, looser waits for the next one.
+				const policy = parseApprovalPolicy(vscode.workspace.getConfiguration('stormcoder').get<string>('guardrails.approval'));
+				this.liveApprovals.forEach(live => live.change(policy, false));
+			}
 			if (e.affectsConfiguration('stormcoder')) {
 				void this.postConfig();
 			}
@@ -1378,6 +1572,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				if (!this.promptRegistry.cancel(id, new DOMException('Aborted', 'AbortError'))) {
 					return;
 				}
+				this.recordPrompt(sessionId, runId, id, message, 'Cancelled: the run was stopped.');
 				this.bus.post({ type: 'promptCancel', id, sessionId, runId });
 			};
 			id = this.promptRegistry.register(
@@ -1404,7 +1599,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		if (!id) {
 			return;
 		}
+		if (origin !== WEBVIEW_SINK_ID && message.response && typeof message.response === 'object') {
+			// Only the desktop may allow a command for good; from anywhere else it is a plain yes.
+			delete message.response.project;
+		}
+		const prompt = this.promptRegistry.get(id);
 		if (this.promptRegistry.resolve(id, message.response ?? {})) {
+			if (prompt) {
+				const { approved, always, project, answer } = (message.response ?? {}) as { approved?: unknown; always?: unknown; project?: unknown; answer?: unknown };
+				this.recordPrompt(prompt.sessionId, prompt.runId, id, prompt.request, prompt.request.type === 'askRequest'
+					? (typeof answer === 'string' && answer ? answer : 'Not answered')
+					: approved !== true ? 'Denied' : project === true && prompt.request.saveable === true ? 'Allowed (always in this project)' : always === true ? 'Allowed (and for the rest of this run)' : 'Allowed');
+			}
 			// Every sink the card was shown on — not just `origin` — needs to hear about this:
 			// `promptUser` broadcasts the request to every chat-capable sink when it's raised, so
 			// more than one device can be looking at the same card (the desktop and a remote
@@ -1420,6 +1626,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		// `cancel(id, reason)` is a safe no-op for an id it isn't tracking (or already
 		// retired), so it costs nothing to always notify the sink that lost the race.
 		this.bus.postTo(origin, { type: 'promptCancel', id, reason: 'answered' });
+	}
+
+	/** Keeps how a question or approval was settled in the transcript, in the words its card shows. */
+	private recordPrompt(sessionId: string, runId: string, id: string, request: Record<string, unknown>, summary: string): void {
+		const text = (value: unknown): string => typeof value === 'string' ? value : '';
+		this.sessionStore.appendEvent(sessionId, runId, {
+			type: 'prompt', id, summary: summary.slice(0, 500),
+			subject: text(request.type === 'askRequest' ? request.question : request.title).slice(0, 500),
+			detail: (text(request.detail).split('\n').find(line => line.trim()) ?? '').trim().slice(0, 300),
+		});
+		this.saveSoon(sessionId);
 	}
 
 	/**
@@ -1498,24 +1715,108 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		}
 	}
 
+	/**
+	 * The diff of each file a run just wrote, by run and path, until the `toolEnd` of the call
+	 * that wrote it carries it to the transcript (see {@link takeWriteDiff}).
+	 */
+	private readonly writeDiffs = new Map<string, { diff: string; added: number; removed: number }>();
+
+	/**
+	 * What an edit call changed, for its row in the transcript; nothing for any other call. By
+	 * path, since a write is recorded without its call's id: two edits of one file never run at
+	 * the same time.
+	 */
+	private takeWriteDiff(runId: string, call: { args?: unknown }, isError: boolean): { diff?: string; added?: number; removed?: number } {
+		const args = (call.args ?? {}) as { path?: unknown; file_path?: unknown; notebook_path?: unknown };
+		const raw = args.path ?? args.file_path ?? args.notebook_path;
+		if (isError || typeof raw !== 'string') {
+			return {};
+		}
+		const key = `${runId}\n${resolveWorkspacePath(raw)?.display ?? raw}`;
+		const found = this.writeDiffs.get(key);
+		this.writeDiffs.delete(key);
+		return found ?? {};
+	}
+
 	/** Records a file write a run made, for `/undo`. Called by the run's {@link SessionApprover}. */
 	recordRunWrite(sessionId: string, runId: string, write: FileWrite): void {
-		this.recentWrites.push({ sessionId, file: write.uri.fsPath, at: Date.now() });
-		this.recentWrites.splice(0, Math.max(0, this.recentWrites.length - 500));
+		const diff = renderDiff(write.before ?? '', write.after);
+		this.writeDiffs.set(`${runId}\n${write.path}`, {
+			// A new file has no old side, so not even the empty line an empty text counts as.
+			diff: write.before ? diff : diff.replace('\n-\n', '\n'),
+			...lineStat(write.before ?? '', write.after),
+		});
+		if (this.writeDiffs.size > 50) {
+			this.writeDiffs.delete(this.writeDiffs.keys().next().value as string);
+		}
+		this.noteWrite(sessionId, write.uri);
 		this.runRecord(sessionId, runId).checkpoint.record(write);
 	}
 
-	/** The undo record of one run, created the first time the run changes something. */
+	/** Remembers that a chat changed a file itself, so that a command another chat has running is not taken for the cause. */
+	private noteWrite(sessionId: string, uri: vscode.Uri): void {
+		this.recentWrites.push({ sessionId, file: realFile(behindLink(uri).fsPath), at: Date.now() });
+		this.recentWrites.splice(0, Math.max(0, this.recentWrites.length - 500));
+	}
+
+	/** Whether another chat changed `uri` itself since `since`. */
+	private changedByOther(sessionId: string, uri: vscode.Uri, since: number): boolean {
+		const theirs = this.recentWrites.filter(w => w.sessionId !== sessionId && w.at >= since);
+		const file = theirs.length ? realFile(uri.fsPath) : '';
+		return theirs.some(w => w.file === file);
+	}
+
+	/** The undo record of one run, created the first time the run changes something. Asked for only to add to it, so it is saved soon after. */
 	private runRecord(sessionId: string, runId: string): RunRecord {
-		const list = this.checkpoints.get(sessionId) ?? [];
+		const list = this.checkpointsOf(sessionId);
 		let entry = list.find(c => c.runId === runId);
 		if (!entry) {
-			entry = { runId, checkpoint: new RunCheckpoint() };
+			entry = { runId, at: 0, checkpoint: new RunCheckpoint() };
 			list.push(entry);
 			list.splice(0, Math.max(0, list.length - MAX_CHECKPOINTS_PER_SESSION));
-			this.checkpoints.set(sessionId, list);
+		}
+		entry.at = Date.now();
+		if (!this.undoTimers.has(sessionId)) {
+			this.undoTimers.set(sessionId, setTimeout(() => this.saveUndo(sessionId), UNDO_SAVE_DELAY_MS));
 		}
 		return entry;
+	}
+
+	/** A chat's undo list, brought back from disk the first time it is asked for. */
+	private checkpointsOf(sessionId: string): RunRecord[] {
+		let list = this.checkpoints.get(sessionId);
+		if (!list) {
+			list = this.undoFiles().load(sessionId);
+			this.checkpoints.set(sessionId, list);
+		}
+		return list;
+	}
+
+	/** Writes a chat's undo list now. Best effort; see {@link UndoStore.save}. */
+	private saveUndo(sessionId: string): void {
+		clearTimeout(this.undoTimers.get(sessionId));
+		this.undoTimers.delete(sessionId);
+		this.undoFiles().save(sessionId, this.checkpoints.get(sessionId) ?? [], sensitiveTest(loadGuardrails().protectedPaths));
+	}
+
+	/** Lets go of a chat's undo list in memory; `forget` removes it from disk too. */
+	private dropCheckpoints(sessionId: string, forget: boolean): void {
+		if (this.undoTimers.has(sessionId)) {
+			this.saveUndo(sessionId);
+		}
+		this.checkpoints.delete(sessionId);
+		if (forget) {
+			this.undoFiles().remove(sessionId);
+		}
+	}
+
+	private undoFiles(): UndoStore {
+		if (!this.undoStore) {
+			const store = new UndoStore(path.join(this.context.globalStorageUri.fsPath, 'undo-runs'), this.context.storageUri?.fsPath ?? '', line => this.sessionOutput.appendLine(`[undo] ${line}`));
+			this.undoStore = store;
+			setTimeout(() => store.prune(), UNDO_PRUNE_DELAY_MS).unref();
+		}
+		return this.undoStore;
 	}
 
 	/**
@@ -1525,23 +1826,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * tools only, and its notice says so.
 	 */
 	async watchRunCommand(sessionId: string, runId: string, root: vscode.Uri): Promise<(() => Promise<string | undefined>) | undefined> {
+		const own = await this.watchRunStep(sessionId, runId);
+		const plain = async () => { await own?.(); return undefined; };
 		if (vscode.workspace.getConfiguration('stormcoder').get<boolean>('agent.undoCommands') === false || root.scheme !== 'file') {
-			return undefined;
+			return plain;
 		}
 		const tracker = this.tracker();
 		const watch = await tracker.start(root.fsPath, sessionId);
 		if (!watch) {
 			this.noteUndoGap(runId, 'the folder could not be watched');
-			return undefined;
+			return plain;
 		}
 		return async () => {
 			const found = await tracker.finish(watch);
-			const mine = found.changes.filter(c => {
-				const file = vscode.Uri.joinPath(root, c.path).fsPath;
-				return !this.recentWrites.some(w => w.sessionId !== sessionId && w.file === file && w.at >= watch.startedAt);
-			});
+			const mine = found.changes.filter(c => !this.changedByOther(sessionId, vscode.Uri.joinPath(root, c.path), watch.startedAt));
 			for (const c of mine) {
 				this.runRecord(sessionId, runId).checkpoint.recordCommand({ uri: vscode.Uri.joinPath(root, c.path), path: c.path, before: c.before, after: c.after, mode: c.mode });
+			}
+			if (!found.unsure) {
+				// The run's own files the look above leaves out: ignored ones, or all when too many changed.
+				await own?.();
 			}
 			if (found.untracked) {
 				this.noteUndoGap(runId, found.note ?? 'some files could not be kept', true);
@@ -1550,6 +1854,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				this.noteUndoGap(runId, 'folders that are git repositories of their own are not covered');
 			}
 			return mine.length ? `[files this command changed: ${mine.slice(0, 12).map(c => c.after === undefined ? `${c.path} (deleted)` : c.path).join(', ')}${mine.length > 12 ? `, and ${mine.length - 12} more` : ''}]` : undefined;
+		};
+	}
+
+	/**
+	 * Notes which files the run changed are still as it left them, just before a step that may change
+	 * them without saying so: a hook that formats what was written, or a command in a folder that
+	 * cannot be watched as a whole. The function returned puts such changes down to the run, so Undo
+	 * does not take them for the user's own later work.
+	 */
+	async watchRunStep(sessionId: string, runId: string): Promise<(() => Promise<void>) | undefined> {
+		const checkpoint = this.checkpointsOf(sessionId).find(c => c.runId === runId)?.checkpoint;
+		if (!checkpoint || checkpoint.isEmpty) {
+			return undefined;
+		}
+		const startedAt = Date.now();
+		const untouched = await checkpoint.untouched();
+		return async () => {
+			if (await checkpoint.absorb(untouched, uri => this.changedByOther(sessionId, uri, startedAt))) {
+				this.runRecord(sessionId, runId);
+			}
 		};
 	}
 
@@ -1579,17 +1903,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 * but the files the earlier runs changed are still changed, and `/undo` must still reach them.
 	 */
 	private carryCheckpoints(oldId: string, newId: string): void {
-		const list = this.checkpoints.get(oldId);
-		if (list) {
-			this.checkpoints.delete(oldId);
-			this.checkpoints.set(newId, list);
-		}
+		const list = this.checkpointsOf(oldId);
+		this.dropCheckpoints(oldId, true);
+		this.checkpoints.set(newId, list);
+		this.saveUndo(newId);
 		renameCommandOwner(oldId, newId);
 	}
 
 	/** Names the files a finished run changed and how to take them back. Silent when it changed none. */
 	private announceCheckpoint(sessionId: string, runId: string, post: SessionPost, commandsTracked = true): void {
-		const entry = this.checkpoints.get(sessionId)?.find(c => c.runId === runId);
+		const entry = this.checkpointsOf(sessionId).find(c => c.runId === runId);
 		const gap = this.undoGaps.get(runId);
 		const gaps = [...gap?.why ?? []];
 		this.undoGaps.delete(runId);
@@ -1611,7 +1934,62 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		// Draws the Undo button. `checkpointRunId`, not `runId`: clients drop a message whose
 		// `runId` belongs to a superseded run, and the "undone" reply below can arrive after
 		// a newer run in the tab has started.
-		post({ type: 'checkpoint', checkpointRunId: runId, files });
+		post({ type: 'checkpoint', checkpointRunId: runId, files, stats: entry.checkpoint.stats() });
+	}
+
+	/**
+	 * A path from an answer or a tool row as an existing file of the chat's own folder, or
+	 * undefined. The same resolution and workspace check the agent's file tools go through, so a
+	 * model cannot get anything outside the project opened by writing its path.
+	 */
+	private async projectFile(raw: string): Promise<{ uri: vscode.Uri; display: string } | undefined> {
+		const target = raw.length <= 1024 ? resolveWorkspacePath(raw) : undefined;
+		if (!target || !checkPath(target.root, target.relative, false, loadGuardrails()).ok) {
+			return undefined;
+		}
+		try {
+			// The real path too: a link inside the project can point out of it.
+			const [real, root] = await Promise.all([fs.promises.realpath(target.uri.fsPath), fs.promises.realpath(target.root.fsPath)]);
+			const inside = path.relative(root, real);
+			if (inside.startsWith('..') || path.isAbsolute(inside) || !(await fs.promises.stat(real)).isFile()) {
+				return undefined;
+			}
+			return { uri: target.uri, display: target.display };
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** Runs `task` in the folder a chat works in (its worktree, if it has one); not at all when that is gone. */
+	private async inChatFolder(sessionId: string | undefined, task: () => Promise<void>): Promise<void> {
+		const worktree = sessionId ? this.sessionStore.getSession(sessionId)?.worktree : undefined;
+		if (!worktree || fs.existsSync(worktree.path)) {
+			await this.inSessionFolder(sessionId, undefined, task);
+		}
+	}
+
+	/** Says which of the file names in an answer are files of the project, so those become links. */
+	private async handleFileRefs(message: WebviewToHost, origin: string): Promise<void> {
+		const asked = Array.isArray(message.paths) ? message.paths.filter(p => typeof p === 'string').slice(0, 200) : [];
+		await this.inChatFolder(message.sessionId, async () => {
+			const found = await Promise.all(asked.map(async raw => ({ path: raw, file: (await this.projectFile(raw))?.display })));
+			this.bus.postTo(origin, { type: 'fileRefs', sessionId: message.sessionId, files: found.filter(f => f.file) });
+		});
+	}
+
+	/** Opens a project file in the user's editor at a line, or shows it in its folder. */
+	private async handleOpenFile(message: WebviewToHost): Promise<void> {
+		await this.inChatFolder(message.sessionId, async () => {
+			const file = await this.projectFile(typeof message.path === 'string' ? message.path : '');
+			if (!file) {
+				void vscode.window.showWarningMessage('That file is not in the project any more.');
+				return;
+			}
+			const line = Number.isInteger(message.line) && (message.line as number) > 0 ? message.line : undefined;
+			if (!await vscode.env.openFile(file.uri, { line, reveal: message.where === 'folder' })) {
+				void vscode.window.showWarningMessage(`${file.display} could not be opened from here.`);
+			}
+		});
 	}
 
 	/**
@@ -1627,29 +2005,36 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	private async restoreLastRun(sessionId: string, origin: string, runId?: string): Promise<void> {
-		const reply = (message: string) => this.bus.postTo(origin, { type: 'info', sessionId, message });
+		const reply = (message: string) => this.tell(origin, sessionId, message);
 		if (this.activeRequests.has(sessionId)) {
 			reply('Undo: stop the running request first — it may still be changing files.');
 			return;
 		}
-		const list = this.checkpoints.get(sessionId) ?? [];
+		const list = this.checkpointsOf(sessionId);
 		const latest = [...list].reverse().find(c => !c.checkpoint.isEmpty);
 		const index = runId ? list.findIndex(c => c.runId === runId) : latest ? list.indexOf(latest) : -1;
 		// Not spliced out up front: an entry whose restore threw, or left files behind, must stay
 		// so the user can try again instead of losing the only way back.
 		const entry = index >= 0 ? list[index] : undefined;
 		if (!entry) {
-			reply('Undo: no file changes from this tab\'s runs are left to undo (they are kept in memory only, so a reload clears them).');
+			reply('Undo: no file changes from this tab\'s runs are left to undo (they are kept for 30 days).');
 			return;
 		}
 		let report: Awaited<ReturnType<RunCheckpoint['restore']>>;
 		try {
-			report = await entry.checkpoint.restore();
+			report = await entry.checkpoint.restore(undefined, uri => this.noteWrite(sessionId, uri));
 		} catch (err) {
 			reply(`Undo failed: ${err instanceof Error ? err.message : String(err)}. The changes are still available to undo.`);
 			return;
 		}
 		reply(describeRestore(report));
+		const told = undoneForModel(report);
+		if (told) {
+			// Otherwise the next run builds on code that is no longer there.
+			this.sessionStore.noteForModel(sessionId, told);
+			this.undoNotes.set(sessionId, told);
+			this.saveSoon(sessionId);
+		}
 		const remaining = [...report.skipped, ...report.failed];
 		if (remaining.length === 0) {
 			const at = list.indexOf(entry);
@@ -1657,8 +2042,64 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				list.splice(at, 1);
 			}
 		}
+		this.saveUndo(sessionId);
+		if (remaining.length === 0) {
+			this.sessionStore.markUndone(sessionId, entry.runId);
+			this.toolReplay.undone(sessionId, entry.runId);
+			this.saveSoon(sessionId);
+		}
 		// Every connected client's Undo button for that run goes away, or lists what is left.
 		this.post({ type: 'checkpoint', sessionId, checkpointRunId: entry.runId, files: remaining });
+	}
+
+	/**
+	 * Holds the queues of chats whose run is being stopped, and tells every client before the run
+	 * ends: each of them would otherwise answer its `done` by sending the next queued message.
+	 */
+	private pauseQueue(sessionIds: string[]): void {
+		const running = sessionIds.filter(id => this.activeRequests.has(id));
+		if (running.length) {
+			running.forEach(id => this.queueDrains.pause(id));
+			this.postSessions();
+		}
+	}
+
+	/** The commands the user allowed for good in this project. Kept in the app's data for it, never in the project. */
+	private savedCommands(): SavedCommand[] {
+		const saved = this.context.workspaceState.get<unknown>(SAVED_COMMANDS_KEY);
+		return (Array.isArray(saved) ? saved as SavedCommand[] : []).filter(c => c && typeof c.command === 'string' && typeof c.dir === 'string');
+	}
+
+	/**
+	 * Whether a command may be saved, or run because it was: only in a run started at the desktop, and
+	 * only under Default. Always Ask means every command, and a phone's run asks about each one.
+	 */
+	mayUseSavedCommands(sessionId: string, runId: string): boolean {
+		const origin = this.runOriginLocal.get(sessionId);
+		return origin?.runId === runId && origin.local && this.liveApprovals.get(sessionId)?.current === 'auto-edits';
+	}
+
+	isSavedCommand(command: string, dir: string): boolean {
+		return this.savedCommands().some(c => c.command === command && c.dir === dir);
+	}
+
+	async saveCommand(command: string, dir: string): Promise<void> {
+		if (!this.isSavedCommand(command, dir)) {
+			await this.context.workspaceState.update(SAVED_COMMANDS_KEY, [...this.savedCommands(), { command, dir }].slice(-MAX_SAVED_COMMANDS));
+			this.bus.postTo(SETTINGS_SINK_ID, { type: 'savedCommands', commands: this.savedCommands() });
+		}
+	}
+
+	/** The private files a chat may read without being asked again. */
+	allowedReadsOf(sessionId: string): Set<string> {
+		const found = this.allowedReads.get(sessionId) ?? new Set<string>();
+		this.allowedReads.set(sessionId, found);
+		return found;
+	}
+
+	/** How often the run's policy was tightened (see {@link LiveApproval.tightened}). */
+	tightenedCount(sessionId: string): number {
+		return this.liveApprovals.get(sessionId)?.tightened ?? 0;
 	}
 
 	/** Builds the per-run channel the agent uses to reach the user. */
@@ -1667,16 +2108,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	}
 
 	/**
-	 * Resolves the {@link Guardrails} a run actually executes under, applying the remote
-	 * approval floor exactly once per run (see "Phase 7a" — `applyApprovalFloor`'s doc for why
-	 * this must not be re-derived per tool call). `origin` classifies as `'local'` only for
+	 * Resolves the {@link Guardrails} a run actually executes under, with the remote approval
+	 * floor applied (see {@link LiveApproval} for how a change of policy reaches a run in flight). `origin` classifies as `'local'` only for
 	 * the desktop webview sink itself; every other sink — a remote client today, and the
 	 * Settings tab in principle, though it never sends `send` (`wantsChat: false`, no
 	 * composer) so this never actually applies to it — is treated as `'remote'`. A fixed
 	 * check against {@link WEBVIEW_SINK_ID} is simplest and correct here, not a special case
 	 * to avoid: anything that isn't the one trusted local sink gets the floor.
 	 */
-	private guardrailsForRun(origin: string): Guardrails {
+	private guardrailsForRun(origin: string, sessionId: string): Guardrails {
 		const g = loadGuardrails();
 		const runOrigin: RunOrigin = origin === WEBVIEW_SINK_ID ? 'local' : 'remote';
 		// Deliberately not `parseApprovalPolicy`: its fallback for an unset/unrecognized value
@@ -1688,11 +2128,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		// remote request with no interlock at all.
 		const rawFloor = vscode.workspace.getConfiguration('stormcoder').get<string>('remote.approvalFloor');
 		const floor: ApprovalPolicy = (APPROVAL_POLICIES as readonly string[]).includes(rawFloor ?? '') ? (rawFloor as ApprovalPolicy) : 'auto-edits';
-		const approval = applyApprovalFloor(g.approval, runOrigin, floor);
+		// Read per call through this: a stricter choice made while the run is going holds for it at once.
+		const live = new LiveApproval(g.approval, runOrigin, floor);
+		this.liveApprovals.set(sessionId, live);
+		const forRun: Guardrails = { ...g, get approval() { return live.current; } };
 		// A run started from a paired phone additionally cannot write the files that steer later
 		// sessions or start processes (skills, MCP config): under the default 'auto-edits' floor
 		// file edits are not asked about, so a prompt-injected remote run could plant them silently.
-		return runOrigin === 'remote' ? { ...g, approval, protectedRegex: [...(g.protectedRegex ?? []), REMOTE_PROTECTED_PATHS] } : { ...g, approval };
+		return Object.defineProperties({}, {
+			...Object.getOwnPropertyDescriptors(forRun),
+			...Object.getOwnPropertyDescriptors(runOrigin === 'remote' ? { protectedRegex: [...(g.protectedRegex ?? []), REMOTE_PROTECTED_PATHS] } : { readOnlyCommands: true }),
+		}) as Guardrails;
 	}
 
 	// --- Message handling -------------------------------------------------------
@@ -1725,9 +2171,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			// Only a message that starts a run can have left one tracked. Ending it for any other
 			// type let a malformed `steer` from a paired phone mark someone's live run as over while
 			// it kept running.
-			if (message.type === 'send' || message.type === 'slash') {
+			// Nor may it end one that is still registered: that run ends itself.
+			if ((message.type === 'send' || message.type === 'slash') && !this.activeRequests.has(message.sessionId || 'default')) {
 				// A no-op unless this session's run was actually tracked (see trackSessionSend).
-				this.sessionStore.endRun(message.sessionId || 'default');
+				this.sessionStore.endRun(message.sessionId || 'default', undefined, 'error');
 				post({ type: 'done' });
 			}
 		});
@@ -1758,8 +2205,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				{
 					const activeId = this.sessionStore.getActiveId();
 					const isLocal = origin === WEBVIEW_SINK_ID;
-					const window = this.sessionStore.windowedMessages(activeId, isLocal ? { tailTurns: Infinity, tailBytes: Infinity } : undefined);
-					this.bus.postTo(origin, { type: 'transcript', sessionId: activeId, ...window });
+					const window = this.sessionStore.windowedMessages(activeId, isLocal ? { tailTurns: Infinity, tailBytes: Infinity, events: true } : undefined);
+					this.bus.postTo(origin, { type: 'transcript', sessionId: activeId, ...window, ...(isLocal ? { pending: this.sessionStore.getActive().pending } : {}) });
 				}
 				this.postCommands();
 				this.postRemote();
@@ -1770,11 +2217,38 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				// so a deleted conversation came back with the next archive save.
 				if (message.historyId && this.sessionStore.deleteHistory(message.historyId)) {
 					this.forgetEngineChat(message.historyId);
-					await this.persistAndPostHistory();
+					this.dropCheckpoints(message.historyId, true);
+					this.chatFiles.forgetOld(message.historyId);
+					this.persistSessionState();
+					this.cleanPages();
+					this.postHistory();
 				}
 				break;
+			case 'renameHistory':
+			case 'pinHistory': {
+				const title = typeof message.title === 'string' ? message.title.replace(/\s+/g, ' ').trim().slice(0, MAX_CHAT_TITLE) : '';
+				const change = message.type === 'pinHistory' ? { pinned: message.pinned === true } : { title };
+				if (message.historyId && (message.type === 'pinHistory' || title) && this.sessionStore.updateHistory(message.historyId, change)) {
+					this.chatFiles.updateClosed(message.historyId, change);
+					this.persistSessionState();
+				}
+				this.postHistory();
+				break;
+			}
+			case 'searchHistory':
+				await this.searchHistory(typeof message.query === 'string' ? message.query.slice(0, 200) : '', origin);
+				break;
+			case 'setSessionModel': {
+				// The desktop's model picker belongs to the chat it is shown in.
+				const session = message.sessionId ? this.sessionStore.getSession(message.sessionId) : undefined;
+				if (session && message.provider && (message.provider === AUTO_PROVIDER || this.registry.getProvider(message.provider))) {
+					this.sessionStore.setSessionConfig(session.id, session.mode, message.provider, typeof message.model === 'string' ? message.model.slice(0, 200) : undefined);
+					this.persistSessionState(session.id);
+				}
+				break;
+			}
 			case 'send':
-				if (message.editIndex !== undefined) {
+				if (message.editTurnId !== undefined) {
 					await this.handleEditPrompt(message, origin);
 				} else {
 					await this.handleSend(message, origin);
@@ -1794,6 +2268,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				// running chat tab in one shot should not be reachable by omitting a field.
 				// `stopAll` below is the explicit, intentional way to get that blast radius.
 				if (message.sessionId) {
+					this.pauseQueue([message.sessionId]);
 					this.activeRequests.get(message.sessionId)?.abort();
 				} else {
 					this.sessionPost('default')({
@@ -1803,6 +2278,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				}
 				break;
 			case 'stopAll':
+				this.pauseQueue([...this.activeRequests.keys()]);
 				for (const controller of this.activeRequests.values()) {
 					controller.abort();
 				}
@@ -1841,21 +2317,32 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				if (release === 'cancel') {
 					break;
 				}
+				if (release === 'remove' && closing?.worktree) {
+					// The folder goes, so a chat reopened later must not be tied to it.
+					this.sessionStore.appendMessage(closing.id, { role: 'assistant', kind: 'info', content: `This chat's worktree was removed when the chat was closed. Its work is on branch ${closing.worktree.branch}.` });
+				}
+				const worktreePath = closing?.worktree?.path;
+				if (release === 'remove') {
+					this.sessionStore.setWorktree(message.sessionId, undefined);
+				}
 				const result = this.sessionStore.closeSession(message.sessionId);
 				// Not only `abortSessionId`: a run still assembling its prompt is not `streaming` yet,
 				// but its request is already registered and would otherwise outlive the closed tab.
 				// The run and its commands go first: a server still going in a worktree would keep its folder locked.
 				this.activeRequests.get(message.sessionId)?.abort();
 				void stopOwnerCommands(message.sessionId).then(() => {
-					if (release === 'remove' && closing?.worktree) {
-						this.removeSessionWorktree(closing.worktree.path);
+					if (release === 'remove' && worktreePath) {
+						this.removeSessionWorktree(worktreePath);
 					}
 				});
-				this.checkpoints.delete(message.sessionId);
+				// A chat reopened from History can still undo, unless its files went with the worktree.
+				this.dropCheckpoints(message.sessionId, release === 'remove');
+				this.allowedReads.delete(message.sessionId);
+				this.liveApprovals.delete(message.sessionId);
 				this.queueDrains.sessionClosed(message.sessionId);
 				this.forgetEngineNotes(message.sessionId);
 				this.persistSessionState();
-				void this.persistAndPostHistory();
+				this.postHistory();
 				this.postSessions();
 				if (result.activeChanged) {
 					this.postTranscript(this.sessionStore.getActiveId());
@@ -1874,7 +2361,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				this.carryCheckpoints(message.sessionId, result.newId);
 				this.activeRequests.get(message.sessionId)?.abort();
 				this.persistSessionState();
-				void this.persistAndPostHistory();
+				this.postHistory();
 				this.postSessions();
 				this.postTranscript(result.newId);
 				break;
@@ -1885,14 +2372,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				}
 				const restored = this.sessionStore.restoreSession(message.historyId, asChatMode(message.mode));
 				if (!restored) {
+					if (this.sessionStore.getHistory().some(h => h.id === message.historyId)) {
+						void vscode.window.showErrorMessage('That chat could not be opened: its file is in use by another program or damaged. Try again in a moment.');
+					}
 					break;
 				}
 				this.persistSessionState();
 				// The restored entry was spliced out of SessionStore's own history — reflect
 				// that removal in the panel, not just the new live tab.
-				void this.persistAndPostHistory();
+				this.postHistory();
 				this.postSessions();
 				this.postTranscript(restored.id);
+				// Said on opening, not only after the user has written a message it cannot take.
+				if (restored.worktree && !this.worktreeThere(restored.worktree.path)) {
+					this.bus.postTo(origin, { type: 'info', sessionId: restored.id, message: worktreeGone(restored.worktree.branch) });
+				}
 				break;
 			}
 			case 'setMode': {
@@ -1908,6 +2402,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				this.postSessions();
 				break;
 			}
+			case 'setEffort':
+				if (message.sessionId && (message.effort === 'auto' || isEffort(message.effort))) {
+					this.setEffort(message.sessionId, message.effort === 'auto' ? undefined : message.effort);
+				}
+				break;
 			case 'setQueue':
 				if (message.sessionId && Array.isArray(message.queue)) {
 					let queue = message.queue.filter((entry): entry is string => typeof entry === 'string');
@@ -1926,13 +2425,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 						});
 					}
 					this.sessionStore.setQueue(message.sessionId, queue);
+					if (!queue.length) {
+						this.queueDrains.resume(message.sessionId);
+					}
 					this.persistSessionState();
 					this.postSessions();
 				}
 				break;
 			case 'slash':
 				if (message.sessionId && typeof message.command === 'string') {
-					await this.handleSlashCommand(message.sessionId, message.runId, message.command, origin);
+					await this.handleSlashCommand({ ...message, sessionId: message.sessionId, command: message.command }, origin);
 				}
 				break;
 			case 'sync': {
@@ -1986,11 +2488,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			case 'saveKey':
 				if (message.provider && typeof message.key === 'string') {
 					if (message.key.trim()) {
-						await this.registry.addApiKey(message.provider, message.key.trim());
+						try {
+							await this.registry.addApiKey(message.provider, message.key.trim());
+						} catch (err) {
+							vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+							break;
+						}
 					} else {
 						await this.clearKeyWithEnvNotice(message.provider);
 					}
 					this.invalidateModelCache(message.provider);
+					if (message.key.trim()) { await this.useNewAccount(message.provider); }
 					await this.postConfig();
 				}
 				break;
@@ -1999,12 +2507,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				// and providers/resilience.ts. Empty strings/whitespace-only lines are dropped
 				// there, so a textarea with trailing blank lines round-trips cleanly.
 				if (message.provider && Array.isArray(message.keys)) {
-					await this.registry.setExtraApiKeys(message.provider, message.keys.filter((k): k is string => typeof k === 'string'));
+					try {
+						await this.registry.setExtraApiKeys(message.provider, message.keys.filter((k): k is string => typeof k === 'string'));
+					} catch (err) {
+						vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+						break;
+					}
 					await this.postConfig();
 				}
 				break;
 			case 'clearKey':
-				if (message.provider) {
+				if (message.provider && await this.confirmClearKeys(message.provider)) {
 					await this.clearKeyWithEnvNotice(message.provider);
 					this.invalidateModelCache(message.provider);
 					await this.postConfig();
@@ -2043,10 +2556,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				break;
 			case 'setApproval':
 				if (message.approval && APPROVAL_LEVELS.includes(message.approval)) {
+					const policy = parseApprovalPolicy(message.approval);
+					const atDesktop = origin === WEBVIEW_SINK_ID || origin === SETTINGS_SINK_ID;
+					this.liveApprovals.forEach(live => live.change(policy, atDesktop));
 					await vscode.workspace.getConfiguration('stormcoder').update(
 						'guardrails.approval', message.approval, vscode.ConfigurationTarget.Global);
 				}
 				break;
+			case 'savedCommands': {
+				// Desktop only (REMOTE_DENIED): the commands allowed for this project, and taking one off the list.
+				const { command, dir } = message.forget ?? {};
+				if (typeof command === 'string') {
+					await this.context.workspaceState.update(SAVED_COMMANDS_KEY, this.savedCommands().filter(c => c.command !== command || c.dir !== (dir ?? '')));
+				}
+				this.bus.postTo(origin, { type: 'savedCommands', commands: this.savedCommands() });
+				break;
+			}
 			case 'setEngine':
 				// Desktop-only (REMOTE_DENIED in src/remote/policy.ts): it can start a download and changes what runs the agent.
 				if ((message.engine === 'builtin' || message.engine === 'claude-code') && !this.engineInstalling) {
@@ -2108,6 +2633,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 					await this.registry.setBaseUrl(message.provider, message.text);
 					// A different endpoint can serve a different model catalog entirely.
 					this.invalidateModelCache(message.provider);
+					// The local/self-hosted server is set up by its address, not by a key.
+					if (message.provider === 'custom' && message.text.trim()) { await this.useNewAccount('custom'); }
 					await this.postConfig();
 				}
 				break;
@@ -2136,7 +2663,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				}
 				break;
 			case 'setMaxRunMinutes':
-				if (typeof message.maxRunMinutes === 'number' && Number.isFinite(message.maxRunMinutes) && message.maxRunMinutes > 0) {
+				if (typeof message.maxRunMinutes === 'number' && Number.isFinite(message.maxRunMinutes) && message.maxRunMinutes >= 0) {
 					await vscode.workspace.getConfiguration('stormcoder').update(
 						'agent.maxRunMinutes', Math.floor(message.maxRunMinutes), vscode.ConfigurationTarget.Global);
 				}
@@ -2146,6 +2673,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				// allows, are ever written: the message names a setting, so it is not trusted to.
 				const allowed: Record<string, readonly string[] | 'text'> = {
 					'notifications': ['off', 'attention', 'all'],
+					'agent.keepAwake': ['whileRunning', 'off'],
 					'chat.toolCalls': ['grouped', 'all', 'hideSuccessful'],
 					'voice.provider': ['off', 'openai', 'groq', 'custom'],
 					'voice.model': 'text',
@@ -2299,6 +2827,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			case 'mentionSearch':
 				await this.handleMentionSearch(message, origin);
 				break;
+			case 'fileRefs':
+				await this.handleFileRefs(message, origin);
+				break;
+			case 'openFile':
+				await this.handleOpenFile(message);
+				break;
 			case 'attachContext':
 				await this.handleAttachContext();
 				break;
@@ -2362,26 +2896,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 					// against the run that is actually in flight, so it also covers the gap
 					// between the tab sending and hearing back which shape the run took.
 					if (this.steerableRuns.get(message.sessionId) !== (message.runId ?? '')) {
-						// Spelled as a plain `post({ type: … })`: test-webview derives what the
-						// host can send from exactly that shape, and a call it cannot see is a
-						// message nothing checks the webview still handles.
-						const post = this.sessionPost(message.sessionId, message.runId);
-						post({ type: 'steerRejected', text: message.text.trim() });
+						// To the client that typed it alone: every other one would queue the text as its own,
+						// and the desktop would then run a phone's words without the phone's approval floor.
+						this.bus.postTo(origin, { type: 'steerRejected', sessionId: message.sessionId, runId: message.runId ?? '', text: message.text.trim(), turnId: message.turnId });
 						break;
 					}
 					// A remote client may only steer a run a remote client started: a local run
 					// executes without the remote approval floor, so injecting text into it
 					// would be a way around that floor.
 					if (origin !== WEBVIEW_SINK_ID && this.runOriginLocal.get(message.sessionId)?.local !== false) {
-						this.sessionPost(message.sessionId, message.runId)({ type: 'steerRejected', text: message.text.trim() });
+						this.bus.postTo(origin, { type: 'steerRejected', sessionId: message.sessionId, runId: message.runId ?? '', text: message.text.trim(), turnId: message.turnId });
 						break;
 					}
+					// A turn of the chat from here on: the run after this one has to know of it too.
+					const turn = this.sessionStore.appendMessage(message.sessionId, { role: 'user', content: message.text.trim(), steering: true, id: turnIdOf(message), runId: message.runId });
 					const queue = this.steerQueues.get(message.sessionId) ?? [];
-					queue.push({ runId: message.runId ?? '', text: message.text.trim() });
+					queue.push({ runId: message.runId ?? '', text: message.text.trim(), turnId: turn?.id, origin });
 					this.steerQueues.set(message.sessionId, queue);
+					this.saveSoon(message.sessionId);
 					// The steering client echoed it already; every other one should see the
 					// correction too, not an agent changing course for no visible reason.
-					this.bus.postExcept(origin, { type: 'userTurn', sessionId: message.sessionId, runId: message.runId ?? '', content: message.text.trim(), images: [] });
+					this.bus.postExcept(origin, { type: 'userTurn', sessionId: message.sessionId, runId: message.runId ?? '', turnId: turn?.id, steering: true, content: message.text.trim(), images: [] });
 				}
 				break;
 			case 'listMcp':
@@ -2525,7 +3060,61 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		} finally {
 			this.signingIn.delete(providerId);
 		}
+		await this.useNewAccount(providerId);
 		await this.postConfig();
+	}
+
+	/**
+	 * After a credential was added: when the chat is still set to a provider that has none, and the
+	 * user never chose that one, moves it to the provider just connected. Otherwise the next
+	 * message failed with "No API key" for a provider the user has nothing to do with.
+	 */
+	private async useNewAccount(providerId: string): Promise<void> {
+		if (!await this.registry.adoptAsDefault(providerId)) {
+			return;
+		}
+		this.post({ type: 'selectProvider', provider: providerId });
+		const label = this.registry.getProvider(providerId)?.info.label ?? providerId;
+		void vscode.window.showInformationMessage(`${label} is ready, and new messages go to it.`, 'Open chat').then(choice => {
+			if (choice === 'Open chat') { void vscode.commands.executeCommand('stormcoder.view.focus'); }
+		});
+	}
+
+	/** Records a chat's reasoning effort (undefined is the model's own default) and tells every client. */
+	private setEffort(sessionId: string, effort: ReasoningEffort | undefined): void {
+		if (this.sessionStore.setEffort(sessionId, effort)) {
+			this.persistSessionState();
+			this.postSessions();
+		}
+	}
+
+	/** `/effort`: shows the chat's level, or sets it when the current model takes that one. */
+	private effortCommand(sessionId: string, args: string): string {
+		const session = this.sessionStore.getSession(sessionId);
+		const providerId = session?.provider && session.provider !== AUTO_PROVIDER ? session.provider : this.registry.getDefaultProviderId();
+		const model = (session?.provider === providerId && session.model) || this.registry.getModel(providerId);
+		const levels = this.registry.effortLevels(providerId, model);
+		const names = ['Auto', ...levels.map(level => EFFORT_LABELS[level])].join(', ');
+		if (!levels.length) {
+			return `${model} has no reasoning effort setting; it always decides for itself.`;
+		}
+		if (!args) {
+			return `Reasoning effort in this chat: **${session?.effort ? EFFORT_LABELS[session.effort] : 'Auto (the model\'s default)'}**. ${model} takes: ${names}. Set it with \`/effort high\`.`;
+		}
+		const wanted = parseEffort(args);
+		if (!wanted || (wanted !== 'auto' && !levels.includes(wanted))) {
+			return `"${args.slice(0, 40)}" is not a level ${model} takes. Use one of: ${names}.`;
+		}
+		this.setEffort(sessionId, wanted === 'auto' ? undefined : wanted);
+		return `Reasoning effort for this chat: **${wanted === 'auto' ? 'Auto (the model\'s default)' : EFFORT_LABELS[wanted]}**.`;
+	}
+
+	/** Asks before every saved key and sign-in of a provider is removed: a key is never shown again, so it cannot be put back. */
+	private async confirmClearKeys(providerId: string): Promise<boolean> {
+		const label = this.registry.getProvider(providerId)?.info.label ?? providerId;
+		const answer = await vscode.window.showWarningMessage(`Remove every saved account for ${label}?`,
+			{ modal: true, detail: 'Its API keys and sign-ins are deleted from this computer. You would have to create or sign in to them again.' }, 'Remove all');
+		return answer === 'Remove all';
 	}
 
 	/**
@@ -2611,11 +3200,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			return;
 		}
 		try {
-			const models = await this.modelCache.load(providerId, true);
+			// Asked in a way that cannot fall back to a built-in list, which would pass a dead login.
+			const models = await this.registry.testConnection(providerId, new AbortController().signal);
+			this.modelCache.set(providerId, models);
 			const message = `${provider.info.label}: connection OK — ${models.length} model${models.length === 1 ? '' : 's'} available.`;
 			this.bus.postTo(origin, { type: 'info', message });
 			this.bus.postTo(origin, { type: 'testKeyResult', provider: providerId, ok: true, message: `Connected — ${models.length} model${models.length === 1 ? '' : 's'} available.` });
-			this.post({ type: 'models', provider: providerId, models });
+			this.postModels(providerId, models);
 		} catch (err) {
 			const detail = err instanceof Error ? err.message : String(err);
 			this.bus.postTo(origin, { type: 'info', message: `${provider.info.label}: ${detail}` });
@@ -2666,7 +3257,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	/** Answers the composer's `@` list: the best few files for what has been typed. Local window only. */
 	private async handleMentionSearch(message: WebviewToHost, origin: string): Promise<void> {
 		const reply = (items: string[], error?: string) => this.bus.postTo(origin, { type: 'mentionResults', mentionRequest: message.mentionRequest, items, error });
-		const folder = projectFolders()?.[0]?.uri.fsPath;
+		// A worktree chat mentions the files it works on, not the project's copies of them.
+		const worktree = message.sessionId ? this.sessionStore.getSession(message.sessionId)?.worktree : undefined;
+		const folder = worktree && fs.existsSync(worktree.path) ? worktree.path : projectFolders()?.[0]?.uri.fsPath;
 		if (origin !== WEBVIEW_SINK_ID || !folder || !vscode.workspace.isTrusted) {
 			return reply([], folder ? 'Trust this folder to mention its files.' : 'Open a project folder to mention its files.');
 		}
@@ -2951,55 +3544,162 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 	 */
 	private postSyncTo(origin: string, sessionId: string): void {
 		const isLocal = origin === WEBVIEW_SINK_ID;
-		this.bus.postTo(origin, {
-			type: 'sessions',
-			sessions: this.sessionStore.getSessions().map(s => this.toSessionSummary(s)),
-			activeSessionId: this.sessionStore.getActiveId(),
-		});
-		const window = this.sessionStore.windowedMessages(sessionId, isLocal ? { tailTurns: Infinity, tailBytes: Infinity } : undefined);
-		this.bus.postTo(origin, { type: 'transcript', sessionId, ...window });
+		this.bus.postTo(origin, { type: 'sessions', ...this.sessionList(isLocal) });
+		const window = this.sessionStore.windowedMessages(sessionId, isLocal ? { tailTurns: Infinity, tailBytes: Infinity, events: true } : undefined);
+		this.bus.postTo(origin, { type: 'transcript', sessionId, ...window, ...(isLocal ? { pending: this.sessionStore.getSession(sessionId)?.pending ?? null } : {}) });
 	}
 
 	private sessionPost(sessionId: string, runId = ''): SessionPost {
 		return m => {
+			const extra = this.record(sessionId, runId, m);
 			if (m.type === 'done') {
 				this.queueDrains.runFinished(sessionId, runId);
 			}
-			this.post({ ...m, sessionId, runId });
+			this.post({ ...m, ...extra, sessionId, runId });
 		};
+	}
+
+	/**
+	 * Keeps what a run posts in the chat's own transcript. The client that draws it is not the only
+	 * reader: a tab switch, a restart and a second device all start from what is kept here, and
+	 * whatever was only drawn (an error, a tool card, the first half of a stopped reply) was gone
+	 * after one. Returns what to add to the message, so the client's copy has the same id.
+	 */
+	private record(sessionId: string, runId: string, m: Record<string, unknown> & { type: string }): { turnId?: string } {
+		const session = this.sessionStore.getSession(sessionId);
+		// A superseded run's stragglers are ignored by the clients, so they are not kept either.
+		if (!session || (runId && session.runId !== undefined && session.runId !== runId)) {
+			return {};
+		}
+		const store = this.sessionStore;
+		const run = runId || undefined;
+		const text = (value: unknown): string => typeof value === 'string' ? value : '';
+		/** An info or error line; returns its id. */
+		const notice = (kind: 'info' | 'error'): string | undefined => {
+			if (kind === 'error') {
+				store.keepPending(sessionId, run, 'error'); // what had been said before it failed comes first
+			}
+			return store.appendMessage(sessionId, {
+				role: 'assistant', kind, content: text(m.message), runId: run, ...(m.action === 'continue' ? { action: 'continue' } : {}),
+				...(m.switchModel ? { switchModel: m.switchModel as TranscriptEntry['switchModel'] } : {}),
+			})?.id;
+		};
+		const keep: Record<string, () => string | undefined | void> = {
+			token: () => store.appendPending(sessionId, text(m.delta)),
+			// The step's full text follows as a turn (see `recordAssistantTurn`).
+			agentStepStart: () => store.clearPending(sessionId),
+			agentStepEnd: () => store.clearPending(sessionId),
+			toolStart: () => store.appendEvent(sessionId, run, {
+				type: 'tool', id: text(m.id), name: text(m.name), args: m.args as Record<string, unknown>, running: true,
+				...(m.parentCallId ? { parentCallId: text(m.parentCallId) } : {}),
+			}),
+			toolEnd: () => store.finishTool(sessionId, text(m.id), text(m.result), m.isError === true,
+				typeof m.diff === 'string' ? { diff: m.diff, added: Number(m.added) || 0, removed: Number(m.removed) || 0 } : undefined),
+			checkpoint: () => {
+				if (Array.isArray(m.stats)) {
+					store.appendEvent(sessionId, run, { type: 'changes', runId: text(m.checkpointRunId), files: m.stats as ChangedFile[] });
+				}
+			},
+			autoPhase: () => store.appendEvent(sessionId, run, { type: 'phase', label: text(m.label), provider: text(m.provider), model: text(m.model), source: text(m.source) }),
+			autoSummary: () => {
+				const phases = m.phases as TranscriptEntry['phases'];
+				return store.appendMessage(sessionId, {
+					role: 'assistant', kind: 'auto', phases, runId: run,
+					content: `Models used: ${(phases ?? []).map(p => `${p.label ?? p.role}: ${p.provider} · ${p.model}`).join('; ')}`,
+				})?.id;
+			},
+			todos: () => store.setTodos(sessionId, Array.isArray(m.items) ? m.items as SessionTodo[] : []),
+			steerable: () => store.setSteerable(sessionId, m.steerable === true),
+			info: () => notice('info'),
+			error: () => notice('error'),
+		};
+		if (m.type === 'done') {
+			const began = this.runBegan.get(sessionId);
+			this.runBegan.delete(sessionId);
+			store.appendEvent(sessionId, run, { type: 'run', ...(began === undefined ? {} : { ms: Date.now() - began }) });
+			this.persistSessionState(sessionId);
+			return {};
+		}
+		if (!Object.prototype.hasOwnProperty.call(keep, m.type)) {
+			return {};
+		}
+		const turnId = keep[m.type]();
+		this.saveSoon(sessionId);
+		return turnId ? { turnId } : {};
+	}
+
+	/** Answers whoever asked, in the chat. What the desktop is told stays in the transcript; a phone's answer is its own. */
+	private tell(origin: string, sessionId: string, message: string): void {
+		const kept = origin === WEBVIEW_SINK_ID ? this.record(sessionId, '', { type: 'info', message }) : {};
+		this.bus.postTo(origin, { type: 'info', sessionId, message, ...kept });
+	}
+
+	/**
+	 * Hands back a message that was not accepted, to the desktop window that already shows it: the
+	 * window takes the turn out again and, with `restore`, puts its text back in the box.
+	 */
+	private rejectTurn(message: WebviewToHost, origin: string, restore: boolean, why?: string, extra: Record<string, unknown> = {}): void {
+		const sessionId = message.sessionId ?? '';
+		if (origin === WEBVIEW_SINK_ID) {
+			this.bus.postTo(WEBVIEW_SINK_ID, { type: 'turnRejected', sessionId, runId: message.runId ?? '', turnId: message.turnId ?? '', text: message.text ?? '', editTurnId: message.editTurnId ?? '', restore });
+		}
+		this.postSyncTo(origin, sessionId);
+		if (why) {
+			this.bus.postTo(origin, { type: 'error', sessionId, message: why, ...extra });
+		}
 	}
 
 	/** Sends already running inside their chat's folder; see the top of {@link handleSend}. */
 	private readonly scopedSends = new WeakSet<WebviewToHost>();
 
-	private async handleSend(message: WebviewToHost, origin: string): Promise<void> {
+	private async handleSend(message: WebviewToHost, origin: string, how: SendOptions = {}): Promise<void> {
 		// Every run starts here, whoever asked for it: the composer, a queued follow-up, a
 		// slash command (`/agent …`, `/init`, `/review`), a paired phone, another chat's agent.
 		// So this is where a worktree chat's run is put in its worktree, and any other chat's
 		// in the project, once, before anything resolves a path.
 		if (!this.scopedSends.has(message)) {
 			this.scopedSends.add(message);
-			return this.inSessionFolder(message.sessionId, message.runId, () => this.handleSend(message, origin));
+			const worktree = message.sessionId ? this.sessionStore.getSession(message.sessionId)?.worktree : undefined;
+			if (worktree && !this.worktreeThere(worktree.path) && origin === WEBVIEW_SINK_ID) {
+				return this.rejectTurn(message, origin, true, worktreeGone(worktree.branch));
+			}
+			return this.inSessionFolder(message.sessionId, message.runId, () => this.handleSend(message, origin, how));
 		}
 		const requestedMode: ChatMode = asChatMode(message.mode);
 		const sessionId = message.sessionId || 'default';
 		// A second client's drain of the same queue after the same `done` (see QueueDrainGate):
 		// refused before anything is posted or appended, and that client — which has already
 		// echoed the turn locally — is resynced to the run the first drain started.
-		if (!this.queueDrains.admit(sessionId, message.fromQueue === true)) {
-			this.postSyncTo(origin, sessionId);
+		const wasPaused = this.queueDrains.isPaused(sessionId);
+		if (!this.queueDrains.admit(sessionId, message.fromQueue === true, origin === WEBVIEW_SINK_ID)) {
+			this.rejectTurn(message, origin, false);
 			return;
+		}
+		if (wasPaused) {
+			this.postSessions(); // the pause ended with this send; every client shows it
 		}
 		// Resolved once, here, for this run — never re-derived per tool call (see
 		// `applyApprovalFloor`'s doc for why that matters). Both the plain Agent path below
 		// and the read-only tool loop share it; the Auto path gets its own call inside
 		// `handleAutoSend`, from the same `origin` this call received.
-		const guardrails = this.guardrailsForRun(origin);
+		const guardrails = this.guardrailsForRun(origin, sessionId);
 		// The webview mints the id when it starts the run so it can fence messages from
 		// the moment it sends; the fallback covers programmatic sends (inline actions).
 		const runId = message.runId || newRunId();
 		this.queueDrains.runStarted(sessionId, runId);
 		this.runOriginLocal.set(sessionId, { runId, local: origin === WEBVIEW_SINK_ID });
+		// `seedSession` is unconditional (not gated on the session already being known) so a
+		// programmatic/inline send that never went through `createSession` still has somewhere
+		// to append into — it is a no-op for a session the store already has, mode included:
+		// see its doc.
+		this.sessionStore.seedSession(sessionId, requestedMode);
+		// Registered before anything is awaited, so Stop, Close and Clear work from the first
+		// moment. A re-send in the same tab supersedes that tab's previous request; other tabs run on.
+		this.activeRequests.get(sessionId)?.abort();
+		const controller = new AbortController();
+		this.activeRequests.set(sessionId, controller);
+		this.sessionStore.beginRun(sessionId, requestedMode, runId);
+		this.runBegan.set(sessionId, Date.now());
 		const post = this.sessionPost(sessionId, runId);
 		// Tells a client that didn't send `runId` (a remote client, once one exists) what run
 		// this is, right after the id is settled — see the plan's "New message types".
@@ -3007,13 +3707,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		// Every one of these bails out ahead of the try/finally below, so the run's
 		// steerability has to be forgotten here or a failed send would leave the tab
 		// marked steerable for a run that never started.
-		const fail = (text: string) => {
+		const endEarly = (error?: Record<string, unknown> & { type: string }): void => {
+			if (this.activeRequests.get(sessionId) !== controller) {
+				return; // superseded: the tab belongs to the run that replaced this one
+			}
+			this.activeRequests.delete(sessionId);
 			this.clearSteerable(sessionId, runId);
-			// A no-op unless this send's session was actually tracked below — see
-			// endSessionRun's doc.
-			this.endSessionRun(sessionId);
-			post({ type: 'error', message: text });
+			this.endSessionRun(sessionId, runId);
+			if (error) {
+				post(error);
+			}
 			post({ type: 'done' });
+		};
+		const fail = (text: string) => endEarly({ type: 'error', message: text });
+		/** Ends a run the user stopped (or whose tab was closed) while it was still being prepared. */
+		const stoppedEarly = (): boolean => {
+			if (controller.signal.aborted) {
+				endEarly();
+			}
+			return controller.signal.aborted;
 		};
 
 		// Files named with `@` are read here, once, into the turn's attached context. Only the local
@@ -3021,10 +3733,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		if (message.mentions?.length) {
 			const mentioned = message.mentions;
 			message.mentions = undefined;
-			const folder = projectFolders()?.[0]?.uri.fsPath;
+			// The run's own folder: a worktree chat's files are the ones in its worktree.
+			const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 			if (origin === WEBVIEW_SINK_ID && folder && vscode.workspace.isTrusted) {
 				const built = await buildMentionContext(folder, mentioned, [...new Set([...DEFAULT_PROTECTED_PATHS, ...guardrails.protectedPaths])], message.context);
 				message.context = built.context;
+				if (stoppedEarly()) {
+					return;
+				}
 				for (const note of built.notes) { post({ type: 'info', message: note }); }
 			}
 		}
@@ -3055,11 +3771,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		// out of it — otherwise `sendableMessages` returns exactly what it held *before* this
 		// message arrived and the model never sees what the user just typed. Placed ahead of
 		// the Auto branch so both paths get it from this one call, not two copies of it.
-		// `seedSession` is unconditional (not gated on the session already being known) so a
-		// programmatic/inline send that never went through `createSession` still has somewhere
-		// to append into — it is a no-op for a session the store already has, mode included:
-		// see its doc.
-		this.sessionStore.seedSession(sessionId, requestedMode);
 		// A remote client can attach via the chunked `attachImage` upload (Phase 6c) and also
 		// type a caption in the same composer before hitting send with `message.images` empty
 		// — the images went via a separate channel, not inline on `send`. Both are merged into
@@ -3078,14 +3789,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		}
 		const images = [...inline, ...(pendingImages ?? [])];
 		if (message.text || images.length) {
-			this.appendUserTurn(sessionId, runId, message.text ?? '', images.length ? images : undefined, origin, message.fromEditor === true && origin === WEBVIEW_SINK_ID);
+			const attached = message.context;
+			this.appendUserTurn(sessionId, {
+				role: 'user', content: message.text ?? '', runId, id: turnIdOf(message),
+				...(images.length ? { images } : {}),
+				// Kept with the turn, so the next question about it still has it.
+				...(attached && typeof attached.content === 'string' && attached.content
+					? { attachments: [{ label: String(attached.label || 'Attachment').slice(0, 200), content: attached.content.slice(0, MAX_ATTACHMENT_CHARS) }] } : {}),
+				...(message.fromEditor === true && origin === WEBVIEW_SINK_ID ? { fromEditor: true } : {}),
+			}, how.unechoed ? undefined : origin);
 		}
 
 		// With the Claude Code engine selected at start, every chat goes through it: Auto and the
 		// built-in loop are never reached, so a turn costs one model path, not two.
 		// The engine declines (returns false, having changed nothing) when it cannot start or the message
 		// is an editor feature; the built-in agent then serves it, so the app keeps working either way.
-		if (this.engineHost.enabled && await this.handleEngineSend(requestedMode, message, sessionId, runId, origin, post, guardrails, fail)) {
+		if (this.engineHost.enabled && await this.handleEngineSend(requestedMode, message, sessionId, runId, origin, post, guardrails, fail, controller, how)) {
 			return;
 		}
 		// This message goes to the built-in agent (the engine is off, or it declined). The harness will not have seen
@@ -3096,7 +3815,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		}
 
 		if (message.provider === AUTO_PROVIDER) {
-			await this.handleAutoSend(requestedMode, message, sessionId, runId, origin);
+			await this.handleAutoSend(requestedMode, message, sessionId, runId, origin, controller, how);
 			return;
 		}
 
@@ -3111,7 +3830,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		// Auto. An acknowledgement ("ok", "sounds good") is deliberately excluded: it usually
 		// means *proceed with what you just proposed*, so downgrading it would answer an
 		// approval by silently doing nothing.
-		const history: ChatMessage[] = this.sanitizeHistory(fromStore ?? message.messages ?? []);
+		let history: ChatMessage[] = this.sanitizeHistory(fromStore ?? message.messages ?? []);
 		const request = history.at(-1);
 		const talkKind = !message.context && request?.role === 'user' && !request.images?.length
 			? smallTalkKind(request.content) : undefined;
@@ -3130,25 +3849,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			return;
 		}
 
+		if (this.modelCache.isStale(providerId)) {
+			void this.publishModels(providerId, false);
+		}
 		let apiKey: string | undefined;
 		try {
-			apiKey = await this.registry.getApiKey(providerId);
+			apiKey = await this.registry.getApiKey(providerId, message.model?.trim() || this.registry.getModel(providerId));
 		} catch (err) {
 			// e.g. an expired web sign-in session that could not be refreshed.
 			fail(err instanceof Error ? err.message : String(err));
 			return;
 		}
+		if (stoppedEarly()) {
+			return;
+		}
 		if (provider.info.requiresApiKey && !apiKey) {
-			// Bails out before the try/finally too — same reason as `fail`.
-			this.clearSteerable(sessionId, runId);
-			this.endSessionRun(sessionId);
-			post({
+			endEarly({
 				type: 'error',
 				message: `No API key for ${provider.info.label}. Open the Providers panel (gear icon) to add a key or sign in.`,
 				needsKey: true,
 				provider: providerId,
 			});
-			post({ type: 'done' });
 			return;
 		}
 
@@ -3157,29 +3878,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 		// Records this send into the session store — see trackSessionSend's doc. Placed once
 		// both `providerId` and `model` are resolved so every send tracked here has a
 		// complete config to record.
-		this.trackSessionSend(sessionId, mode, providerId, model);
+		this.trackSessionSend(sessionId, how.once ? undefined : requestedMode, providerId, model);
 
 		if (mode === 'agent' && !this.modelToolCapable(providerId, provider, model)) {
-			fail(`The model "${model}" doesn't support Agent mode (tool calling). Pick a model marked 🔧 in the dropdown, or use Ask/Plan.`);
+			fail(`The model "${model}" doesn't support Agent mode (tool calling). Pick a model marked "tools" in the model menu, or use Ask or Plan.`);
 			return;
 		}
 
-		if (history.at(-1)?.images?.length && !modelSupportsVision(provider.info, model)) {
+		if (history.at(-1)?.images?.length && !entrySupportsVision(provider.info, this.modelCache.get(providerId), model)) {
 			fail(`The model "${model}" doesn't support image input. Remove the attached image(s) or pick a vision-capable model.`);
 			return;
 		}
+		history = withoutOldImages(history, entrySupportsVision(provider.info, this.modelCache.get(providerId), model));
 
 		const params = {
 			model,
 			apiKey: apiKey ?? '',
 			baseUrl: this.registry.getBaseUrl(providerId),
 			maxTokens: this.effectiveMaxTokens(mode, !!message.inline, providerId, model),
+			effort: this.registry.effortFor(providerId, model, this.sessionStore.getSession(sessionId)?.effort),
 		};
-
-		// A re-send in the same tab supersedes that tab's previous request; other tabs run on.
-		this.activeRequests.get(sessionId)?.abort();
-		const controller = new AbortController();
-		this.activeRequests.set(sessionId, controller);
 
 		try {
 			// `history`, `request` and `talkKind` were already computed above (needed there
@@ -3189,9 +3907,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 			// such turn ~1.9k tokens of tool schemas for the privilege.
 			const smallTalk = !!talkKind;
 			const readTools = (mode === 'ask' || mode === 'plan') && !smallTalk && !!provider.runAgentStep && this.modelToolCapable(providerId, provider, model);
-			const prompts = await this.systemPrompts(mode, !!message.inline, readTools, sessionId);
-			const assembled: ChatMessage[] = [{ role: 'system', content: prompts.full }];
 			const contextBudget = this.configuredContextTokens(model, params.maxTokens, providerId);
+			const prompts = await this.systemPrompts(mode, !!message.inline, readTools, sessionId, contextBudget);
+			const assembled: ChatMessage[] = [{ role: 'system', content: prompts.full }];
 			const editTarget = this.takeEditTarget(mode, !!message.inline);
 			const context = await this.resolveContext(mode, message.context, contextBudget, editTarget);
 			// Throws, with a message that says what to do, when no amount of trimming can make
@@ -3210,14 +3928,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 				// Edit mode's file is not reference material but the thing being rewritten whole:
 				// it must never be cut to fit (the reply would drop the file's tail), so it is not
 				// built as a `contextTurn`, which trimming may cut as a last resort.
+				// With tools the model can open the rest itself, so a very large attachment leaves room for that.
+				const fitted = mode === 'agent' || readTools ? fitAttachment(context.content, inEstimate(providerId, model, contextBudget) * ATTACHED_SHARE * 4) : { content: context.content };
+				if (fitted.note) {
+					post({ type: 'info', message: `${fitted.note} The model reads the rest from the files when it needs it.` });
+				}
 				assembled.push(mode === 'edit'
 					? { role: 'user', content: `The file to edit:
 
 ${context.content}` }
-					: contextTurn(context.content));
+					: contextTurn(fitted.content));
 			}
 			const head = assembled.length;
 			assembled.push(...history);
+			const runIds = this.sessionStore.sendableRunIds(sessionId);
 			// The volatile half of the environment snapshot goes as late as it can: everything
 			// ahead of it is byte-identical to the previous turn and so still a cache hit,
 			// which it would not be if this sat in the system prompt. `history` always has at
@@ -3226,6 +3950,7 @@ ${context.content}` }
 			if (envTurn && history.length) {
 				assembled.splice(assembled.length - 1, 0, envTurn);
 			}
+			const prepared = [...assembled];
 
 			// Compact the assembled request, protecting the system prompt, any attached
 			// context, and the request itself. The workspace-state turn needs no protection
@@ -3241,14 +3966,22 @@ ${context.content}` }
 				sessionId,
 				prompts.compact,
 			);
+			if (mode === 'agent' || readTools) {
+				if (messages.length === prepared.length && messages.every((m, i) => m === prepared[i])) {
+					this.replayTools(provider, model, sessionId, runIds, messages, head, contextBudget);
+				} else {
+					// Summarized: the summary speaks for the runs from here on.
+					this.toolReplay.forget(sessionId);
+				}
+			}
 
 			if (mode === 'agent') {
-				this.reportStop(post, await this.runAgent(provider, messages, { ...params, signal: controller.signal }, post, sessionId, runId, keepHead, prompts.compact, guardrails));
+				this.reportStop(post, await this.runAgent(provider, messages, { ...params, signal: controller.signal }, post, sessionId, runId, keepHead, prompts.compact, guardrails), sessionId, runId, providerId, model);
 			} else if (readTools) {
 				// Ask/Plan get the read-only tool loop when the model can call tools: the
 				// model reads/lists/searches whatever files it needs to answer or plan,
 				// but has no write or command tools, so it cannot change anything.
-				this.reportStop(post, await this.runReadOnlyAgent(provider, messages, { ...params, signal: controller.signal }, post, sessionId, runId, keepHead, prompts.compact, guardrails));
+				this.reportStop(post, await this.runReadOnlyAgent(provider, messages, { ...params, signal: controller.signal }, post, sessionId, runId, keepHead, prompts.compact, guardrails), sessionId, runId, providerId, model);
 			} else {
 				await this.runStreaming(provider, messages, { ...params, signal: controller.signal }, mode, post, sessionId, prompts.compact, editTarget);
 			}
@@ -3256,7 +3989,7 @@ ${context.content}` }
 			// Only a genuine abort is silent. Previously any error was dropped whenever the
 			// controller happened to be aborted, which hid real provider failures.
 			if (!isAbortError(err)) {
-				post({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+				post({ type: 'error', message: err instanceof Error ? err.message : String(err), ...this.continuable(sessionId, runId), ...this.offerReplacement(err, providerId, model) });
 			}
 		} finally {
 			// Both cleanups are gated on still owning the session: a superseded run's
@@ -3272,13 +4005,13 @@ ${context.content}` }
 				// bouncing one here would start a fresh run out of the press that was meant
 				// to end all of it. Aborted, the text simply stays in the transcript.
 				if (!controller.signal.aborted) {
-					this.bounceUndelivered(sessionId, runId, post);
+					this.bounceUndelivered(sessionId, runId);
 				}
 				this.steerQueues.delete(sessionId);
 			}
 			this.clearSteerable(sessionId, runId);
 			if (owns) {
-				this.endSessionRun(sessionId);
+				this.endSessionRun(sessionId, runId);
 				this.announceCheckpoint(sessionId, runId, post);
 			}
 			if (owns) {
@@ -3300,15 +4033,12 @@ ${context.content}` }
 	 */
 	private async handleEngineSend(
 		requestedMode: ChatMode, message: WebviewToHost, sessionId: string, runId: string, origin: string,
-		post: SessionPost, guardrails: Guardrails, fail: (text: string) => void,
+		post: SessionPost, guardrails: Guardrails, fail: (text: string) => void, controller: AbortController, how: SendOptions,
 	): Promise<boolean> {
 		if (requestedMode === 'edit') {
 			return false;
 		}
-		// Registered before the (up to 20 second) readiness check, so Stop, Close and Clear work from the first moment.
-		this.activeRequests.get(sessionId)?.abort();
-		const controller = new AbortController();
-		this.activeRequests.set(sessionId, controller);
+		// `handleSend` registered the request, so Stop, Close and Clear work during the (up to 20 second) readiness check.
 		const release = (): void => {
 			if (this.activeRequests.get(sessionId) === controller) {
 				this.activeRequests.delete(sessionId);
@@ -3319,10 +4049,12 @@ ${context.content}` }
 			if (!controller.signal.aborted) {
 				return false;
 			}
-			release();
-			this.clearSteerable(sessionId, runId);
-			this.endSessionRun(sessionId);
-			post({ type: 'done' });
+			if (this.activeRequests.get(sessionId) === controller) {
+				release();
+				this.clearSteerable(sessionId, runId);
+				this.endSessionRun(sessionId, runId);
+				post({ type: 'done' });
+			}
 			return true;
 		};
 		const ready = await this.engineHost.preflight();
@@ -3330,7 +4062,7 @@ ${context.content}` }
 			return true;
 		}
 		if (!ready.ok) {
-			release();
+			// The built-in agent takes the message from here, under the same request.
 			this.noteEngineUnavailable(sessionId, ready.reason, post);
 			return false;
 		}
@@ -3338,7 +4070,6 @@ ${context.content}` }
 		try {
 			prepared = await this.prepareEngineTurn(requestedMode, message, sessionId, runId, post, fail);
 		} catch (err) {
-			release();
 			fail(`The Claude Code engine could not start this message: ${err instanceof Error ? err.message : String(err)}`);
 			return true;
 		}
@@ -3353,9 +4084,11 @@ ${context.content}` }
 
 		let fellBack = false;
 		try {
-			this.trackSessionSend(sessionId, mode, providerId, model);
-			// The engine does not drain Stormcoder's steering queue, so a correction typed mid-run is not accepted.
-			this.declareSteerable(sessionId, runId, false, post);
+			// A chat set to Auto stays set to it, though the engine runs one model.
+			this.trackSessionSend(sessionId, how.once ? undefined : requestedMode, message.provider === AUTO_PROVIDER ? AUTO_PROVIDER : providerId, model);
+			// The engine takes what the user types mid-run after each tool call, and only an Agent chat steers (as with the built-in agent).
+			this.dropForeignSteering(sessionId, runId);
+			this.declareSteerable(sessionId, runId, mode === 'agent', post);
 
 			const cfg = vscode.workspace.getConfiguration('stormcoder');
 			const resumeId = this.engineSessions.get(sessionId);
@@ -3388,12 +4121,15 @@ ${context.content}` }
 				onToken: delta => post({ type: 'token', delta }),
 				onStepEnd: content => {
 					post({ type: 'agentStepEnd', content });
-					if (content.trim()) { finalText = content; this.recordAssistantTurn(sessionId, content); }
+					if (content.trim()) { finalText = stripThinking(content) || finalText; this.recordAssistantTurn(sessionId, content); }
 				},
 				onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
-				onToolEnd: (call, result, isError, parentCallId) => post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId }),
+				onToolEnd: (call, result, isError, parentCallId) => post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) }),
 				onNote: text => post({ type: 'info', message: text }),
 				onTodos: items => post({ type: 'todos', items }),
+				// Saved at once, so a turn that is stopped or cut short by a restart is continued, not begun again.
+				onSession: id => this.rememberEngineSession(sessionId, id),
+				onLog: text => this.sessionOutput.appendLine(`[engine ${sessionId}] ${text}`),
 				onMcpStatus: servers => this.reportEngineMcp(sessionId, servers, post),
 				onUsage: u => {
 					this.sessionOutput.appendLine(`[engine ${sessionId}] ${u.path} ${u.providerId}:${u.model} in=${u.inputTokens} out=${u.outputTokens} cacheRead=${u.cacheReadTokens} cacheWrite=${u.cacheWriteTokens}${u.estimated ? ' (estimated)' : ''}`);
@@ -3408,7 +4144,10 @@ ${context.content}` }
 			// What the reviewer found last turn goes in front of the engine once, with the user's follow-up.
 			const review = this.pendingReviews.get(sessionId);
 			this.pendingReviews.delete(sessionId);
-			const request = review ? `A second reviewer examined your last changes and reported:\n\n${review}\n\nMy message now:\n${last.content}` : last.content;
+			const undone = this.undoNotes.get(sessionId);
+			this.undoNotes.delete(sessionId);
+			const asked = undone ? `${undone}\n\n${last.content}` : last.content;
+			const request = review ? `A second reviewer examined your last changes and reported:\n\n${review}\n\nMy message now:\n${asked}` : asked;
 			const memory = cfg.get<boolean>('engine.appendProjectMemory') === true ? (await this.memoryBlock(sessionId)) || undefined : undefined;
 			// MCP servers and skills are loaded by the harness alone: Stormcoder's own MCP clients are never started
 			// for this turn, and no skill text is pasted into the prompt.
@@ -3426,7 +4165,8 @@ ${context.content}` }
 				trusted: vscode.workspace.isTrusted,
 				signal: controller.signal,
 				resumeId: resume,
-				transcriptSeed: resume ? undefined : buildTranscriptSeed(history.slice(0, -1)) || undefined,
+				transcriptSeed: resume ? undefined : buildTranscriptSeed(history.slice(0, -1), ...seedBudget(resolved.contextWindow)) || undefined,
+				steering: mode === 'agent' ? () => this.drainSteering(sessionId, runId) : undefined,
 				appendPrompt,
 				mcpServers: extras.mcpServers,
 				skillsPlugin: extras.skillsPlugin,
@@ -3454,38 +4194,38 @@ ${context.content}` }
 				post({ type: 'info', message: `The Claude Code engine did not start (${(result.detail ?? 'unknown error').split('\n')[0].slice(0, 200)}). This message was handled by the built-in agent instead.` });
 				return false;
 			}
-			if (result.sessionId) {
+			if (result.sessionId && result.started) {
 				this.rememberEngineSession(sessionId, result.sessionId);
 			} else if (resumeId && result.reason === 'error') {
 				// A session the engine no longer has would fail every later turn the same way.
 				this.rememberEngineSession(sessionId, undefined);
 			}
-			this.reportStop(post, result);
+			this.reportStop(post, result, sessionId, runId);
 			if (result.reason === 'done' && before !== undefined && !controller.signal.aborted) {
 				await this.reviewEngineRun(sessionId, folder, last.content, finalText, before, post, controller.signal);
 			}
 		} catch (err) {
 			if (!isAbortError(err)) {
-				post({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+				post({ type: 'error', message: err instanceof Error ? err.message : String(err), ...this.continuable(sessionId, runId) });
 			}
 		} finally {
 			// Superseded runs must not close the session out from under their replacement: only the
 			// run that still owns it (or one nobody replaced) ends it and announces the result.
 			const current = this.activeRequests.get(sessionId);
-			const owns = current === undefined || current === controller;
-			if (current === controller) {
+			// A turn handed to the built-in agent is not over: that path announces and finishes it.
+			const owns = !fellBack && (current === undefined || current === controller);
+			if (!fellBack && current === controller) {
 				this.activeRequests.delete(sessionId);
 				if (!controller.signal.aborted) {
-					this.bounceUndelivered(sessionId, runId, post);
+					this.bounceUndelivered(sessionId, runId);
 				}
 				this.steerQueues.delete(sessionId);
 			}
-			this.clearSteerable(sessionId, runId);
-			if (owns) {
-				this.endSessionRun(sessionId);
+			if (!fellBack) {
+				this.clearSteerable(sessionId, runId);
 			}
-			if (!fellBack && owns) {
-				// A turn handed to the built-in agent is not over: that path announces and finishes it.
+			if (owns) {
+				this.endSessionRun(sessionId, runId);
 				// The harness runs its own shell, so nothing watches the folder around its commands.
 				this.announceCheckpoint(sessionId, runId, post, false);
 				post({ type: 'done' });
@@ -3523,8 +4263,9 @@ ${context.content}` }
 			return undefined;
 		}
 		if (provider.info.requiresApiKey && !apiKey) {
+			this.activeRequests.delete(sessionId);
 			this.clearSteerable(sessionId, runId);
-			this.endSessionRun(sessionId);
+			this.endSessionRun(sessionId, runId);
 			post({ type: 'error', message: `No API key for ${provider.info.label}. Open the Providers panel (gear icon) to add a key or sign in.`, needsKey: true, provider: providerId });
 			post({ type: 'done' });
 			return undefined;
@@ -3543,11 +4284,11 @@ ${context.content}` }
 			fail('There is nothing to send.');
 			return undefined;
 		}
-		if (last.images?.length && !modelSupportsVision(provider.info, model)) {
+		if (last.images?.length && !entrySupportsVision(provider.info, this.modelCache.get(providerId), model)) {
 			fail(`The model "${model}" doesn't support image input. Remove the attached image(s) or pick a vision-capable model.`);
 			return undefined;
 		}
-		return { mode, folder, provider, providerId, model, resolved: { ...resolved, route: resolved.route }, history, last };
+		return { mode, folder, provider, providerId, model, resolved: { ...resolved, route: resolved.route }, history: withoutOldImages(history, entrySupportsVision(provider.info, this.modelCache.get(providerId), model)), last };
 	}
 
 
@@ -3572,7 +4313,9 @@ ${context.content}` }
 			this.sessionOutput.appendLine(`[engine] MCP servers not loaded: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		try {
-			const offered = selectEngineSkills(await this.skills.list(), trusted, this.activeSkillIds());
+			// The harness finds a project's `.claude/skills` by itself when it loads the project's settings.
+			const own = vscode.workspace.getConfiguration('stormcoder').get<boolean>('engine.claudeCode.loadProjectSettings') !== false;
+			const offered = selectEngineSkills((await this.skills.list()).filter(s => !(own && s.claude)), trusted, this.activeSkillIds());
 			const root = path.join(path.dirname(this.engineHost.installDir()), 'skills-plugin');
 			out.skillsPlugin = await writeSkillsPlugin(root, offered);
 			if (out.skillsPlugin) {
@@ -3585,11 +4328,11 @@ ${context.content}` }
 	}
 
 	/**
-	 * "Edit and resend" on an earlier prompt: cuts the chat back to just before that prompt
-	 * (`SessionStore.truncateForEdit` decides whether that is safe) and then sends the new
-	 * wording as an ordinary turn. It arrives as a `send` carrying `editIndex`. A refusal
-	 * ends the run the webview already started and pushes the transcript back, so the view
-	 * returns to what the session really holds. Files are never rolled back here.
+	 * "Edit and resend" and Retry: replaces an earlier prompt, named by its id, and everything
+	 * after it. It arrives as a `send` carrying `editTurnId`. Nothing is cut until it is known that
+	 * the new wording can be sent, and the version being replaced goes to History first. A refusal
+	 * changes nothing here, gives the text back to the client and pushes the transcript, so the
+	 * view returns to what the session really holds. Files are never rolled back here.
 	 *
 	 * Desktop only: `send` is open to a paired phone, rewriting a chat's history is not.
 	 */
@@ -3598,29 +4341,88 @@ ${context.content}` }
 		if (!sessionId) {
 			return;
 		}
+		const turnId = typeof message.editTurnId === 'string' ? message.editTurnId : '';
+		const refuse = (text: string, extra: Record<string, unknown> = {}): void => {
+			this.rejectTurn(message, origin, true, text, extra);
+		};
 		// With the Claude Code engine the conversation lives in the harness's own session,
 		// which cannot be cut back to an earlier turn.
-		const outcome = origin !== WEBVIEW_SINK_ID ? 'remote'
+		const problem = origin !== WEBVIEW_SINK_ID ? 'remote'
 			: this.engineActive ? 'engine'
-				: this.sessionStore.truncateForEdit(sessionId, message.editIndex as number);
-		if (outcome !== 'ok') {
+				: this.activeRequests.has(sessionId) ? 'busy' : this.sessionStore.editProblem(sessionId, turnId);
+		if (problem !== 'ok') {
 			const why: Record<string, string> = {
 				engine: 'Editing an earlier message is not available with the Claude Code engine.',
 				busy: 'Wait for the run to finish before editing an earlier message.',
 				compacted: 'That message is part of the summarised history and can no longer be edited.',
 			};
-			const post = this.sessionPost(sessionId, message.runId);
-			post({ type: 'error', message: why[outcome] ?? 'That message cannot be edited.' });
-			post({ type: 'done' });
-			this.postTranscript(sessionId);
-			return;
+			return refuse(why[problem] ?? 'That message cannot be edited.');
+		}
+		const messages = this.sessionStore.getSession(sessionId)?.messages ?? [];
+		const at = messages.findIndex(m => m.id === turnId);
+		const blocked = await this.sendProblem(message, !!message.images?.length);
+		if (blocked) {
+			return refuse(blocked.message, blocked.provider ? { needsKey: true, provider: blocked.provider } : {});
+		}
+		const kept = message.keepAttachments ? messages[at]?.attachments?.filter(a => a.content) ?? [] : [];
+		if (messages.slice(at + 1).some(m => !m.kind)) {
+			this.sessionStore.archiveCopy(sessionId, ' (before edit)');
+		}
+		const outcome = this.sessionStore.truncateForEdit(sessionId, turnId);
+		if (outcome !== 'ok') {
+			return refuse('That message cannot be edited.'); // the chat changed while the key was looked up
 		}
 		this.persistSessionState();
+		this.postHistory();
 		this.postSessions();
 		// The desktop webview already cut its own copy; a paired phone has not, and would
 		// otherwise keep showing the turns that no longer exist.
 		this.bus.postExcept(origin, { type: 'transcript', sessionId, ...this.sessionStore.windowedMessages(sessionId) });
-		await this.handleSend({ ...message, editIndex: undefined }, origin);
+		const parts = [...kept, ...(message.context ? [message.context] : [])];
+		await this.handleSend({
+			...message, editTurnId: undefined, keepAttachments: undefined,
+			context: parts.length ? { label: parts.map(p => p.label).join(', '), content: parts.map(p => p.content).join('\n\n') } : undefined,
+		}, origin);
+	}
+
+	/**
+	 * Why this message could not be sent with the model it names, or `undefined` when nothing
+	 * stands in its way: the checks a send makes before its first request, for a caller that has to
+	 * know before it changes anything. `provider` is set when what is missing is a key.
+	 */
+	private async sendProblem(message: WebviewToHost, hasImages: boolean): Promise<{ message: string; provider?: string } | undefined> {
+		try {
+			if (message.provider === AUTO_PROVIDER) {
+				const needs = { vision: hasImages };
+				const role: AutoRole = 'plan';
+				const [first] = await this.router.resolveRoleCandidates(role, needs);
+				return !first || first.ready ? undefined : { message: `Auto can't run ${first.roleLabel} — ${first.problem}` };
+			}
+			const providerId = message.provider || this.registry.getDefaultProviderId();
+			const provider = this.registry.getProvider(providerId);
+			if (!provider) {
+				return { message: `Unknown provider: ${providerId}` };
+			}
+			if (provider.info.requiresApiKey && !await this.registry.getApiKey(providerId)) {
+				return { message: `No API key for ${provider.info.label}. Open the Providers panel (gear icon) to add a key or sign in.`, provider: providerId };
+			}
+			const model = message.model?.trim() || this.registry.getModel(providerId);
+			if (message.mode === 'agent' && !this.modelToolCapable(providerId, provider, model)) {
+				return { message: `The model "${model}" doesn't support Agent mode (tool calling). Pick another model, or use Ask/Plan.` };
+			}
+			if (hasImages && !entrySupportsVision(provider.info, this.modelCache.get(providerId), model)) {
+				return { message: `The model "${model}" doesn't support image input. Remove the attached image(s) or pick a vision-capable model.` };
+			}
+			return undefined;
+		} catch (err) {
+			return { message: err instanceof Error ? err.message : String(err) };
+		}
+	}
+
+	/** Whether an error that ended this run should offer to carry on: only when the run had got somewhere. */
+	private continuable(sessionId: string, runId: string): { action?: 'continue' } {
+		return this.sessionStore.getSession(sessionId)?.messages.some(m => m.runId === runId && (m.event?.type === 'tool' || (m.role === 'assistant' && !m.kind)))
+			? { action: 'continue' } : {};
 	}
 
 	// ---- Changes, for a client that has no Changes view ----------------------------------
@@ -3735,8 +4537,10 @@ ${context.content}` }
 	 * chat was closed and later dropped from History, or cleared). Run once at start.
 	 */
 	cleanPages(): void {
-		const history = this.context.workspaceState.get<HistoryEntry[]>(ChatViewProvider.HISTORY_KEY) ?? [];
-		const shown = pageIdsIn([...this.sessionStore.getSessions().map(s => s.messages), ...history.map(h => h.messages as readonly { page?: { id?: unknown } }[])]);
+		const shown = pageIdsIn([
+			...this.sessionStore.getSessions().map(s => s.messages),
+			...this.sessionStore.getHistory().map(h => h.messages ?? (h.pages ?? []).map(id => ({ page: { id } }))),
+		]);
 		const removed = prunePages(this.pagesDir(), shown);
 		if (removed) {
 			this.sessionOutput.appendLine(`[page] removed ${removed} stored page${removed === 1 ? '' : 's'} no chat shows any more`);
@@ -3764,6 +4568,30 @@ ${context.content}` }
 	}
 
 	/**
+	 * Whether a chat's worktree folder is there to work in. A project opened as a subfolder has
+	 * that subfolder of the checkout as its folder, and git keeps no empty folders: a branch switch
+	 * or a clean in the worktree can take it away with the checkout still there. Then it is made again.
+	 */
+	private worktreeThere(folder: string): boolean {
+		if (fs.existsSync(folder)) {
+			return true;
+		}
+		const project = projectFolders()?.[0]?.uri.fsPath;
+		const home = project && this.worktreeHome(project);
+		const inside = home ? path.relative(home, folder) : '';
+		const [checkout, ...rest] = inside.split(path.sep);
+		if (!home || !rest.length || !checkout || checkout === '..' || path.isAbsolute(inside) || !fs.existsSync(path.join(home, checkout, '.git'))) {
+			return false;
+		}
+		try {
+			fs.mkdirSync(folder, { recursive: true });
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
 	 * Runs one chat's work with that chat's worktree as the workspace, so the agent's tools,
 	 * its commands and the guardrails' confinement all apply to the worktree and not to the
 	 * project folder (see the host's `workspace.runInFolder`). A chat without a worktree runs
@@ -3782,8 +4610,7 @@ ${context.content}` }
 		}
 		if (!fs.existsSync(worktree.path)) {
 			const post = this.sessionPost(sessionId as string, runId);
-			// No path in the text: this message goes to every client, a paired phone included.
-			post({ type: 'error', message: `This chat's worktree folder is missing. Its work, if committed, is on branch ${worktree.branch}. Start a new chat to continue.` });
+			post({ type: 'error', message: worktreeGone(worktree.branch) });
 			post({ type: 'done' });
 			this.postTranscript(sessionId as string);
 			return;
@@ -3822,9 +4649,11 @@ ${context.content}` }
 			return refuse('Chats in their own worktree are not available with the Claude Code engine yet.');
 		}
 		const created = this.sessionStore.createSession(true, mode);
+		let note: string | undefined;
 		try {
-			const worktree = await addWorktree(project, path.join(this.worktreeHome(project), created.id), worktreeBranchName('', created.id));
+			const { note: said, ...worktree } = await addWorktree(project, path.join(this.worktreeHome(project), created.id), worktreeBranchName('', created.id));
 			this.sessionStore.setWorktree(created.id, worktree);
+			note = said;
 		} catch (err) {
 			this.sessionStore.closeSession(created.id);
 			this.persistSessionState();
@@ -3837,6 +4666,10 @@ ${context.content}` }
 		this.postTranscript(created.id);
 		const worktree = this.sessionStore.getSession(created.id)?.worktree;
 		this.sessionPost(created.id)({ type: 'info', message: `This chat works in its own git worktree on branch ${worktree?.branch}. Its changes stay out of your project folder until you merge that branch.` });
+		if (note) {
+			// To the desktop alone: a hook's output can name folders on this machine.
+			this.bus.postTo(origin, { type: 'info', sessionId: created.id, message: `Git reported a problem while creating the worktree:\n${note.slice(0, 500)}` });
+		}
 	}
 
 	/**
@@ -3864,7 +4697,7 @@ ${context.content}` }
 		}
 		const close = 'Close and Keep the Folder';
 		const choice = await vscode.window.showWarningMessage(
-			`This chat's worktree has uncommitted changes on ${worktree.branch}. Closing the chat keeps the folder, so nothing is lost: ${worktree.path}`,
+			`This chat's worktree (${worktree.branch}) has uncommitted changes, or commits that no branch holds. Closing the chat keeps the folder, so nothing is lost: ${worktree.path}`,
 			{ modal: true }, close);
 		return choice === close ? 'keep' : 'cancel';
 	}
@@ -3891,7 +4724,7 @@ ${context.content}` }
 	 * several agents given the same task in one folder would overwrite each other.
 	 */
 	private async compareModels(sessionId: string, prompt: string, origin: string): Promise<void> {
-		const say = (message: string) => this.bus.postTo(origin, { type: 'info', sessionId, message });
+		const say = (message: string) => this.tell(origin, sessionId, message);
 		const source = this.sessionStore.getSession(sessionId);
 		const project = projectFolders()?.[0]?.uri.fsPath;
 		if (!prompt.trim()) {
@@ -3939,8 +4772,8 @@ ${context.content}` }
 		for (const model of picked) {
 			const created = this.sessionStore.createSession(false, mode);
 			try {
-				const worktree = await addWorktree(project, path.join(this.worktreeHome(project), created.id), worktreeBranchName(model, created.id));
-				this.sessionStore.setWorktree(created.id, worktree);
+				const { path: folder, branch } = await addWorktree(project, path.join(this.worktreeHome(project), created.id), worktreeBranchName(model, created.id));
+				this.sessionStore.setWorktree(created.id, { path: folder, branch });
 			} catch (err) {
 				this.sessionStore.closeSession(created.id);
 				say(`Could not create a worktree for ${model}: ${err instanceof Error ? err.message : String(err)}`);
@@ -3986,6 +4819,7 @@ ${context.content}` }
 	/** Drops the small per-chat engine notes of a closed chat (its saved engine session stays, so a restored chat can continue). */
 	private forgetEngineNotes(sessionId: string): void {
 		this.engineMcpNoted.delete(sessionId);
+		this.mcpNoted.delete(sessionId);
 		this.engineAnnounced.delete(sessionId);
 		this.engineAutoNoted.delete(sessionId);
 		this.engineUnavailableNoted.delete(sessionId);
@@ -4014,6 +4848,38 @@ ${context.content}` }
 			message: broken.map(s => s.status === 'needs-auth'
 				? `MCP server "${s.name}" needs you to sign in; its tools are unavailable.`
 				: `MCP server "${s.name}" could not connect; its tools are unavailable.`).join('\n'),
+		});
+	}
+
+	/**
+	 * Gets the MCP servers going for an Agent run and waits briefly for them (see
+	 * `McpManager.prepare`). A chat is told, once per distinct problem, which servers it is without.
+	 * Only a few words on why: the message also goes to a paired phone, and what a server printed
+	 * can name anything.
+	 */
+	private async prepareMcp(sessionId: string, post: SessionPost, signal: AbortSignal): Promise<void> {
+		await this.mcp.prepare({ signal });
+		if (signal.aborted) {
+			throw new DOMException('Aborted', 'AbortError');
+		}
+		const missing = this.mcp.unavailable();
+		const key = missing.map(s => `${s.id}:${s.state}`).join(',');
+		if (!key) {
+			this.mcpNoted.delete(sessionId); // recovered: a later failure is news again
+			return;
+		}
+		if (this.mcpNoted.get(sessionId) === key) {
+			return;
+		}
+		this.mcpNoted.set(sessionId, key);
+		const late = missing.filter(s => s.state === 'connecting').map(s => `"${s.id}"`);
+		const failed = missing.filter(s => s.state !== 'connecting').map(s => `"${s.id}" ${s.reason}`);
+		post({
+			type: 'info',
+			message: [
+				...(late.length ? [`Still connecting to ${late.join(', ')}. The agent gets ${late.length === 1 ? 'its' : 'their'} tools as soon as they are ready.`] : []),
+				...(failed.length ? [`Working without these MCP servers: ${failed.join('; ')}. See MCP servers in the sidebar for the reason and to reconnect.`] : []),
+			].join('\n'),
 		});
 	}
 
@@ -4179,19 +5045,34 @@ ${context.content}` }
 	}
 
 	/**
+	 * What to attach to an error when the provider no longer serves the model: the one to switch
+	 * to, for a one-click button. The catalog is fetched again meanwhile, so the picker shows it too.
+	 */
+	private offerReplacement(err: unknown, providerId: string, model: string): { switchModel?: { provider: string; model: string } } {
+		const provider = this.registry.getProvider(providerId);
+		if (!provider || !(err instanceof ProviderError) || err.kind !== 'model-missing') {
+			return {};
+		}
+		void this.publishModels(providerId, true);
+		const replacement = replacementFor(provider.info, this.modelCache.get(providerId), model);
+		return replacement ? { switchModel: { provider: providerId, model: replacement } } : {};
+	}
+
+	/**
 	 * Turns a run's {@link RunResult} into the one status message the user sees. A run
 	 * that ends for any reason other than "finished" must say so — silence reads as the
 	 * chat having crashed mid-task.
 	 */
-	private reportStop(post: SessionPost, result: RunResult): void {
+	private reportStop(post: SessionPost, result: RunResult, sessionId: string, runId: string, providerId = '', model = ''): void {
 		if (result.reason === 'done' || !result.detail) {
 			return;
 		}
 		if (result.reason === 'filtered' || result.reason === 'refused' || result.reason === 'stalled' || result.reason === 'error') {
-			post({ type: 'error', message: result.detail });
+			post({ type: 'error', message: result.detail, ...(result.reason === 'stalled' || result.reason === 'error' ? this.continuable(sessionId, runId) : {}), ...this.offerReplacement(result.failure, providerId, model) });
 			return;
 		}
-		post({ type: 'info', message: result.detail });
+		// Stopped at the step or time limit, or cut off: the task can go on from here.
+		post({ type: 'info', message: result.detail, action: 'continue' });
 	}
 
 	/**
@@ -4204,31 +5085,71 @@ ${context.content}` }
 	 * message, matching `handleSlash`'s original "unknown — treat as a normal message"
 	 * contract) both funnel into {@link sendFollowUp}.
 	 */
-	private async handleSlashCommand(sessionId: string, runId: string | undefined, command: string, origin: string): Promise<void> {
+	private async handleSlashCommand(message: WebviewToHost & { sessionId: string; command: string }, origin: string): Promise<void> {
+		const { sessionId, command } = message;
+		if (this.activeRequests.has(sessionId) && startsRun(command)) {
+			// Starting it now would end the run that is going. It waits its turn, like anything
+			// else typed meanwhile. Not for a phone: this queue is drained as the desktop user's.
+			if (origin !== WEBVIEW_SINK_ID) {
+				this.bus.postTo(origin, { type: 'error', sessionId, message: 'A run is in progress in this chat. Send that again when it has finished.' });
+				return;
+			}
+			this.sessionStore.enqueue(sessionId, command);
+			this.persistSessionState(sessionId);
+			this.postSessions();
+			return;
+		}
 		const effects = this.buildSlashEffects(sessionId, origin, await this.buildSkillsSnapshot());
 		// See `runSlash`'s own doc on why this boundary must be re-applied here, per-command,
 		// rather than trusted from `isRemoteAllowed('slash')` alone — same local/local-only
 		// check `guardrailsForRun` uses for the approval floor.
-		const result = runSlash(command, effects, origin !== WEBVIEW_SINK_ID);
-		if (result.handled) {
-			if (result.denied) {
-				this.bus.postTo(origin, { type: 'error', sessionId, message: `"${command.trim().split(/\s/, 1)[0]}" isn't available from a remote device.` });
-				return;
-			}
-			if (result.sendRest) {
-				await this.sendFollowUp(sessionId, runId, result.sendRest, origin);
-			}
+		const result: SlashResult = runSlash(command, effects, origin !== WEBVIEW_SINK_ID, !!message.context || !!message.images?.length || !!message.mentions?.length);
+		if (result.denied) {
+			this.bus.postTo(origin, { type: 'error', sessionId, message: `"${command.trim().split(/\s/, 1)[0]}" isn't available from a remote device.` });
 			return;
 		}
-		await this.sendFollowUp(sessionId, runId, command, origin);
+		if (result.handled && !result.sendRest) {
+			return;
+		}
+		if (result.withChanges) {
+			const changes = await this.uncommittedChanges(sessionId);
+			if (typeof changes === 'string') {
+				this.sessionPost(sessionId)({ type: 'info', message: changes });
+				return;
+			}
+			message.context = changes;
+		}
+		const skill = result.handled ? undefined : await this.skillMessage(command);
+		if (skill) {
+			message.context = message.context ? { label: `${skill.context.label} + ${message.context.label}`, content: `${skill.context.content}\n\n${message.context.content}` } : skill.context;
+		}
+		await this.sendFollowUp(sessionId, message.runId, result.sendRest ?? skill?.text ?? command, origin, message, result.once);
+	}
+
+	/** The chat's uncommitted changes as an attachment for `/review`, or why there is nothing to attach. */
+	private async uncommittedChanges(sessionId: string): Promise<AttachedContext | string> {
+		const worktree = this.sessionStore.getSession(sessionId)?.worktree;
+		const folder = worktree && fs.existsSync(worktree.path) ? worktree.path : projectFolders()?.[0]?.uri.fsPath;
+		if (!folder || !vscode.workspace.isTrusted) {
+			return 'Open a project folder you trust to review its changes.';
+		}
+		const snapshot = await snapshotTree(folder);
+		if (!snapshot.sections) {
+			return snapshot.why === 'timeout' ? 'Reading the project\'s changes took too long, so there is nothing to review.' : 'This folder is not a git repository, so there are no changes to review.';
+		}
+		if (!snapshot.sections.length) {
+			return 'There are no uncommitted changes to review.';
+		}
+		return { label: 'Uncommitted changes', content: `Uncommitted changes (git diff against the last commit, new files included):\n\n${renderSections(snapshot.sections, 200_000)}` };
 	}
 
 	/**
 	 * `/compact`: summarizes the tab's older turns now, with the model the tab is set to, using
 	 * the same summarizer and store arithmetic as the automatic path in {@link compactHistory}.
+	 * Runs as a run of the chat: Stop ends it, and what is typed meanwhile waits for it.
 	 */
-	private async compactSession(sessionId: string, origin: string): Promise<void> {
-		const say = (message: string) => this.bus.postTo(origin, { type: 'info', sessionId, message });
+	private async compactSession(sessionId: string, origin: string, focus = ''): Promise<void> {
+		const say = (message: string) => this.tell(origin, sessionId, message);
 		const session = this.sessionStore.getSession(sessionId);
 		if (!session) {
 			return;
@@ -4239,75 +5160,109 @@ ${context.content}` }
 			say('The Claude Code engine manages this chat\'s context itself and compacts it automatically when it fills, so there is nothing to do here.');
 			return;
 		}
-		if (this.activeRequests.has(sessionId) || session.streaming) {
+		if (this.activeRequests.has(sessionId)) {
 			say('A run is in progress in this tab; compact once it finishes.');
 			return;
 		}
-		// A second /compact (or one from another client) while the first is summarizing would
-		// apply the same replaced-count twice and skip turns that were never summarized.
-		if (this.compacting.has(sessionId)) {
-			say('This chat is already being compacted.');
-			return;
-		}
-		this.compacting.add(sessionId);
+		const runId = newRunId();
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), COMPACT_TIMEOUT_MS);
+		const started = Date.now();
+		this.activeRequests.set(sessionId, controller);
+		this.queueDrains.runStarted(sessionId, runId);
+		this.sessionStore.beginRun(sessionId, session.mode, runId);
+		const post = this.sessionPost(sessionId, runId);
+		// `housekeeping`: it answers nothing and changes no file, so the last run's Undo stays.
+		post({ type: 'runStart', mode: session.mode, housekeeping: true });
+		this.declareSteerable(sessionId, runId, false, post);
 		try {
-			await this.compactSessionNow(sessionId, origin, session);
+			post({ type: 'info', message: await this.compactSessionNow(sessionId, session, focus.trim().slice(0, 1_000), controller.signal, post) });
+		} catch (err) {
+			if (!controller.signal.aborted) {
+				post({ type: 'error', message: `Could not compact the conversation: ${err instanceof Error ? err.message : String(err)}` });
+			}
 		} finally {
-			this.compacting.delete(sessionId);
+			clearTimeout(timer);
+			if (this.activeRequests.get(sessionId) === controller) {
+				this.activeRequests.delete(sessionId);
+				if (controller.signal.aborted) {
+					post({ type: 'info', message: Date.now() - started >= COMPACT_TIMEOUT_MS ? 'Compacting took too long and was given up. Nothing was changed.' : 'Compacting was stopped. Nothing was changed.' });
+				}
+				this.endSessionRun(sessionId, runId);
+				post({ type: 'done' });
+			}
 		}
 	}
 
-	/** Chats with a `/compact` in flight; see {@link compactSession}. */
-	private readonly compacting = new Set<string>();
-
-	/** The model call and store update of {@link compactSession}, run under its guard. */
-	private async compactSessionNow(sessionId: string, origin: string, session: SessionState): Promise<void> {
-		const say = (message: string) => this.bus.postTo(origin, { type: 'info', sessionId, message });
-		const providerId = session.provider && session.provider !== AUTO_PROVIDER ? session.provider : this.registry.getDefaultProviderId();
+	/** The model call and store update of {@link compactSession}. Returns what to tell the user. */
+	private async compactSessionNow(sessionId: string, session: SessionState, focus: string, signal: AbortSignal, post: SessionPost): Promise<string> {
+		let providerId = session.provider || this.registry.getDefaultProviderId();
+		let model = session.model?.trim() ?? '';
+		if (providerId === AUTO_PROVIDER) {
+			// The planning model, as every other question to an Auto chat that is not an agent run.
+			const planner = await this.router.resolveRole('plan');
+			if (!planner.ready) {
+				return `Could not compact this Auto chat: ${planner.problem}`;
+			}
+			({ providerId, model } = planner);
+		}
 		const provider = this.registry.getProvider(providerId);
 		if (!provider) {
-			say(`Unknown provider: ${providerId}`);
-			return;
+			return `Unknown provider: ${providerId}`;
 		}
-		const model = session.model?.trim() || this.registry.getModel(providerId);
-		const history = this.sanitizeHistory(this.sessionStore.sendableMessages(sessionId));
+		model ||= this.registry.getModel(providerId);
+		const basis = this.sessionStore.compactionBasis(sessionId);
+		const history = withoutOldImages(this.sanitizeHistory(this.sessionStore.sendableMessages(sessionId)), entrySupportsVision(provider.info, this.modelCache.get(providerId), model));
 		// Shaped like an assembled request ([system, …history]) so `replaced` lands in the terms
 		// the store's arithmetic expects — see SessionStore.applyCompaction.
 		const assembled: ChatMessage[] = [{ role: 'system', content: '' }, ...history];
-		const controller = new AbortController();
 		const params = {
 			model,
 			apiKey: (await this.registry.getApiKey(providerId)) ?? '',
 			baseUrl: this.registry.getBaseUrl(providerId),
 			maxTokens: this.effectiveMaxTokens('ask', false, providerId, model),
-			signal: controller.signal,
+			signal,
 		};
 		const trimBudget = this.configuredContextTokens(model, params.maxTokens, providerId);
 		if (!hasTurnsToCompact(assembled, 2)) {
-			say('Not enough conversation to compact yet.');
-			return;
+			return 'Not enough conversation to compact yet.';
 		}
-		say('Compacting this conversation…');
+		let problem = '';
 		const res = await compactMessages(assembled, async (toSummarize, maxTokens) => {
 			let text = '';
+			const last = toSummarize.at(-1);
+			const messages = focus && last
+				? [...toSummarize.slice(0, -1), { ...last, content: `${last.content}\n\nThe user asked to keep this in particular, in full detail: ${focus}` }]
+				: toSummarize;
 			let truncated = false;
-			await withProviderResilience(this.registry, providerId, model, async apiKey => {
-				text = '';
-				truncated = (await provider.streamChat({ ...params, apiKey, messages: toSummarize, maxTokens, onToken: delta => { text += delta; } }))?.truncated === true;
-			});
+			try {
+				await withProviderResilience(this.registry, providerId, model, async apiKey => {
+					text = '';
+					truncated = (await provider.streamChat({ ...params, apiKey, messages, maxTokens: maxTokens + summaryThinkingRoom(providerId, model), onToken: delta => { text += delta; } }))?.truncated === true;
+				});
+			} catch (err) {
+				problem = err instanceof Error ? err.message : String(err);
+				throw err;
+			}
 			return { text: stripThinking(text), truncated };
 		}, 2, Math.max(1_000, trimBudget - SUMMARY_MAX_TOKENS));
+		if (signal.aborted) {
+			throw new DOMException('Aborted', 'AbortError');
+		}
 		if (!res) {
-			say(canCompact(assembled, 2)
-				? 'Could not compact the conversation (the summarizer failed). Nothing was changed.'
-				: 'This conversation is already short: a summary would not make it shorter. Nothing was changed.');
-			return;
+			return problem || canCompact(assembled, 2)
+				? `Could not compact the conversation${problem ? `: ${problem}` : ' (the summarizer failed)'}. Nothing was changed.`
+				: 'This conversation is already short: a summary would not make it shorter. Nothing was changed.';
 		}
 		const summary = res.summary.content;
-		this.sessionStore.applyCompaction(sessionId, summary, res.replaced);
-		this.persistSessionState();
-		this.bus.postTo(origin, { type: 'compacted', sessionId, summary, replaced: res.replaced });
-		say(`Compacted ${res.replaced} earlier message(s) (~${Math.round(res.before / 1000)}k → ~${Math.round(res.after / 1000)}k tokens).`);
+		if (!this.sessionStore.applyCompaction(sessionId, summary, res.replaced, basis)) {
+			return 'The conversation changed while it was being summarized, so the summary was not used.';
+		}
+		// What the tools returned in earlier messages goes with the turns it belonged to: that is most of what there is to free.
+		this.toolReplay.forget(sessionId);
+		this.refreshContextUse(sessionId);
+		post({ type: 'compacted', summary, replaced: res.replaced, compactedBefore: this.sessionStore.compactedBefore(sessionId) });
+		return `Compacted ${res.replaced} earlier message(s) (~${Math.round(res.before / 1000)}k → ~${Math.round(res.after / 1000)}k tokens).`;
 	}
 
 	/**
@@ -4351,14 +5306,9 @@ ${context.content}` }
 					this.activeRequests.get(result.abortSessionId)?.abort();
 				}
 				this.persistSessionState();
-				void this.persistAndPostHistory();
+				this.postHistory();
 				this.postSessions();
 				this.postTranscript(result.newId);
-			},
-			slashInline: (command, text) => {
-				if (INLINE_KINDS.includes(command as InlineKind)) {
-					void this.runInline(command as InlineKind, text || undefined);
-				}
 			},
 			setSkill: id => { void this.setActiveSkill(id); },
 			createSkill: () => { void vscode.commands.executeCommand('stormcoder.createSkill'); },
@@ -4368,36 +5318,40 @@ ${context.content}` }
 				void this.postMcpStatus();
 			},
 			openMcpSettings: () => { this.openSettingsWindow(); },
-			reply: text => { this.bus.postTo(origin, { type: 'info', sessionId, message: text }); },
-			compact: () => { void this.compactSession(sessionId, origin); },
+			reply: text => { this.tell(origin, sessionId, text); },
+			compact: focus => { void this.compactSession(sessionId, origin, focus); },
 			compare: prompt => { void this.compareModels(sessionId, prompt, origin); },
-			memory: args => { void this.handleMemorySlash(args, text => this.bus.postTo(origin, { type: 'info', sessionId, message: text }), sessionId); },
+			memory: args => { void this.handleMemorySlash(args, text => this.tell(origin, sessionId, text), sessionId); },
+			effort: args => { this.tell(origin, sessionId, this.effortCommand(sessionId, args)); },
+			context: () => { void this.contextReport(sessionId).then(text => this.tell(origin, sessionId, text)); },
 			undoRun: () => { void this.undoLastRun(sessionId, origin); },
 			listSkills: () => skillsSnapshot,
 		};
 	}
 
 	/**
-	 * Appends `text` as a new user turn on the session's own transcript, then runs it through
-	 * the normal send pipeline — `handleSend` reads the session's history back via
-	 * `SessionStore.sendableMessages`, so appending here first is what makes this "the same
-	 * path handleSend uses" rather than a second, parallel send mechanism. Used both for a
-	 * slash command's piggybacked message (`/ask hello`) and for the "unknown slash command —
-	 * treat as a normal message" fallback.
+	 * Sends `text` as a new turn of the chat, with the mode and model the chat is set to, through
+	 * the same path as a typed message. Used for a slash command's piggybacked message
+	 * (`/ask hello`) and canned tasks, and for a line that turned out to be no command. No client
+	 * shows the turn itself — the typed text was a command, which every client forwards without
+	 * rendering — so every client, the origin included, is told of it. `carried` is what was
+	 * attached to the command; `once` a mode for this message only.
 	 */
-	private async sendFollowUp(sessionId: string, runId: string | undefined, text: string, origin: string): Promise<void> {
+	private async sendFollowUp(sessionId: string, runId: string | undefined, text: string, origin: string, carried?: WebviewToHost, once?: ChatMode): Promise<void> {
 		const session = this.sessionStore.getSession(sessionId);
-		// No client echoed this turn itself — the typed text was a slash command, which every
-		// client forwards without rendering — so every client, the origin included, is told.
-		this.appendUserTurn(sessionId, runId ?? '', text, undefined, undefined);
 		await this.handleSend({
 			type: 'send',
 			sessionId,
 			runId,
-			mode: session?.mode ?? 'ask',
+			mode: once ?? session?.mode ?? 'ask',
 			provider: session?.provider,
 			model: session?.model,
-		}, origin);
+			text,
+			context: carried?.context,
+			images: carried?.images,
+			mentions: carried?.mentions,
+			fromQueue: carried?.fromQueue,
+		}, origin, { unechoed: true, once: once !== undefined });
 	}
 
 	/**
@@ -4405,18 +5359,18 @@ ${context.content}` }
 	 * full plan → implement → review pipeline across the role-routed models; otherwise
 	 * it routes to the single best role model (plan for Ask/Plan, code for inline edits).
 	 */
-	private async handleAutoSend(requestedMode: ChatMode, message: WebviewToHost, sessionId: string, runId: string, origin: string): Promise<void> {
+	private async handleAutoSend(requestedMode: ChatMode, message: WebviewToHost, sessionId: string, runId: string, origin: string, controller: AbortController, how: SendOptions): Promise<void> {
 		// Own call, not threaded from `handleSend`: Auto is reachable both from `handleSend`'s
 		// branch and (via `sendFollowUp`) from a slash command, and each of those already
 		// forwards its own `origin` down to here rather than to a `Guardrails` value computed
 		// too early to see it.
-		const guardrails = this.guardrailsForRun(origin);
+		const guardrails = this.guardrailsForRun(origin, sessionId);
 		// See handleSend's equivalent computation for why the store is preferred once it
 		// knows this session (guaranteed by now — `handleSend` seeds and appends the new turn
 		// unconditionally before it ever reaches this Auto branch); `message.messages` is a
 		// legacy fallback only, unused by the current webview.
 		const fromStore = this.sessionStore.getSession(sessionId) ? this.sessionStore.sendableMessages(sessionId) : undefined;
-		const history: ChatMessage[] = this.sanitizeHistory(fromStore ?? message.messages ?? []);
+		let history: ChatMessage[] = this.sanitizeHistory(fromStore ?? message.messages ?? []);
 		// A greeting has no work in it to plan, implement or review: the pipeline spent
 		// three model calls and printed three phase headers to say hello back. It takes the
 		// single-model path below instead, which is what Ask already does here.
@@ -4425,9 +5379,8 @@ ${context.content}` }
 		// *go ahead with what you just proposed* — skipping the pipeline for one of those
 		// would answer approval by doing nothing at all.
 		const request = history.at(-1);
-		const greeting = requestedMode === 'agent' && !message.context
-			&& request?.role === 'user' && !request.images?.length
-			&& smallTalkKind(request.content) === 'greeting';
+		const talkKind = !message.context && request?.role === 'user' && !request.images?.length ? smallTalkKind(request.content) : undefined;
+		const greeting = requestedMode === 'agent' && talkKind === 'greeting';
 		const mode: ChatMode = greeting ? 'ask' : requestedMode;
 		const post = this.sessionPost(sessionId, runId);
 		const fail = (text: string) => { post({ type: 'error', message: text }); };
@@ -4446,11 +5399,7 @@ ${context.content}` }
 		// recorded instead, the same placeholder the webview's own (still-global, see
 		// `SessionStore.setSessionConfig`'s doc) provider/model fields would show while Auto
 		// is selected.
-		this.trackSessionSend(sessionId, mode, AUTO_PROVIDER, message.model ?? '');
-
-		this.activeRequests.get(sessionId)?.abort();
-		const controller = new AbortController();
-		this.activeRequests.set(sessionId, controller);
+		this.trackSessionSend(sessionId, how.once ? undefined : requestedMode, AUTO_PROVIDER, message.model ?? '');
 
 		// What each role *actually* ran on, for the closing summary. Recorded per phase rather
 		// than from the pre-flight resolution because a role can fall back mid-run: the model
@@ -4464,6 +5413,7 @@ ${context.content}` }
 			});
 		};
 
+		const autoWorkLog = new WorkLog();
 		try {
 			const editTarget = this.takeEditTarget(mode, !!message.inline);
 			const context = await this.resolveContext(mode, message.context, 0, editTarget);
@@ -4472,7 +5422,7 @@ ${context.content}` }
 			if (mode === 'agent') {
 				const maxSteps = this.configuredMaxSteps();
 				this.warmCommandUndo();
-				await this.mcp.ensureStarted();
+				await this.prepareMcp(sessionId, post, controller.signal);
 				const approver = this.approverFor(sessionId, runId, controller.signal);
 				const orchestrator = new AutoOrchestrator(this.registry, this.router, approver, maxSteps, this.mcp,
 					id => this.modelCache.get(id),
@@ -4496,10 +5446,10 @@ ${context.content}` }
 				// same mid-run steering box. Stragglers from a previous run in this tab go;
 				// what was typed into this one is kept for the implementer to drain.
 				this.dropForeignSteering(sessionId, runId);
-				const base = await this.basePrompts(sessionId);
+				const base = await this.basePrompts(sessionId, undefined, true);
 				// `stormcoder.persona.compactPrompt`, as `systemPrompts` applies it everywhere else.
 				const compactSetting = this.compactPromptSetting();
-				const autoWorkLog = new WorkLog();
+				history = await this.compactForAuto(history, base, contextText, post, sessionId, controller.signal);
 				await orchestrator.run(
 					{
 						history, contextText, signal: controller.signal,
@@ -4507,6 +5457,13 @@ ${context.content}` }
 						compactBaseSystemPrompt: compactSetting === 'never' ? undefined : base.compact,
 						forceCompactPrompt: compactSetting === 'always',
 						thinking: vscode.workspace.getConfiguration('stormcoder').get<boolean>('persona.thinking') !== false,
+						skills: await this.runSkills(),
+						onContext: (a, parts) => {
+							const used = this.registry.getProvider(a.providerId);
+							if (used) {
+								this.noteContext(sessionId, used, a.model, this.configuredContextTokens(a.model, this.registry.getMaxTokens(), a.providerId), parts);
+							}
+						},
 						steering: () => this.drainSteering(sessionId, runId),
 					},
 					{
@@ -4539,8 +5496,8 @@ ${context.content}` }
 						},
 						onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
 						onToolEnd: (call, result, isError, parentCallId) => {
-							if (!parentCallId) { autoWorkLog.record(call, result, isError); }
-							post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId });
+							this.logWork(sessionId, runId, autoWorkLog, call, result, isError, parentCallId);
+							post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) });
 						},
 						note: text => post({ type: 'info', message: text }),
 						onTodos: items => post({ type: 'todos', items }),
@@ -4548,7 +5505,6 @@ ${context.content}` }
 				);
 				stepThinking?.flush();
 				flushPhaseText();
-				this.sessionStore.attachWorkNotes(sessionId, autoWorkLog.render());
 				await this.journalRun(history, autoWorkLog);
 				// Suggestions are asked of the planning model: it is the one the user picked for judgement.
 				try {
@@ -4566,12 +5522,11 @@ ${context.content}` }
 				// Vision is a routing constraint, not a late failure: an attached image steers
 				// Auto to a model that can read it instead of erroring out on the one it picked.
 				const needs = { vision: !!history.at(-1)?.images?.length };
-				const prompts = await this.systemPrompts(mode, !!message.inline, false, sessionId);
-				const messages: ChatMessage[] = [{ role: 'system', content: prompts.full }];
-				if (contextText) {
-					messages.push(contextTurn(contextText));
-				}
-				messages.push(...history);
+				// The same as a named model gets in this mode: with tools it reads the project before
+				// it answers or plans, and it is told so; without them it is told to work from the text.
+				const plain = await this.systemPrompts(mode, !!message.inline, false, sessionId);
+				const reading = (mode === 'ask' || mode === 'plan') && !talkKind ? await this.systemPrompts(mode, false, true, sessionId) : undefined;
+				history = await this.compactForAuto(history, plain, contextText, post, sessionId, controller.signal);
 				// Candidates, not a single pick: an inferred model that this account can't
 				// serve must fall back here exactly as it does inside the Agent pipeline,
 				// or the same routing decision succeeds in one mode and hard-fails in another.
@@ -4588,14 +5543,26 @@ ${context.content}` }
 						return;
 					}
 					announce(role, a, true);
+					const useTools = !!reading && !!provider.runAgentStep && this.modelToolCapable(a.providerId, provider, a.model);
+					const prompts = useTools ? reading : plain;
+					const messages: ChatMessage[] = [
+						{ role: 'system', content: prompts.full },
+						...(contextText ? [contextTurn(contextText)] : []),
+						...withoutOldImages(history, entrySupportsVision(provider.info, this.modelCache.get(a.providerId), a.model)),
+					];
 					try {
-						await this.runStreaming(provider, messages, {
+						const params = {
 							model: a.model,
 							apiKey: (await this.registry.getApiKey(a.providerId)) ?? '',
 							baseUrl: this.registry.getBaseUrl(a.providerId),
 							maxTokens: this.effectiveMaxTokens(mode, !!message.inline, a.providerId, a.model),
 							signal: controller.signal,
-						}, mode, post, sessionId, prompts.compact, editTarget);
+						};
+						if (useTools) {
+							this.reportStop(post, await this.runReadOnlyAgent(provider, messages, params, post, sessionId, runId, contextText ? 3 : 2, prompts.compact, guardrails), sessionId, runId);
+						} else {
+							await this.runStreaming(provider, messages, params, mode, post, sessionId, prompts.compact, editTarget);
+						}
 						break;
 					} catch (err) {
 						// The same rule the Auto pipeline's own phases fall back by — see `nextCandidate`.
@@ -4610,7 +5577,7 @@ ${context.content}` }
 			}
 		} catch (err) {
 			if (!isAbortError(err)) {
-				post({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+				post({ type: 'error', message: err instanceof Error ? err.message : String(err), ...this.continuable(sessionId, runId) });
 			}
 		} finally {
 			// Superseded runs must not close the session out from under their replacement: only the
@@ -4623,13 +5590,14 @@ ${context.content}` }
 				// bouncing one here would start a fresh run out of the press that was meant
 				// to end all of it. Aborted, the text simply stays in the transcript.
 				if (!controller.signal.aborted) {
-					this.bounceUndelivered(sessionId, runId, post);
+					this.bounceUndelivered(sessionId, runId);
 				}
 				this.steerQueues.delete(sessionId);
 			}
 			this.clearSteerable(sessionId, runId);
+			this.sessionStore.attachWorkNotes(sessionId, autoWorkLog.render(), runId);
 			if (owns) {
-				this.endSessionRun(sessionId);
+				this.endSessionRun(sessionId, runId);
 				this.announceCheckpoint(sessionId, runId, post);
 			}
 			// Auto picks the models, so the run has to say which ones it picked — the per-phase
@@ -4645,6 +5613,42 @@ ${context.content}` }
 				post({ type: 'done' });
 			}
 		}
+	}
+
+	/** Notes a finished tool call for the run's digest, and keeps the digest so far with the chat in case the run never gets to its end. */
+	private logWork(sessionId: string, runId: string, workLog: WorkLog, call: Parameters<WorkLog['record']>[0], result: string, isError: boolean, parentCallId?: string): void {
+		if (parentCallId) {
+			workLog.recordDelegate(call, isError);
+			return;
+		}
+		workLog.record(call, result, isError);
+		const session = this.sessionStore.getSession(sessionId);
+		if (session?.runId === runId) {
+			session.runNotes = workLog.render();
+		}
+	}
+
+	/**
+	 * The automatic compaction of a named model's chat, for an Auto chat: judged and summarized with
+	 * the planning model, before any phase starts. Without it a long Auto chat resent everything to
+	 * every phase until the lossy trim began to drop turns.
+	 */
+	private async compactForAuto(history: ChatMessage[], prompts: { full: string; compact?: string }, contextText: string | undefined, post: SessionPost, sessionId: string, signal: AbortSignal): Promise<ChatMessage[]> {
+		const [planner] = await this.router.resolveRoleCandidates('plan', {});
+		const provider = planner?.ready ? this.registry.getProvider(planner.providerId) : undefined;
+		if (!planner || !provider) {
+			return history;
+		}
+		const head: ChatMessage[] = [{ role: 'system', content: prompts.full }, ...(contextText ? [contextTurn(contextText)] : [])];
+		const compacted = await this.compactHistory(provider, [...head, ...withoutOldImages(history, entrySupportsVision(provider.info, this.modelCache.get(planner.providerId), planner.model))], head.length + 1, {
+			model: planner.model,
+			apiKey: (await this.registry.getApiKey(planner.providerId)) ?? '',
+			baseUrl: this.registry.getBaseUrl(planner.providerId),
+			maxTokens: this.effectiveMaxTokens('ask', false, planner.providerId, planner.model),
+			signal,
+		}, post, sessionId, prompts.compact);
+		// Unchanged unless it was compacted, so a model that can see images still gets them.
+		return compacted.length < head.length + history.length ? compacted.slice(head.length) : history;
 	}
 
 	private async runStreaming(
@@ -4665,6 +5669,9 @@ ${context.content}` }
 		let truncated = false;
 		let compactPrompt = false;
 		const contextBudget = this.configuredContextTokens(params.model, params.maxTokens, provider.info.id);
+		const system = messages[0]?.role === 'system' ? estimateTokens(messages[0].content) : 0;
+		const parts = { system, tools: 0, chat: estimateMessagesTokens(messages) - system };
+		this.noteContext(sessionId, provider, params.model, contextBudget, parts);
 		try {
 			// Trims to the budget and, if the backend still refuses the request as too big,
 			// retries once inside the ceiling it named. Shared with the Auto pipeline's text
@@ -4687,6 +5694,7 @@ ${context.content}` }
 		// succeeded — the same "after a successful request" hook point `keyResilienceOptions`
 		// uses for the agent-loop path.
 		this.maybeNoticeRateLimit(provider, params.model, post);
+		this.noteContext(sessionId, provider, params.model, contextBudget, parts);
 		if (compactPrompt) {
 			this.noticeCompactPrompt(provider.info.id, params.model,
 				`${params.model}'s request budget (~${Math.round(contextBudget / 1000)}k tokens) is too small for the full instructions, so it is sent the compact prompt: condensed instructions, project rules shortened, active skills left out.`, post);
@@ -4799,10 +5807,10 @@ ${context.content}` }
 	private keyResilienceOptions(provider: ChatProvider, model: string, post: SessionPost): Pick<AgentOptions, 'onKeyFailure' | 'onStepSuccess'> {
 		const providerId = provider.info.id;
 		return {
-			onKeyFailure: async (message, failedKey) => {
-				this.registry.cooldowns.markCooldown(providerId, model, message);
-				const rotated = await this.registry.rotateApiKey(providerId, failedKey, message);
-				return rotated ? (await this.registry.getApiKey(providerId)) ?? '' : undefined;
+			onKeyFailure: async (message, failedKey, error) => {
+				this.registry.cooldowns.markCooldown(providerId, model, error ?? message);
+				const rotated = await this.registry.rotateApiKey(providerId, failedKey, error ?? message, model);
+				return rotated ? (await this.registry.getApiKey(providerId, model)) ?? '' : undefined;
 			},
 			onStepSuccess: () => {
 				this.registry.noteApiKeySuccess(providerId);
@@ -4911,6 +5919,110 @@ ${context.content}` }
 		return { ok: true, delivered: 'queued' };
 	}
 
+	/** What fills each chat's context, as of its last request; see {@link noteContext}. */
+	private readonly contextUse = new Map<string, ContextUsage>();
+	/** The size of the rules, memory and skills in the last full and compact prompt of a chat, in estimated tokens. */
+	private readonly guidanceTokens = new Map<string, { full: number; compact: number; compactSystem: number }>();
+
+	/** Where a chat on this model is summarized, in real tokens. */
+	private compactsAt(provider: ChatProvider, model: string, contextBudget: number): number {
+		return compactionThreshold(this.windowFor(provider.info.id, model), contextBudget, provider.info.cachesPrompts ? CACHED_COMPACT_TRIGGER : COMPACT_TRIGGER);
+	}
+
+	/** Takes in what a request of a chat consists of, and tells the desktop window's meter. */
+	private noteContext(sessionId: string, provider: ChatProvider, model: string, contextBudget: number, parts: RequestParts): void {
+		const guidance = this.guidanceTokens.get(sessionId);
+		const rules = !guidance ? 0 : parts.system <= guidance.compactSystem ? guidance.compact : guidance.full;
+		const known = this.contextUse.get(sessionId);
+		const next = contextUsage(parts, rules, tokenRatio(provider.info.id, model), model, this.compactsAt(provider, model, contextBudget),
+			contextWindowFor(model, this.modelCache.get(provider.info.id), vscode.workspace.getConfiguration('stormcoder').get<number>('agent.maxContextTokens')));
+		if (known && JSON.stringify(known) === JSON.stringify(next)) {
+			return;
+		}
+		this.setContextUse(sessionId, next);
+	}
+
+	/** Shows a chat's meter as `usage`, or takes it away. The desktop's alone: a phone has no room for it. */
+	private setContextUse(sessionId: string, usage: ContextUsage | undefined): void {
+		if (usage) {
+			this.contextUse.delete(sessionId);
+			this.contextUse.set(sessionId, usage);
+			for (const old of [...this.contextUse.keys()].filter(id => !this.sessionStore.getSession(id))) {
+				this.contextUse.delete(old);
+				this.guidanceTokens.delete(old);
+			}
+		} else if (!this.contextUse.delete(sessionId)) {
+			return;
+		}
+		this.bus.postTo(WEBVIEW_SINK_ID, { type: 'contextUsage', sessionId, usage: usage ?? null });
+	}
+
+	/** After the chat's own turns changed without a request (a summary, an edit), the meter follows them. */
+	private refreshContextUse(sessionId: string): void {
+		const known = this.contextUse.get(sessionId);
+		const history = this.sessionStore.sendableMessages(sessionId);
+		if (!known || !history.length) {
+			this.setContextUse(sessionId, undefined);
+			return;
+		}
+		const chat = estimateMessagesTokens(this.sanitizeHistory(history));
+		this.setContextUse(sessionId, { ...known, used: known.used - known.parts.chat + chat, parts: { ...known.parts, chat } });
+	}
+
+	/** `/context`: what fills this chat's context, from its last request or, before there is one, from what the next would carry. */
+	private async contextReport(sessionId: string): Promise<string> {
+		if (this.engineHost.enabled) {
+			return 'The Claude Code engine manages this chat\'s context itself, so Stormcoder has no figures for it.';
+		}
+		const known = this.contextUse.get(sessionId);
+		if (known) {
+			return describeContextUsage(known);
+		}
+		const session = this.sessionStore.getSession(sessionId);
+		const providerId = session?.provider && session.provider !== AUTO_PROVIDER ? session.provider : this.registry.getDefaultProviderId();
+		const provider = this.registry.getProvider(providerId);
+		if (!session || !provider) {
+			return 'Pick a model first: how much fits depends on it.';
+		}
+		const model = session.provider === providerId && session.model?.trim() || this.registry.getModel(providerId);
+		const budget = this.configuredContextTokens(model, this.effectiveMaxTokens(session.mode, false, providerId, model), providerId);
+		const tools = session.mode === 'agent' || this.modelToolCapable(providerId, provider, model);
+		const prompts = await this.systemPrompts(session.mode, false, tools && session.mode !== 'agent', sessionId, budget);
+		this.noteContext(sessionId, provider, model, budget, {
+			system: estimateTokens(prompts.full), tools: tools ? TOOL_DEFINITION_TOKENS : 0,
+			chat: estimateMessagesTokens(this.sanitizeHistory(this.sessionStore.sendableMessages(sessionId))),
+		});
+		const usage = this.contextUse.get(sessionId);
+		return usage ? describeContextUsage(usage) : 'There is nothing to measure yet.';
+	}
+
+	/** What {@link ToolReplay} needs to know about the model a request goes to. */
+	private replayTarget(provider: ChatProvider, model: string, contextBudget: number): ReplayTarget {
+		return { provider: provider.info.id, model, budget: inEstimate(provider.info.id, model, contextBudget), cached: !!provider.info.cachesPrompts };
+	}
+
+	/**
+	 * Puts the calls and results of earlier messages back into an assembled request, in place, as far
+	 * as that leaves the chat clear of being summarized. `head` is where the chat's own turns begin.
+	 */
+	private replayTools(provider: ChatProvider, model: string, sessionId: string, runIds: readonly (string | undefined)[], messages: ChatMessage[], head: number, contextBudget: number): void {
+		const target = this.replayTarget(provider, model, contextBudget);
+		const trigger = provider.info.cachesPrompts ? CACHED_COMPACT_TRIGGER : COMPACT_TRIGGER;
+		const threshold = compactionThreshold(inEstimate(provider.info.id, model, this.windowFor(provider.info.id, model)), target.budget, trigger);
+		// Room for the tool definitions and for the work of this message itself.
+		const room = Math.floor(threshold * 0.75) - estimateMessagesTokens(messages) - TOOL_DEFINITION_TOKENS;
+		const request = messages[messages.length - 1];
+		const state = messages[messages.length - 2];
+		const stated = state && messages.length - 1 - head === runIds.length ? state : undefined;
+		const history = messages.slice(head).filter(m => m !== stated);
+		const woven = this.toolReplay.weave(sessionId, history, runIds, target, room);
+		if (woven.length === history.length) {
+			return;
+		}
+		messages.splice(head, messages.length - head, ...woven.slice(0, -1),
+			...(stated ? [{ ...stated, content: `${stated.content}\n${OLD_RESULTS_NOTE}` }] : []), request);
+	}
+
 	/**
 	 * Runs Ask/Plan with the read-only tool loop: the model can read, list and search
 	 * workspace files to ground its answer or plan, but gets no write/command tools.
@@ -4930,6 +6042,8 @@ ${context.content}` }
 		const approver = this.approverFor(sessionId, runId, params.signal);
 		const runner = new AgentRunner(provider, approver, Math.min(configured, MAX_READ_ONLY_STEPS), {
 			readOnly: true,
+			onContext: parts => this.noteContext(sessionId, provider, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id), parts),
+			skills: await this.runSkills(),
 			guardrails,
 			maxContextTokens: this.configuredContextTokens(params.model, params.maxTokens, provider.info.id),
 			contextWindow: this.windowFor(provider.info.id, params.model),
@@ -4941,7 +6055,8 @@ ${context.content}` }
 		});
 		let stepThinking: ThinkingStreamParser | undefined;
 		const workLog = new WorkLog();
-		const outcome = await runner.run(messages, params, {
+		try {
+			return await runner.run(messages, params, {
 			onStepStart: () => { stepThinking = new ThinkingStreamParser(text => post({ type: 'token', delta: text })); post({ type: 'agentStepStart' }); },
 			onToken: delta => stepThinking?.push(delta),
 			onStepEnd: content => {
@@ -4954,11 +6069,14 @@ ${context.content}` }
 			},
 			onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
 			onToolEnd: (call, result, isError, parentCallId) =>
-				{ if (!parentCallId) { workLog.record(call, result, isError); } post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId }); },
+				{ this.logWork(sessionId, runId, workLog, call, result, isError, parentCallId); post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) }); },
 			onNote: text => post({ type: 'info', message: text }),
-		});
-		this.sessionStore.attachWorkNotes(sessionId, workLog.render());
-		return outcome;
+			});
+		} finally {
+			// However it ended: "continue" after a Stop starts from what was already read.
+			this.sessionStore.attachWorkNotes(sessionId, workLog.render(), runId);
+			this.toolReplay.record(sessionId, runId, messages, runner.transcript(), this.replayTarget(provider, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id)), params.signal.aborted);
+		}
 	}
 
 	private async runAgent(
@@ -4976,12 +6094,16 @@ ${context.content}` }
 		this.warmCommandUndo();
 		// The runner names the connected MCP tools in each request itself, and only while their
 		// schemas are offered — see `AgentRunner.outgoing`.
-		await this.mcp.ensureStarted();
+		await this.prepareMcp(sessionId, post, params.signal);
 		// Stragglers from an earlier run in this tab only — a correction typed while this
 		// run was assembling its prompt was meant for this run, and is drained below.
 		this.dropForeignSteering(sessionId, runId);
+		const todos = todosToResume(this.sessionStore.getSession(sessionId)?.todos, messages);
 		const runner = new AgentRunner(provider, this.approverFor(sessionId, runId, params.signal), maxSteps, {
+			todos,
 			mcp: this.mcp,
+			onContext: parts => this.noteContext(sessionId, provider, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id), parts),
+			skills: await this.runSkills(),
 			guardrails,
 			maxContextTokens: this.configuredContextTokens(params.model, params.maxTokens, provider.info.id),
 			contextWindow: this.windowFor(provider.info.id, params.model),
@@ -4996,7 +6118,7 @@ ${context.content}` }
 			...this.compactPromptOptions(provider, params.model, post, compactSystem),
 		});
 		let stepThinking: ThinkingStreamParser | undefined;
-		post({ type: 'todos', items: [] });
+		post({ type: 'todos', items: todos });
 		const workLog = new WorkLog();
 		// The agent reads from disk, so a save by the user is a change it cannot otherwise
 		// see: its repeat-read guard would answer the re-read with "nothing has changed
@@ -5017,8 +6139,8 @@ ${context.content}` }
 				},
 				onToolStart: (call, parentCallId) => post({ type: 'toolStart', id: call.id, name: call.name, args: call.args, parentCallId }),
 				onToolEnd: (call, result, isError, parentCallId) => {
-					if (!parentCallId) { workLog.record(call, result, isError); }
-					post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId });
+					this.logWork(sessionId, runId, workLog, call, result, isError, parentCallId);
+					post({ type: 'toolEnd', id: call.id, name: call.name, result, isError, parentCallId, ...this.takeWriteDiff(runId, call, isError) });
 				},
 				onNote: text => post({ type: 'info', message: text }),
 				onTodos: items => post({ type: 'todos', items }),
@@ -5026,7 +6148,8 @@ ${context.content}` }
 		} finally {
 			saves.dispose();
 			// The digest the next turn reads (see WorkLog) and the journal the next session reads.
-			this.sessionStore.attachWorkNotes(sessionId, workLog.render());
+			this.sessionStore.attachWorkNotes(sessionId, workLog.render(), runId);
+			this.toolReplay.record(sessionId, runId, messages, runner.transcript(), this.replayTarget(provider, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id)), params.signal.aborted);
 			await this.journalRun(messages, workLog);
 			if (!params.signal.aborted) {
 				this.proposeMemory(provider, params, messages, workLog, sessionId, post);
@@ -5083,6 +6206,7 @@ ${context.content}` }
 		return requestBudgets({
 			model,
 			maxOutputTokens,
+			headroom: replyHeadroom(maxOutputTokens, outputFloorFor(providerId, model, providerId ? this.modelCache.get(providerId) : undefined)),
 			override: typeof configured === 'number' ? configured : 0,
 			entries: providerId ? this.modelCache.get(providerId) : undefined,
 			stated: providerId ? this.registry.getProvider(providerId)?.rateLimit?.(model)?.requestCeiling : undefined,
@@ -5094,7 +6218,7 @@ ${context.content}` }
 	 * and other gateways report it) over the name-pattern guess.
 	 */
 	private windowFor(providerId: string, model: string): number {
-		return contextWindowFor(model, this.modelCache.get(providerId));
+		return compactionWindowFor(model, this.modelCache.get(providerId), vscode.workspace.getConfiguration('stormcoder').get<number>('agent.maxContextTokens'));
 	}
 
 	/** History arrives from the webview with rendered thinking blocks still in past assistant turns; never re-send those. */
@@ -5129,52 +6253,101 @@ ${context.content}` }
 
 
 	/**
-	 * Seeds the store from what the extension saved last time: the open tabs and their
-	 * transcripts, and the History archive. Nothing did. Both are written on every change, but
-	 * the store started empty on every activation, so after a restart the open tabs were gone
-	 * without even being archived, History entries could not be reopened (`restoreSession`
-	 * looks in the store), and the first tab closed or cleared overwrote the saved archive with
-	 * just itself, deleting every earlier conversation.
+	 * Seeds the store from what was saved last time: the open tabs with their transcripts, and the
+	 * list of closed chats. A run cannot survive a restart, so every restored tab comes back idle;
+	 * one whose run was still going says so and offers to continue.
 	 *
-	 * A run cannot survive a restart, so every restored tab comes back idle. The archive is
-	 * merged from both places it is kept — the session payload and `HISTORY_KEY`, which builds
-	 * before the session payload existed also wrote — by id, newest copy winning.
+	 * Builds up to 1.4.6 kept all of it in the project's state file (and History twice). Whatever
+	 * that file still holds is moved into chat files here, once: a copy of it is kept beside them,
+	 * and it is removed from the state file only after every chat has been written.
 	 */
 	private restoreSessionState(): void {
-		const saved = loadState(this.sessionMemento);
-		const sessions = restoredSessions(saved);
-		if (saved && sessions.length) {
-			this.sessionStore.hydrate({ sessions, activeSessionId: saved.activeSessionId });
+		const found = this.chatFiles.load();
+		const old = loadState(this.sessionMemento);
+		const oldHistory = this.sessionMemento.get<unknown>(ChatViewProvider.HISTORY_KEY, undefined);
+		const have = new Set([...found.sessions.map(s => s.id), ...found.history.map(h => h.id)]);
+		const sessions = [...found.sessions, ...restoredSessions(old).filter(s => !have.has(s.id))];
+		if (sessions.length) {
+			this.sessionStore.hydrate({ sessions, activeSessionId: found.activeSessionId || (typeof old?.activeSessionId === 'string' ? old.activeSessionId : '') });
 		}
-		this.sessionStore.mergeHistory([
-			...(Array.isArray(saved?.history) ? saved.history : []),
-			...((v: unknown): SessionHistoryEntry[] => Array.isArray(v) ? v as SessionHistoryEntry[] : [])(this.context.workspaceState.get<SessionHistoryEntry[]>(ChatViewProvider.HISTORY_KEY) ?? []),
-		]);
+		for (const session of sessions) {
+			if (session.queue?.length) {
+				// Follow-ups left over from before a restart wait to be resumed: nothing says they are still wanted.
+				this.queueDrains.pause(session.id);
+			}
+		}
+		const open = new Set(sessions.map(s => s.id));
+		const closed = [old?.history, oldHistory].flatMap(list => Array.isArray(list) ? list as HistoryEntry[] : [])
+			.filter(h => h && typeof h === 'object' && typeof h.id === 'string' && !have.has(h.id) && !open.has(h.id) && Array.isArray(h.messages))
+			.map(h => ({ ...h, title: typeof h.title === 'string' ? h.title : 'Untitled chat', messages: restoredMessages(h.messages) }));
+		this.sessionStore.mergeHistory([...found.history, ...closed]);
+		if (old === undefined && oldHistory === undefined) {
+			return;
+		}
+		try {
+			this.chatFiles.keepOldState({ sessions: old, history: oldHistory });
+			this.saveChats();
+		} catch (err) {
+			// Everything is still in the old place, so the next start tries again.
+			this.sessionOutput.appendLine(`[chats] could not move the chats to files of their own: ${String(err)}`);
+			return;
+		}
+		void this.sessionMemento.update(PERSISTENCE_KEY, undefined).then(() => this.sessionMemento.update(ChatViewProvider.HISTORY_KEY, undefined));
+	}
+
+	/** Writes the chats that changed (or just `only`). Throws when one could not be written. */
+	private saveChats(only?: string): void {
+		this.chatFiles.save({ sessions: this.sessionStore.getSessions(), activeSessionId: this.sessionStore.getActiveId(), history: this.sessionStore.getHistory() }, only);
 	}
 
 	/**
-	 * Persists {@link sessionStore}'s current state via the Phase 1a `saveState`. Called only
-	 * on a send, a run ending, and the dispatcher cases that mutate tabs directly (create,
-	 * switch, close, clear, restore, adopt) — not on every streamed append, since the
-	 * webview's own persistence is already frequent and doubling it on the host would add a
-	 * synchronous `workspaceState` write per streamed step.
+	 * Persists {@link sessionStore}'s current state: every chat that changed since it was last
+	 * written, or just `only`. Called on a send, a run ending and whatever changes the tabs
+	 * themselves; while a run goes on, {@link saveSoon} calls it every couple of seconds.
 	 */
-	private persistSessionState(): void {
-		void saveState(this.sessionMemento, buildPersistedState(
-			this.sessionStore.getSessions(), this.sessionStore.getActiveId(), this.sessionStore.getHistory())).then(
-			() => { this.saveFailing = false; },
-			err => {
-				console.warn('Stormcoder: could not save chat state.', err);
-				// One notice per streak of failures, not one per save.
-				if (!this.saveFailing) {
-					this.saveFailing = true;
-					this.post({ type: 'error', message: 'Your chats could not be saved, so they may be lost when the app closes. Check free disk space and permissions.' });
-				}
-			});
+	private persistSessionState(only?: string): void {
+		if (this.disposed) {
+			return; // what was going when the app closed is saved as such; its late endings must not undo that
+		}
+		clearTimeout(this.saveTimers.get(only ?? ''));
+		this.saveTimers.delete(only ?? '');
+		try {
+			this.saveChats(only);
+			this.saveFailing = false;
+		} catch (err) {
+			console.warn('Stormcoder: could not save chat state.', err);
+			// One notice per streak of failures, not one per save.
+			if (!this.saveFailing) {
+				this.saveFailing = true;
+				this.post({ type: 'error', message: 'Your chats could not be saved, so they may be lost when the app closes. Check free disk space and permissions.' });
+			}
+		}
 	}
 
 	/** Whether the last attempt to persist chat state failed; see {@link persistSessionState}. */
 	private saveFailing = false;
+	/** Chats with a save on its way; see {@link saveSoon}. */
+	private readonly saveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	private disposed = false;
+
+	/** Saves one chat within {@link SAVE_INTERVAL_MS}, so a crash in the middle of a long run costs seconds of it and not all of it. */
+	private saveSoon(sessionId: string): void {
+		if (!this.saveTimers.has(sessionId) && !this.disposed) {
+			const timer = setTimeout(() => this.persistSessionState(sessionId), SAVE_INTERVAL_MS);
+			timer.unref?.();
+			this.saveTimers.set(sessionId, timer);
+		}
+	}
+
+	/** Saves everything one last time, with any run that is going marked as such: the next start offers to continue it. */
+	private saveForExit(): void {
+		this.persistSessionState();
+		[...this.undoTimers.keys()].forEach(id => this.saveUndo(id));
+		this.disposed = true;
+		for (const timer of this.saveTimers.values()) {
+			clearTimeout(timer);
+		}
+	}
 
 	/**
 	 * Records a `send`'s config/run bookkeeping into the session store, once `providerId`/
@@ -5186,19 +6359,18 @@ ${context.content}` }
 	 * un-compacted tail): reading that back and writing it over the session's raw `messages`
 	 * would permanently bake the synthetic summary turn into the transcript and discard the
 	 * `compactedUpTo` pointer's meaning, corrupting every session that has ever compacted.
-	 * The `if (!getSession)` branch below is now purely defensive — `seedSession` having
-	 * already run makes it unreachable in practice — kept in case a future caller ever invokes
-	 * this without that guarantee, so a broken assumption fails loudly instead of writing
-	 * config onto a session that silently doesn't exist.
+	 * `mode` is what the user picked, `undefined` for a message with a mode of its own (`/review`).
+	 * A session that is gone (its tab was closed meanwhile) is left gone.
 	 */
-	private trackSessionSend(sessionId: string, mode: ChatMode, providerId: string, model: string): void {
-		if (!this.sessionStore.getSession(sessionId)) {
+	private trackSessionSend(sessionId: string, mode: ChatMode | undefined, providerId: string, model: string): void {
+		const session = this.sessionStore.getSession(sessionId);
+		if (!session) {
 			this.logUnknownSession(sessionId);
-			this.sessionStore.seedSession(sessionId, mode);
+			return;
 		}
-		this.sessionStore.setSessionConfig(sessionId, mode, providerId, model);
-		this.sessionStore.beginRun(sessionId, mode);
-		this.persistSessionState();
+		// Never the internal 'edit' mode of an editor action, which no picker can show.
+		this.sessionStore.setSessionConfig(sessionId, mode === undefined || mode === 'edit' ? session.mode : mode, providerId, model);
+		this.persistSessionState(sessionId);
 	}
 
 	/**
@@ -5210,13 +6382,18 @@ ${context.content}` }
 	 * optimistically (an ordinary send); `undefined` means nobody did (a slash command's
 	 * piggybacked message), so the origin is told too.
 	 */
-	private appendUserTurn(sessionId: string, runId: string, content: string, images: TranscriptImage[] | undefined, echoedBy: string | undefined, fromEditor = false): void {
-		this.sessionStore.appendMessage(sessionId, fromEditor ? { role: 'user', content, images, fromEditor } : { role: 'user', content, images });
-		const editor = fromEditor ? { fromEditor } : {};
+	private appendUserTurn(sessionId: string, turn: TranscriptEntry, echoedBy: string | undefined): void {
+		const stored = this.sessionStore.appendMessage(sessionId, turn);
+		const { runId, content, images, attachments, fromEditor } = turn;
+		const shown = {
+			sessionId, runId, content, turnId: stored?.id, images: images ?? [],
+			...(attachments ? { attachments: attachments.map(a => ({ label: a.label })) } : {}),
+			...(fromEditor ? { fromEditor } : {}),
+		};
 		if (echoedBy) {
-			this.bus.postExcept(echoedBy, { type: 'userTurn', sessionId, runId, content, images: images ?? [], ...editor });
+			this.bus.postExcept(echoedBy, { type: 'userTurn', ...shown });
 		} else {
-			this.post({ type: 'userTurn', sessionId, runId, content, images: images ?? [], ...editor });
+			this.post({ type: 'userTurn', ...shown });
 		}
 	}
 
@@ -5228,13 +6405,29 @@ ${context.content}` }
 	 * silently ignored, like every other {@link SessionStore} lookup miss.
 	 */
 	private recordAssistantTurn(sessionId: string, content: string): void {
-		this.sessionStore.appendMessage(sessionId, { role: 'assistant', content });
+		this.sessionStore.clearPending(sessionId);
+		// A step that only called tools has nothing to say; its cards tell what it did.
+		if (content.trim()) {
+			this.sessionStore.appendMessage(sessionId, { role: 'assistant', content, runId: this.sessionStore.getSession(sessionId)?.runId });
+			this.saveSoon(sessionId);
+		}
+	}
+
+	/** How many chats have a run going right now, one still preparing its first request included. */
+	runningChats(): number {
+		const running = new Set(this.activeRequests.keys());
+		for (const session of this.sessionStore.getSessions()) {
+			if (session.streaming) {
+				running.add(session.id);
+			}
+		}
+		return running.size;
 	}
 
 	/** Marks a session's run as finished and persists — see {@link persistSessionState}. */
-	private endSessionRun(sessionId: string): void {
-		this.sessionStore.endRun(sessionId);
-		this.persistSessionState();
+	private endSessionRun(sessionId: string, runId: string): void {
+		this.sessionStore.endRun(sessionId, runId);
+		this.persistSessionState(sessionId);
 	}
 
 	/**
@@ -5261,7 +6454,9 @@ ${context.content}` }
 		compactSystem?: string,
 	): Promise<ChatMessage[]> {
 		// The trim budget is passed too, so compaction always precedes the lossy trim.
-		const trimBudget = this.configuredContextTokens(params.model, params.maxTokens, provider.info.id);
+		// In the units of our estimate, like the messages it is held against.
+		const trimBudget = inEstimate(provider.info.id, params.model, this.configuredContextTokens(params.model, params.maxTokens, provider.info.id));
+		const window = inEstimate(provider.info.id, params.model, this.windowFor(provider.info.id, params.model));
 		// Judged, and summarized, on the prompt that will actually be sent: a full system
 		// prompt the dispatch will swap for the compact one would otherwise make the request
 		// look over the threshold, and ride along to the summarizer, where trimming cannot
@@ -5274,9 +6469,10 @@ ${context.content}` }
 		// Same provider-derived trigger the agent loop uses: compacting early pays only where
 		// a long prompt is expensive, and on a caching backend it throws the cache away.
 		const trigger = provider.info.cachesPrompts ? CACHED_COMPACT_TRIGGER : COMPACT_TRIGGER;
-		if (!shouldCompact(messages, this.windowFor(provider.info.id, params.model), trimBudget, trigger) || !canCompact(messages, keepHead)) {
+		if (!shouldCompact(messages, window, trimBudget, trigger) || !canCompact(messages, keepHead)) {
 			return original;
 		}
+		const basis = this.sessionStore.compactionBasis(sessionId);
 		const res = await compactMessages(messages, async (toSummarize, maxTokens) => {
 			let text = '';
 			let truncated = false;
@@ -5290,7 +6486,7 @@ ${context.content}` }
 					model: params.model,
 					apiKey,
 					baseUrl: params.baseUrl,
-					maxTokens,
+					maxTokens: maxTokens + summaryThinkingRoom(provider.info.id, params.model),
 					signal: params.signal,
 					onToken: delta => { text += delta; },
 				}))?.truncated === true;
@@ -5304,16 +6500,19 @@ ${context.content}` }
 			return original;
 		}
 		const summary = res.summary.content;
-		post({ type: 'compacted', summary, replaced: res.replaced });
-		post({ type: 'info', message: `Compacted ${res.replaced} earlier message(s) (~${Math.round(res.before / 1000)}k → ~${Math.round(res.after / 1000)}k tokens).` });
-		// Records the same values just posted to the webview into the store, which is what
-		// actually applies them on this send's next turn — see SessionStore.applyCompaction's
-		// doc for why this exact arithmetic is the subtlest thing the port had to get right.
-		this.sessionStore.applyCompaction(sessionId, summary, res.replaced);
 		// The summary of an earlier round is the head's last turn, and the new one was written from it.
 		// Left in, the model is told an older state of the work first; dropped here as the store drops it.
 		const superseded = messages.slice(0, keepHead).find(m => m.role === 'user' && m.content.startsWith(COMPACT_MARKER));
-		return withSystemPrompt(res.messages.filter(m => m !== superseded), system);
+		const next = withSystemPrompt(res.messages.filter(m => m !== superseded), system);
+		// Records the same values just posted to the webview into the store, which is what
+		// actually applies them on this send's next turn — see SessionStore.applyCompaction's
+		// doc for why this exact arithmetic is the subtlest thing the port had to get right.
+		if (!this.sessionStore.applyCompaction(sessionId, summary, res.replaced, basis)) {
+			return next; // good for this request; the chat moved on meanwhile
+		}
+		post({ type: 'compacted', summary, replaced: res.replaced, compactedBefore: this.sessionStore.compactedBefore(sessionId) });
+		post({ type: 'info', message: `Compacted ${res.replaced} earlier message(s) (~${Math.round(res.before / 1000)}k → ~${Math.round(res.after / 1000)}k tokens).` });
+		return next;
 	}
 
 	/**
@@ -5324,12 +6523,9 @@ ${context.content}` }
 	 */
 	private effectiveMaxTokens(mode: ChatMode, inline: boolean, providerId?: string, model?: string): number {
 		const configured = this.registry.getMaxTokens();
-		// Current Claude models take far more output than the 8192 default, and thinking tokens are
-		// charged to the same allowance: at 8192 a mid-sized file write is cut off and has to be
-		// redone in pieces. Raised only for them, and only from the default — other providers cap
-		// output lower and reject a larger request outright.
-		const claudeFloor = providerId === 'anthropic' && model && thinkingStyle(model) !== 'none' && configured <= 8192 ? 16_384 : 0;
-		const wanted = Math.max(claudeFloor, mode === 'edit' && !inline ? Math.max(configured, 8192) : configured);
+		// Raised only from the default, and only for the models that need it.
+		const floor = model && configured <= 8192 ? outputFloorFor(providerId, model, providerId ? this.modelCache.get(providerId) : undefined) : 0;
+		const wanted = Math.max(floor, mode === 'edit' && !inline ? Math.max(configured, 8192) : configured);
 		// A backend that states a per-request token allowance charges the *reservation*
 		// against it, not just the prompt: on Groq's 8k free tier the default 8192 exceeds
 		// the whole allowance before a single character of conversation is added, so no
@@ -5354,8 +6550,8 @@ ${context.content}` }
 	 * know about it: `always` makes both the compact one (and sets `force`, which also
 	 * condenses the tool schemas), `never` offers no compact one to fall back to.
 	 */
-	private async systemPrompts(mode: ChatMode, inline = false, readTools = false, sessionId?: string): Promise<{ full: string; compact: string | undefined; force: boolean }> {
-		const base = await this.basePrompts(sessionId);
+	private async systemPrompts(mode: ChatMode, inline = false, readTools = false, sessionId?: string, budgetTokens?: number): Promise<{ full: string; compact: string | undefined; force: boolean }> {
+		const base = await this.basePrompts(sessionId, budgetTokens, mode === 'agent' || readTools);
 		const compact = this.buildSystemPrompt(mode, base.compact, inline, readTools, true);
 		const setting = this.compactPromptSetting();
 		if (setting === 'always') {
@@ -5510,7 +6706,9 @@ ${context.content}` }
 			});
 			return;
 		}
-		await this.mcp.ensureStarted();
+		// Not waited for: the list shows each server as it stands and is sent again as that changes.
+		this.mcpWatched = true;
+		void this.mcp.ensureStarted();
 		this.post({ type: 'mcp', status: this.mcp.getStatus(), toolCount: this.mcp.tools().length });
 	}
 
@@ -5535,6 +6733,7 @@ ${context.content}` }
 			toolCalls: cfg.get<string>('chat.toolCalls') ?? 'grouped',
 			voice: voiceProvider(cfg.get<string>('voice.provider')) !== 'off',
 			notifications: cfg.get<string>('notifications') ?? 'attention',
+			keepAwake: cfg.get<string>('agent.keepAwake') ?? 'whileRunning',
 			voiceProvider: voiceProvider(cfg.get<string>('voice.provider')),
 			voiceModel: cfg.get<string>('voice.model') ?? '',
 			// Shown on a paired phone ("Connected · project"): which desktop and folder it is driving.
@@ -5574,18 +6773,31 @@ ${context.content}` }
 		const generation = this.modelCache.generation(providerId);
 		const current = () => this.modelCache.generation(providerId) === generation;
 		try {
+			const before = this.registry.getModel(providerId);
 			const models = await this.modelCache.load(providerId, refresh);
 			if (current()) {
-				this.post({ type: 'models', provider: providerId, models });
+				this.postModels(providerId, models);
+				// A default follows the catalog, so loading one can change which model is selected.
+				if (this.registry.getModel(providerId) !== before) {
+					await this.postConfig();
+				}
 			}
 		} catch (err) {
 			if (current() && !isAbortError(err)) {
-				this.post({
-					type: 'models', provider: providerId, models: this.modelCache.get(providerId) ?? [],
-					error: err instanceof Error ? err.message : String(err),
-				});
+				this.postModels(providerId, this.modelCache.get(providerId) ?? [], err instanceof Error ? err.message : String(err));
 			}
 		}
+	}
+
+	/** Sends a provider's models to every client, with the efforts each takes and whether the chosen one is gone. */
+	private postModels(providerId: string, models: ModelEntry[], error?: string): void {
+		const info = this.registry.getProvider(providerId)?.info;
+		this.post({
+			type: 'models', provider: providerId,
+			models: models.map(m => ({ ...m, effort: this.registry.effortLevels(providerId, m.id) })),
+			missing: info ? missingModel(info, models, this.registry.getModel(providerId)) : undefined,
+			...(error ? { error } : {}),
+		});
 	}
 
 	private invalidateModelCache(providerId: string): void {
@@ -5645,6 +6857,16 @@ ${context.content}` }
 		this.bus.postTo(sinkId, message);
 	}
 
+	/** The prompts (approvals and questions) still waiting for an answer, so a phone can drop cards for any other. */
+	public pendingPromptIds(): string[] {
+		return this.promptRegistry.allPending().map(prompt => prompt.id);
+	}
+
+	/** Whether Stop is holding a chat's queued follow-ups back, for the catch-up a new remote connection gets. */
+	public isQueuePaused(sessionId: string): boolean {
+		return this.queueDrains.isPaused(sessionId);
+	}
+
 	/** The live session store — `RemoteService` reads it into `snapshot.buildCatchUpMessages` on a new remote connection. */
 	public getSessionStore(): SessionStore {
 		return this.sessionStore;
@@ -5659,8 +6881,8 @@ ${context.content}` }
 	 * `stormcoder.remote.idleDisableHours` caused rather than settings/network — omit it (or
 	 * pass `false`) for every other transition, which is every existing call site.
 	 */
-	public setRemoteStatus(enabled: boolean, connected: boolean, idleDisabled?: boolean): void {
-		this.remoteStatus = { enabled, connected, ...(idleDisabled ? { idleDisabled: true } : {}) };
+	public setRemoteStatus(enabled: boolean, connected: boolean, idleDisabled?: boolean, detail?: RemoteStatusDetail): void {
+		this.remoteStatus = { enabled, connected, ...(idleDisabled ? { idleDisabled: true } : {}), ...detail };
 		this.postRemote();
 	}
 
@@ -5762,6 +6984,7 @@ ${CHAT_APP_HTML}
 	<script nonce="${nonce}" src="${mediaUri('highlight.js')}"></script>
 	<script nonce="${nonce}" src="${mediaUri('glyphs.js')}"></script>
 	<script nonce="${nonce}" src="${mediaUri('toolGroups.js')}"></script>
+	<script nonce="${nonce}" src="${mediaUri('contextMeter.js')}"></script>
 	<script nonce="${nonce}" src="${mediaUri('markdown.js')}"></script>
 	<script nonce="${nonce}" src="${mediaUri('main.js')}"></script>
 </body>
@@ -5776,20 +6999,29 @@ ${CHAT_APP_HTML}
 	 * only to make sure no run is left waiting on a promise that will never settle.
 	 */
 	dispose(): void {
-		// A run still going when the folder changes or the app quits must be stopped, or its child process keeps working.
+		this.saveForExit();
+		// Before the runs: an abort only begins to end a command, and there is no time to finish.
+		stopBackgroundCommands();
 		for (const controller of this.activeRequests.values()) {
 			controller.abort();
 		}
-		stopBackgroundCommands();
 		this.cancelEscalations();
 		this.promptRegistry.settleAllUnanswered();
 		this.commandTracker?.dispose();
 	}
 }
 
+/** A command allowed for good in one project: its exact text and the folder it runs in, relative to the project. */
+interface SavedCommand {
+	readonly command: string;
+	readonly dir: string;
+}
+
 /** What `/undo` knows about one run. */
 interface RunRecord {
 	readonly runId: string;
+	/** When it last changed something. */
+	at: number;
 	readonly checkpoint: RunCheckpoint;
 }
 
@@ -5805,6 +7037,8 @@ interface RunRecord {
 class SessionApprover implements ToolApprover {
 	/** Action signatures the user chose not to be asked about again this run. */
 	private readonly alwaysAllowed = new Set<string>();
+	/** The policy's {@link LiveApproval.tightened} when those were given. */
+	private tightened = 0;
 
 	constructor(
 		private readonly view: ChatViewProvider,
@@ -5814,7 +7048,17 @@ class SessionApprover implements ToolApprover {
 	) { }
 
 	async confirm(request: ApprovalRequest): Promise<ApprovalResult> {
-		if (this.alwaysAllowed.has(request.signature)) {
+		const tightened = this.view.tightenedCount(this.sessionId);
+		if (tightened !== this.tightened) {
+			// The user has switched to a stricter policy since: earlier blanket answers no longer count.
+			this.tightened = tightened;
+			this.alwaysAllowed.clear();
+		}
+		if (this.alwaysAllowed.has(request.signature) || (request.once && this.allowedBefore(request.signature))) {
+			return { approved: true };
+		}
+		const saveable = request.saveable && this.view.mayUseSavedCommands(this.sessionId, this.runId) ? request.saveable : undefined;
+		if (saveable && this.view.isSavedCommand(saveable.command, saveable.dir)) {
 			return { approved: true };
 		}
 		const reply = await this.view.promptUser({
@@ -5824,16 +7068,28 @@ class SessionApprover implements ToolApprover {
 			detail: request.detail,
 			preview: request.preview ?? '',
 			previewLanguage: request.previewLanguage ?? '',
+			...(saveable ? { saveable: true } : {}),
+			...(request.once ? { once: true } : {}),
 		}, this.sessionId, this.runId, this.signal);
 		if (!reply) {
 			return this.nativeConfirm(request);
 		}
 		const approved = reply.approved === true;
+		if (approved && request.once) {
+			this.view.allowedReadsOf(this.sessionId).add(request.signature);
+		}
+		if (approved && reply.project === true && saveable) {
+			await this.view.saveCommand(saveable.command, saveable.dir);
+		}
 		if (approved && reply.always === true) {
 			this.alwaysAllowed.add(request.signature);
 		}
 		const feedback = typeof reply.feedback === 'string' ? reply.feedback : undefined;
 		return { approved, feedback };
+	}
+
+	allowedBefore(signature: string): boolean {
+		return this.view.allowedReadsOf(this.sessionId).has(signature);
 	}
 
 	/** The chat, so its background commands stay its own (see `AgentOptions.owner`). */
@@ -5843,6 +7099,10 @@ class SessionApprover implements ToolApprover {
 
 	watchCommand(root: vscode.Uri): Promise<(() => Promise<string | undefined>) | undefined> {
 		return this.view.watchRunCommand(this.sessionId, this.runId, root);
+	}
+
+	watchStep(): Promise<(() => Promise<void>) | undefined> {
+		return this.view.watchRunStep(this.sessionId, this.runId);
 	}
 
 	commandUnwatched(): void {
@@ -5874,7 +7134,7 @@ class SessionApprover implements ToolApprover {
 	/** Fallback for when the chat view isn't open: a native modal. */
 	private async nativeConfirm(request: ApprovalRequest): Promise<ApprovalResult> {
 		const detail = request.preview
-			? `${request.detail}\n\n${request.preview.slice(0, 1_000)}`
+			? `${request.detail}\n\n${previewText(request.preview, 1_000)}`
 			: request.detail;
 		const choice = await vscode.window.showWarningMessage(
 			request.title, { modal: true, detail }, 'Allow', 'Deny');

@@ -121,6 +121,40 @@ function baseRequest(overrides = {}) {
 	});
 }
 
+// 2a''. Both are there: warnings about the user's own setup on stderr, the reason on stdout. The reason is
+//       what is shown. A long answer that ended badly is not a reason, so then stderr is.
+{
+	const fails = async (stdout, stderr) => {
+		const child = new FakeChild();
+		spawnImpl = () => child;
+		const promise = new ClaudeCodeCliProvider().streamChat(baseRequest());
+		child.stderr.emit('data', stderr);
+		child.stdout.emit('data', stdout);
+		child.emit('close', 1, null);
+		return promise.then(() => '', err => err.message);
+	};
+	const message = await fails('API Error: Claude is unable to respond to this request.\n', 'warning: 2 plugins need a login\n');
+	assert.strictEqual(message, 'Claude Code CLI exited with code 1: API Error: Claude is unable to respond to this request.');
+	assert.match(await fails('a long answer '.repeat(100), 'connection lost'), /: connection lost\.$/);
+}
+
+// 2a'''. Claude refuses a prompt that asks for its reasoning in tags, so the prompt that goes to the CLI
+//        never has that part, in any mode, and has all the rest.
+{
+	const { modeDoctrine, personaBase } = await import(new URL('../out/persona/prompts.js', import.meta.url));
+	for (const mode of ['ask', 'plan', 'agent']) {
+		const system = `${personaBase('OS: x', 'House rule.')}\n\n${modeDoctrine(mode, {})}\n\nBe concise.`;
+		assert.match(system, /<thinking>/);
+		const child = new FakeChild();
+		spawnImpl = () => child;
+		const promise = new ClaudeCodeCliProvider().streamChat(baseRequest({ messages: [{ role: 'system', content: system }, { role: 'user', content: 'What is the capital of France?' }] }));
+		child.emit('close', 0, null);
+		await promise;
+		assert.doesNotMatch(child.stdinText, /thinking>|chain of thought|reason briefly/i, mode);
+		for (const kept of ['You are Stormcoder', 'House rule.', 'Be concise.', 'What is the capital of France?', `${mode.toUpperCase()} mode`]) { assert.ok(child.stdinText.includes(kept), `${mode}: ${kept}`); }
+	}
+}
+
 // 2b. A spawn failure with ENOENT (CLI not installed / not on PATH) rejects with a friendly
 //     message pointing at installing the CLI and the cliPath setting, not a raw ENOENT.
 {
@@ -197,6 +231,57 @@ function baseRequest(overrides = {}) {
 	lastSpawn = null;
 	await assert.rejects(new ClaudeCodeCliProvider().streamChat(baseRequest({ model: 'opus & calc' })), /not a valid model name/);
 	assert.strictEqual(lastSpawn, null);
+}
+
+/** Runs `fn` as if on Windows, where a CLI is started through the shell. */
+async function onWindows(fn) {
+	const real = Object.getOwnPropertyDescriptor(process, 'platform');
+	Object.defineProperty(process, 'platform', { value: 'win32' });
+	try {
+		return await fn();
+	} finally {
+		Object.defineProperty(process, 'platform', real);
+	}
+}
+
+// 7. On Windows a CLI that is not installed is the shell's exit code, in the user's language, never
+//    ENOENT: `where` decides, and the message says how to install it.
+await onWindows(async () => {
+	for (const [found, expected] of [[1, /was not found.*Install the Claude Code/s], [0, /exited with code 1: Befehl/]]) {
+		const child = new FakeChild();
+		spawnImpl = binary => {
+			if (binary !== 'where') { return child; }
+			const lookup = new FakeChild();
+			setImmediate(() => lookup.emit('close', found));
+			return lookup;
+		};
+		const promise = new ClaudeCodeCliProvider().streamChat(baseRequest());
+		child.stderr.emit('data', 'Befehl "claude" ist falsch geschrieben');
+		child.emit('close', 1, null);
+		await assert.rejects(promise, expected);
+	}
+	// A full path is looked at directly.
+	cliPathSetting = 'C:\\nowhere\\claude.cmd';
+	const child = new FakeChild();
+	spawnImpl = () => child;
+	const promise = new ClaudeCodeCliProvider().streamChat(baseRequest());
+	child.emit('close', 1, null);
+	await assert.rejects(promise, /was not found/);
+	cliPathSetting = '';
+});
+
+// 8. A CLI that never answers is stopped, with a message that says why; output keeps it alive.
+{
+	const child = new FakeChild();
+	child.kill = signal => { child.killSignals.push(signal); setImmediate(() => child.emit('close', null, signal)); return true; };
+	spawnImpl = () => child;
+	const keep = setInterval(() => { }, 1000); // the provider's timers do not keep the process alive
+	const started = Date.now();
+	const promise = new ClaudeCodeCliProvider(300).streamChat(baseRequest());
+	setTimeout(() => child.stdout.emit('data', 'still here'), 150);
+	await assert.rejects(promise, /was stopped after \d+ minutes without an answer/);
+	clearInterval(keep);
+	assert.ok(Date.now() - started >= 400, 'the wait starts again with every piece of output');
 }
 
 console.log('test-claude-code-cli: all assertions passed');

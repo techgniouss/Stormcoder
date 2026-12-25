@@ -216,7 +216,7 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 	// This used to be `main.js`'s own `sendableMessages` — Phase 2's ownership flip moved it
 	// to the host's `SessionStore` (the webview no longer assembles what to send at all, see
 	// assertion 9b), so the filter is checked there now instead.
-	assert.match(host, /sendableMessages\(sessionId: string\)[\s\S]{0,300}filter\(m => !m\.kind/,
+	assert.match(host, /private sendable\(session: SessionState\)[\s\S]{0,120}filter\(m => !m\.kind/,
 		'entries carrying a kind are never sent back as conversation');
 	for (const field of ['label', 'provider', 'model', 'source']) {
 		assert.ok(main.includes(`phase.${field}`), `the summary row renders "${field}"`);
@@ -270,7 +270,7 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 // IIFE, so a wrong order is not a degraded transcript, it is a ReferenceError that leaves
 // the whole panel blank.
 {
-	const order = ['qr.js', 'pairing.js', 'prompts.js', 'highlight.js', 'glyphs.js', 'toolGroups.js', 'markdown.js', 'main.js'];
+	const order = ['qr.js', 'pairing.js', 'prompts.js', 'highlight.js', 'glyphs.js', 'toolGroups.js', 'contextMeter.js', 'markdown.js', 'main.js'];
 	const positions = order.map(file => {
 		const at = host.search(new RegExp(`mediaUri\\('${file.replace('.', '\\.')}'\\)`));
 		assert.ok(at > 0, `${file} is served`);
@@ -315,8 +315,10 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 	const declared = new Set([
 		...captures(tools, /^\t*name: '([a-z_]+)',$/gm),
 		...captures(todos, /^\t*name: '([a-z_]+)',$/gm),
+		...captures(fs.readFileSync(url('../src/mcp/deferred.ts'), 'utf8'), /^\t*name: '([a-z_]+)',$/gm),
+		...captures(fs.readFileSync(url('../src/agent/skillTool.ts'), 'utf8'), /^\t*name: '([a-z_]+)',$/gm),
 	]);
-	const labelled = captures(main, /^\s*case '([a-z_]+)': return /gm);
+	const labelled = captures(fs.readFileSync(url('../media/toolGroups.js'), 'utf8'), /case '([a-z]+_[a-z_]+)':/g);
 	assert.ok(labelled.includes('ask_user'), 'the question tool is labelled in the transcript');
 	const unknown = labelled.filter(t => !declared.has(t));
 	assert.deepStrictEqual(unknown, [], 'the webview labels tools that no longer exist');
@@ -386,7 +388,7 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 // stragglers, so the "undone" reply arriving after a newer run started would be discarded.
 {
 	assert.match(main, /type: 'undoRun', sessionId: s\.id, runId: undo\.runId/);
-	assert.match(host, /type: 'checkpoint', checkpointRunId: runId, files/);
+	assert.match(host, /type: 'checkpoint', checkpointRunId: runId, files, stats/);
 	assert.match(host, /type: 'checkpoint', sessionId, checkpointRunId: entry\.runId, files: remaining/);
 	assert.match(host, /case 'undoRun':[\s\S]{0,120}undoLastRun\(message\.sessionId, origin, message\.runId\)/);
 }
@@ -399,14 +401,16 @@ for (const excluded of EXCLUDED_FROM_WEBVIEW) {
 	assert.ok(guard !== -1 && guard < handler.indexOf("e.key === 'Enter'"), 'IME composition is ignored before Enter is read');
 }
 
-// The per-session event log (tool cards, approvals, phase headers) is written to the saved
-// state bounded, and replayed on startup; steering badges are re-applied to a host transcript.
+// The transcript the host holds is the only one: tool cards, phases, settled approvals and
+// corrections come with it, so the page keeps no copy of them in its saved state (which had room
+// for a few chats, and once full stopped saving anything, drafts included).
 {
-	assert.match(main, /const PERSIST_EVENTS = 200;/, 'persisted event log is capped at 200 per session');
-	assert.match(main, /events: persistedEvents,/, 'saveState writes the event log');
-	assert.match(main, /persisted\.events[\s\S]{0,300}reviveEvent/, 'startup replays the persisted event log');
-	assert.match(main, /case 'transcript':[\s\S]{0,600}restoreSteering\(s\)/, 'a host transcript gets its steering badges back');
-	assert.match(main, /steeredTexts\[s\.id\] \|\|= \[\]\)\.push\(text\)/, 'steer() remembers what it sent');
+	assert.match(main, /case 'transcript':[\s\S]{0,300}adoptTranscript\(s, /, 'a host transcript rebuilds the event log');
+	const saved = /vscode\.setState\(\{([^}]*)\}\)/.exec(main);
+	assert.deepEqual(saved?.[1].split(',').map(k => k.split(':')[0].trim()).filter(Boolean), ['uiStateVersion', 'selectedProvider', 'stashes', 'drafts']);
+	// Edits and corrections name the turn, never a position in a list the two sides may not share.
+	assert.ok(!/editIndex/.test(main) && !/editIndex/.test(host));
+	assert.match(main, /vscode\.postMessage\(\{ type: 'steer', [^}]*turnId/);
 	assert.match(main, /Not configured \(\$\{unconfiguredCount\}\)/, 'unconfigured providers sit in a collapsed disclosure');
 	assert.match(main, /summary\.setAttribute\('aria-expanded'/, 'the disclosure reports its state');
 }

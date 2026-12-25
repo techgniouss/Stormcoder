@@ -5,6 +5,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { sliceText } from './textSlice';
 
 /**
  * `@file` mentions: finding project files by a few typed characters, and reading the chosen ones
@@ -121,6 +122,32 @@ export function mentionAtCaret(textBeforeCaret: string): { query: string; start:
 	const match = /(^|\s)@([^\s@]*)$/.exec(textBeforeCaret);
 	if (!match) { return undefined; }
 	return { query: match[2], start: textBeforeCaret.length - match[2].length - 1 };
+}
+
+/**
+ * Attached text cut to at most `maxChars`, between two lines, telling the model where each file goes
+ * on so it can read the rest itself. `note` tells the user; absent when nothing was cut.
+ */
+export function fitAttachment(content: string, maxChars: number): { content: string; note?: string } {
+	if (maxChars <= 0 || content.length <= maxChars) {
+		return { content };
+	}
+	const end = content.lastIndexOf('\n', maxChars);
+	const kept = sliceText(content, 0, end > maxChars / 2 ? end : maxChars);
+	// The headers `buildMentionContext` writes: which file the cut fell in, and which come after it.
+	const files = [...content.matchAll(/(?:^|\n\n)File: (.+)\n(`{3,})\n/g)].map(m => ({ name: m[1], fence: m[2], body: m.index + m[0].length }));
+	const open = files.filter(f => f.body <= kept.length).at(-1);
+	const later = files.filter(f => f.body > kept.length).map(f => f.name);
+	const closed = !open || kept.slice(open.body).includes(`\n${open.fence}\n`);
+	const hints = [
+		...(open && !closed ? [`${open.name} goes on: read_file {path:"${open.name}", offset:${kept.slice(open.body).split('\n').length + 1}}`] : []),
+		...(later.length ? [`not included: ${later.join(', ')}`] : []),
+	];
+	const share = Math.max(1, Math.round(kept.length / content.length * 100));
+	return {
+		content: `${kept}\n${open && !closed ? `${open.fence}\n` : ''}\n[The attached text was cut here to leave room for the work.${hints.length ? ` ${hints.join('; ')}.` : ''}]`,
+		note: `What you attached is larger than this model can carry along, so the first ${share}% went with your message${later.length ? ` (${later.join(', ')} left out)` : ''}.`,
+	};
 }
 
 /** What reading one mention gave: the file's text, or why it was not attached. */

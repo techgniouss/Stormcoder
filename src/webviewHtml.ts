@@ -23,77 +23,138 @@ export const CHAT_APP_HTML = `
 			</div>
 <div class="area" data-area="providers">
 						<div class="settings-header"><h2>Providers</h2></div>
+			<p class="hint">Sign in with a subscription you already have, or paste an API key. One provider is enough to start.</p>
 			<div id="providerList"></div>
-			<p class="hint">Keys are stored in the OS secret store. Anthropic and OpenAI support signing in with your <strong>Claude</strong> or <strong>ChatGPT</strong> subscription account, and <strong>OpenRouter</strong> offers a one-click browser sign-in that creates a key for you — no pasting needed. You can also set <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>NVIDIA_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, <code>MOONSHOT_API_KEY</code> or <code>DASHSCOPE_API_KEY</code>, or configure a web sign-in URL via <code>stormcoder.&lt;provider&gt;.authUrl</code>.</p>
+			<p class="hint">Keys are stored in the OS secret store. You can also set <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>NVIDIA_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, <code>MOONSHOT_API_KEY</code> or <code>DASHSCOPE_API_KEY</code>, or configure a web sign-in URL via <code>stormcoder.&lt;provider&gt;.authUrl</code>.</p>
 			</div>
 
 			<div class="area" data-area="general">
 						<div class="settings-header"><h2>General</h2></div>
-			<p class="hint">Custom instructions sent with every conversation, and the reply length cap requested from the model. A backend's own per-request allowance may cap replies further regardless of this setting.</p>
 			<div class="general-settings">
-				<label class="field-label" for="systemPromptInput">System prompt</label>
-				<textarea id="systemPromptInput" rows="3" class="settings-textarea"
-					placeholder="You are a helpful AI coding assistant…"></textarea>
-				<div class="settings-row"><button id="saveSystemPrompt" class="mini-button">Save</button></div>
-				<label class="field-label" for="maxTokensInput">Max reply tokens</label>
-				<div class="settings-row">
-					<input id="maxTokensInput" type="number" min="1" step="1" class="settings-number" />
-					<button id="saveMaxTokens" class="mini-button">Save</button>
+				<div class="set-row">
+					<div class="set-text">
+						<span class="field-label" id="themeLabel">Theme</span>
+						<p class="hint">System follows your computer, also while Stormcoder is open.</p>
+					</div>
+					<div class="set-control">
+						<div id="themeChoice" class="choice" role="radiogroup" aria-labelledby="themeLabel">
+							<button type="button" role="radio" data-theme-choice="system">System</button>
+							<button type="button" role="radio" data-theme-choice="light">Light</button>
+							<button type="button" role="radio" data-theme-choice="dark">Dark</button>
+						</div>
+					</div>
 				</div>
-				<label class="field-label" for="rulesInput">Rules</label>
-				<p class="hint">Always-on steering combined with any rule files found in the workspace (<code>AGENTS.md</code>, <code>.stormcoder/rules.md</code>, …) — soft guidance the model can weigh, unlike the hard guardrails below.</p>
-				<textarea id="rulesInput" rows="3" class="settings-textarea"
-					placeholder="e.g. Always write tests first. Prefer named exports."></textarea>
-				<div class="settings-row"><button id="saveRules" class="mini-button">Save</button></div>
-				<label class="field-label" for="maxStepsInput">Max agent steps</label>
-				<div class="settings-row">
-					<input id="maxStepsInput" type="number" min="1" step="1" class="settings-number" />
-					<button id="saveMaxSteps" class="mini-button">Save</button>
+				<div class="set-row wide">
+					<div class="set-text">
+						<label class="field-label" for="systemPromptInput">System prompt</label>
+						<p class="hint">Sent with every conversation.</p>
+					</div>
+					<div class="set-control">
+						<textarea id="systemPromptInput" rows="3" class="settings-textarea"
+							placeholder="You are a helpful AI coding assistant…"></textarea>
+					<span class="save-state" id="systemPromptState" role="status"></span></div>
 				</div>
-				<label class="field-label" for="maxRunMinutesInput">Max agent run time (minutes)</label>
-				<div class="settings-row">
-					<input id="maxRunMinutesInput" type="number" min="1" step="1" class="settings-number" />
-					<button id="saveMaxRunMinutes" class="mini-button">Save</button>
+				<div class="set-row wide">
+					<div class="set-text">
+						<label class="field-label" for="rulesInput">Rules</label>
+						<p class="hint">Always-on guidance, combined with the rule files in the project (<code>AGENTS.md</code>, <code>.stormcoder/rules.md</code>, …). The model weighs it; the hard guardrails are enforced separately.</p>
+					</div>
+					<div class="set-control">
+						<textarea id="rulesInput" rows="3" class="settings-textarea"
+							placeholder="e.g. Always write tests first. Prefer named exports."></textarea>
+					<span class="save-state" id="rulesState" role="status"></span></div>
 				</div>
-				<label class="field-label" for="notificationsSelect">Desktop notifications</label>
-				<p class="hint">Shown when a chat needs you and the window is not in front. A notification never includes commands, file names or message text.</p>
-				<div class="settings-row">
-					<select id="notificationsSelect" class="settings-select" title="When to show a desktop notification">
-						<option value="off">Never</option>
-						<option value="attention">When a run waits for an approval or an answer</option>
-						<option value="all">Also when a run finishes</option>
-					</select>
+				<div class="set-row">
+					<div class="set-text">
+						<label class="field-label" for="maxTokensInput">Max reply tokens</label>
+						<p class="hint">The reply length asked of the model. A provider's own limit may cap it further.</p>
+					</div>
+					<div class="set-control"><input id="maxTokensInput" type="number" min="1" step="1" class="settings-number" /><span class="save-state" id="maxTokensState" role="status"></span></div>
 				</div>
-				<label class="field-label" for="toolCallsSelect">Tool calls in chat</label>
-				<p class="hint">A call that is running or that failed is always shown.</p>
-				<div class="settings-row">
-					<select id="toolCallsSelect" class="settings-select" title="How the agent's tool calls appear">
-						<option value="grouped">Fold three or more finished calls into one line</option>
-						<option value="all">Show every call</option>
-						<option value="hideSuccessful">Keep only calls that fail</option>
-					</select>
+				<div class="set-row">
+					<div class="set-text">
+						<label class="field-label" for="maxStepsInput">Max agent steps</label>
+						<p class="hint">How many model steps one Agent run may take before it stops.</p>
+					</div>
+					<div class="set-control"><input id="maxStepsInput" type="number" min="1" step="1" class="settings-number" /><span class="save-state" id="maxStepsState" role="status"></span></div>
 				</div>
-				<label class="field-label" for="voiceProviderSelect">Voice input</label>
-				<p class="hint">Adds a microphone button to the message box. Your recording is sent to the provider chosen here to be turned into text, and is not kept. The text lands in the box for you to review; nothing reaches a model until you press Send. Only providers you have an API key for can be chosen: a subscription sign-in does not cover speech-to-text.</p>
-				<div class="settings-row">
-					<select id="voiceProviderSelect" class="settings-select" title="Who turns your recording into text">
-						<option value="off">Off</option>
-						<option value="openai">OpenAI</option>
-						<option value="groq">Groq</option>
-						<option value="custom">Custom (Local / Self-hosted) server</option>
-					</select>
+				<div class="set-row">
+					<div class="set-text">
+						<label class="field-label" for="maxRunMinutesInput">Max agent run time</label>
+						<p class="hint">In minutes; 0 means no limit.</p>
+					</div>
+					<div class="set-control"><input id="maxRunMinutesInput" type="number" min="0" step="1" class="settings-number" /><span class="save-state" id="maxRunMinutesState" role="status"></span></div>
 				</div>
-				<label class="field-label" for="voiceModelSelect">Speech-to-text model</label>
-				<div class="settings-row">
-					<select id="voiceModelSelect" class="settings-select" title="Which model turns your recording into text"></select>
+				<div class="set-row">
+					<div class="set-text">
+						<label class="field-label" for="keepAwakeSelect">Sleep during a run</label>
+						<p class="hint">A computer that goes to sleep stops the run.</p>
+					</div>
+					<div class="set-control">
+						<select id="keepAwakeSelect" class="settings-select" title="Whether the computer may sleep while a chat is running">
+							<option value="whileRunning">Stay awake while a chat is running</option>
+							<option value="off">Let the computer sleep</option>
+						</select>
+					</div>
+				</div>
+				<div class="set-row">
+					<div class="set-text">
+						<label class="field-label" for="notificationsSelect">Desktop notifications</label>
+						<p class="hint">Only while the window is not in front. A notification never includes commands, file names or message text.</p>
+					</div>
+					<div class="set-control">
+						<select id="notificationsSelect" class="settings-select" title="When to show a desktop notification">
+							<option value="off">Never</option>
+							<option value="attention">When a run waits for me, or a long one ends</option>
+							<option value="all">When a run waits for me, or any run ends</option>
+						</select>
+					</div>
+				</div>
+				<div class="set-row">
+					<div class="set-text">
+						<label class="field-label" for="toolCallsSelect">Tool calls in chat</label>
+						<p class="hint">How finished calls are shown. One that is running or that failed always is.</p>
+					</div>
+					<div class="set-control">
+						<select id="toolCallsSelect" class="settings-select" title="How the agent's tool calls appear">
+							<option value="grouped">Fold three or more into one line</option>
+							<option value="all">Show every call</option>
+							<option value="hideSuccessful">Keep only calls that fail</option>
+						</select>
+					</div>
+				</div>
+				<div class="set-row">
+					<div class="set-text">
+						<label class="field-label" for="voiceProviderSelect">Voice input</label>
+						<p class="hint">Adds a microphone button to the message box. The recording goes to the provider chosen here to be turned into text and is not kept; the text waits in the box until you press Send. Needs an API key: a subscription sign-in does not cover it.</p>
+					</div>
+					<div class="set-control">
+						<select id="voiceProviderSelect" class="settings-select" title="Who turns your recording into text">
+							<option value="off">Off</option>
+							<option value="openai">OpenAI</option>
+							<option value="groq">Groq</option>
+							<option value="custom">Custom (Local / Self-hosted) server</option>
+						</select>
+					</div>
+				</div>
+				<div class="set-row">
+					<div class="set-text">
+						<label class="field-label" for="voiceModelSelect">Speech-to-text model</label>
+					</div>
+					<div class="set-control">
+						<select id="voiceModelSelect" class="settings-select" title="Which model turns your recording into text"></select>
+					</div>
 				</div>
 			</div>
 			</div>
 
 			<div class="area" data-area="permissions">
 						<div class="settings-header"><h2>Agent permissions</h2></div>
-			<p class="hint">Controls when Agent mode pauses for your approval. <strong>Always Ask</strong> confirms every write and command; <strong>Default</strong> auto-approves file edits but asks before running commands; <strong>Full Auto</strong> never asks (the hard guardrails — protected paths, denied commands, workspace confinement — still apply). Reading, listing and searching never ask.</p>
+			<p class="hint">Controls when Agent mode pauses for your approval. A stricter choice also counts for runs that are going on. Whatever you choose, blocked commands stay blocked, protected files cannot be written, and the file tools stay inside the project; commands can reach the rest of your computer unless the sandbox is on.</p>
 			<div id="approvalList"></div>
+			<div class="settings-header"><h2>Always allowed commands</h2></div>
+			<p class="hint">These exact commands run without asking in this project under Default. Runs started from a phone still ask.</p>
+			<div id="savedCommands"></div>
 			</div>
 
 			<div class="area" data-area="memory">
@@ -102,10 +163,12 @@ export const CHAT_APP_HTML = `
 			<div class="general-settings">
 				<label class="review-toggle"><input type="checkbox" id="enableMemory" /> Remember between chats</label>
 				<label class="review-toggle" title="One extra request after each run that changed files. You approve every suggestion."><input type="checkbox" id="memoryAutoPropose" /> Suggest notes after runs (about 1-2k tokens each; you approve them)</label>
-				<label class="field-label" for="memoryRecentRunsInput">Recent runs listed at the start of a chat</label>
-				<div class="settings-row">
-					<input id="memoryRecentRunsInput" type="number" min="0" max="20" step="1" class="settings-number" />
-					<button id="saveMemoryRecentRuns" class="mini-button">Save</button>
+				<div class="set-row">
+					<div class="set-text">
+						<label class="field-label" for="memoryRecentRunsInput">Recent runs</label>
+						<p class="hint">How many finished runs are listed at the start of a new chat, 0 to 20.</p>
+					</div>
+					<div class="set-control"><input id="memoryRecentRunsInput" type="number" min="0" max="20" step="1" class="settings-number" /><span class="save-state" id="memoryRecentRunsState" role="status"></span></div>
 				</div>
 			</div>
 			<p class="hint" id="memoryStatus"></p>
@@ -124,7 +187,7 @@ export const CHAT_APP_HTML = `
 				<div class="header-actions" id="memoryNewScope" role="group" aria-label="Where to save"></div>
 				<div class="header-actions" id="memoryNewType" role="group" aria-label="Kind of note"></div>
 				<div class="settings-row">
-					<input id="memoryNewText" type="text" class="settings-textarea" maxlength="300" placeholder="e.g. Run the linter with npm run lint before committing." />
+					<input id="memoryNewText" type="text" aria-label="Note" class="settings-textarea" maxlength="300" placeholder="e.g. Run the linter with npm run lint before committing." />
 					<button id="memoryAddBtn" class="mini-button">Add</button>
 				</div>
 			</div>
@@ -132,18 +195,18 @@ export const CHAT_APP_HTML = `
 
 			<div class="area" data-area="skills">
 						<div class="settings-header"><h2>Skills</h2>
-				<button id="newSkill" class="mini-button" title="Create a new skill file in this workspace (.stormcoder/skills)">＋ New Skill</button>
+				<button id="newSkill" class="mini-button" title="Create a new skill file in this workspace (.stormcoder/skills)">New skill</button>
 			</div>
-			<p class="hint">Skills are named instruction packs that steer every message while active. Activate as many as you like — they combine. Create your own — it opens as a Markdown file you can edit any time.</p>
+			<p class="hint">Skills are named instruction packs that steer every message while active. Activate as many as you like: they combine. A skill you create opens as a Markdown file you can edit any time.</p>
 			<div id="skillList"></div>
 			</div>
 
 			<div class="area" data-area="mcp">
 						<div class="settings-header"><h2>MCP servers</h2>
 				<span class="header-actions">
-					<button id="mcpAdd" class="mini-button" title="Register a new MCP server">＋ Add Server</button>
+					<button id="mcpAdd" class="mini-button" title="Register a new MCP server">Add server</button>
 					<button id="mcpReconnectBtn" class="mini-button" title="Restart all MCP connections">Reconnect</button>
-					<button id="mcpOpenConfig" class="mini-button" title="Open .stormcoder/mcp.json">Open Config</button>
+					<button id="mcpOpenConfig" class="mini-button" title="Open .stormcoder/mcp.json">Open config</button>
 				</span>
 			</div>
 			<p class="hint">MCP (Model Context Protocol) servers add extra tools the agent can call (databases, browsers, APIs…). Tools appear to the agent as <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>.</p>
@@ -160,10 +223,14 @@ export const CHAT_APP_HTML = `
 				<button id="engineRestart" class="mini-button hidden">Restart now</button>
 			</div>
 			<div class="general-settings">
-				<label class="field-label" for="engineFastSelect">Fast model for the engine's background requests</label>
-				<p class="hint"><strong>Automatic</strong> uses the cheapest model among the providers you have linked, so the engine's housekeeping stays inexpensive. Or choose a model yourself; the list is what your linked providers offer right now.</p>
-				<div class="settings-row">
-					<select id="engineFastSelect" class="settings-select" title="Model for the engine's background requests"></select>
+				<div class="set-row">
+					<div class="set-text">
+						<label class="field-label" for="engineFastSelect">Fast model for the engine's background requests</label>
+						<p class="hint"><strong>Automatic</strong> uses the cheapest model among the providers you have linked. The list is what they offer right now.</p>
+					</div>
+					<div class="set-control">
+						<select id="engineFastSelect" class="settings-select" title="Model for the engine's background requests"></select>
+					</div>
 				</div>
 			</div>
 			<p class="hint">Second opinion: in <strong>Auto routing</strong>, pick a model for the <strong>Review</strong> role, for example <strong>Codex CLI</strong> (install it and run <code>codex login</code> first). With either engine it then reviews each Agent run that changed files, and <code>/review</code> goes straight to it. It reads your project but cannot change it.</p>
@@ -190,12 +257,15 @@ export const CHAT_APP_HTML = `
 			</div>
 		</section>
 
+		<p id="settingsNotice" class="settings-notice hidden"><span id="settingsNoticeText" role="status"></span><button type="button" id="settingsNoticeClose" aria-label="Dismiss">×</button></p>
+
 		<section id="historyPanel" class="hidden" role="dialog" aria-modal="true" aria-label="Chat history">
 			<div class="settings-header panel-header">
-				<h2>Chat History</h2>
+				<h2>Chat history</h2>
 				<button id="closeHistory" class="panel-close" title="Close history (Esc)"><svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 8.707l3.646 3.647.708-.707L8.707 8l3.647-3.646-.707-.708L8 7.293 4.354 3.646l-.707.708L7.293 8l-3.646 3.646.707.708L8 8.707z"/></svg>Close</button>
 			</div>
-			<p class="hint">Closed chats are saved here automatically. Click one to reopen it in a tab.</p>
+			<p class="hint" id="historyHint">Closed chats are saved here. Click one to reopen it in a tab.</p>
+			<input id="historySearch" type="search" placeholder="Search titles and messages" aria-label="Search saved chats" autocomplete="off" spellcheck="false" />
 			<div id="historyList"></div>
 		</section>
 
@@ -204,13 +274,14 @@ export const CHAT_APP_HTML = `
 		<footer id="composer">
 			<div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="Slash commands"></div>
 			<div id="mentionMenu" class="slash-menu mention-menu hidden" role="listbox" aria-label="Project files"></div>
+			<div id="contextPopover" class="context-popover hidden" role="dialog" aria-label="What fills the context" tabindex="-1"></div>
 			<div class="composer-box">
 				<div id="skillChip" class="context-chip hidden"></div>
 				<div id="contextChip" class="context-chip hidden"></div>
 				<div id="queueChips" class="queue-chips hidden"></div>
 				<div id="imageChips" class="image-chips hidden"></div>
 				<div class="composer-input-row">
-					<textarea id="input" rows="1" aria-label="Message" aria-controls="slashMenu mentionMenu" placeholder="Ask anything… (Enter to send, Shift+Enter for newline)"></textarea>
+					<textarea id="input" rows="1" aria-label="Message" aria-controls="slashMenu mentionMenu" placeholder="Ask anything about this project…"></textarea>
 					<button id="sendButton" class="send-button" title="Send">
 						<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2 2l12 6-12 6 3-6-3-6z"/></svg>
 					</button>
@@ -224,21 +295,25 @@ export const CHAT_APP_HTML = `
 						<option value="plan">Plan</option>
 						<option value="agent">Agent</option>
 					</select>
-					<select id="approvalSelect" class="approval-pill hidden" title="Agent permissions — when the agent must ask before acting">
+					<select id="approvalSelect" class="approval-pill hidden" aria-label="Agent permissions" title="Agent permissions: when the agent must ask before acting">
 						<option value="always">Always Ask</option>
 						<option value="auto-edits">Default</option>
 						<option value="yolo">Full Auto</option>
 					</select>
-					<select id="providerSelect" title="Provider"></select>
+					<span class="composer-models">
+					<select id="providerSelect" title="Provider" aria-label="Provider"></select>
 					<span class="model-picker">
-						<select id="modelSelect" title="Model"></select>
+						<select id="modelSelect" title="Model" aria-label="Model"></select>
 						<button id="refreshModels" class="icon-button" title="Refresh models from provider">
 							<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M13.5 2.5v4h-4l1.62-1.62A4.98 4.98 0 0 0 3 8a5 5 0 0 0 9.9 1h1.02A6 6 0 1 1 11.83 4.17L13.5 2.5z"/></svg>
 						</button>
 					</span>
-					<span id="autoSummary" class="auto-summary hidden" title="Auto routing — configure under Settings, Auto routing"></span>
+					<select id="effortSelect" class="effort-pill hidden" data-prefix="Effort" aria-label="Reasoning effort" title="Reasoning effort: how hard the model thinks in this chat"></select>
+					<span id="autoSummary" class="auto-summary hidden" title="Auto routing: change it under Settings, Auto routing"></span>
+					</span>
 					<span class="spacer"></span>
 					<span class="composer-actions">
+						<button id="contextMeter" class="icon-button context-meter hidden" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="contextPopover"></button>
 						<button id="attachButton" class="icon-button" title="Attach a file as context">
 							<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M10.57 2.27a2.75 2.75 0 0 1 3.89 3.89l-6.72 6.72a4.25 4.25 0 0 1-6.01-6.01l6.01-6.01.71.71-6.01 6.01a3.25 3.25 0 1 0 4.6 4.6l6.72-6.72a1.75 1.75 0 1 0-2.48-2.48L4.92 9.34a.75.75 0 0 0 1.06 1.06l5.66-5.66.71.71-5.66 5.66a1.75 1.75 0 0 1-2.48-2.48l6.36-6.36z"/></svg>
 						</button>
@@ -259,6 +334,7 @@ export const CHAT_APP_HTML = `
 						</button>
 					</span>
 				</div>
+				<button id="modelGone" class="model-gone hidden" type="button"></button>
 			</div>
 		</footer>
 	</div>

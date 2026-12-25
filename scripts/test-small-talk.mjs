@@ -53,15 +53,15 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const source = fs.readFileSync(path.join(here, '..', 'src', 'chatViewProvider.ts'), 'utf8');
 assert.match(source, /readTools\s*=[^;]*!smallTalk/s,
 	'Ask/Plan withhold the read-only tool loop from small talk');
-assert.match(source, /smallTalkKind\([^;]*===\s*'greeting'/,
+assert.match(source, /const talkKind = [^;]*smallTalkKind\(request\.content\)[^;]*;\s*const greeting = requestedMode === 'agent' && talkKind === 'greeting'/,
 	'Auto skips its pipeline for greetings only — never for an acknowledgement');
 // The tab stamped the run as steerable when it sent it. A downgraded run has no agent
 // loop to drain the steering queue, so anything typed into it would be dropped in silence.
-// Steerability is declared, never inferred: both send paths say so at their head, and the
+// Steerability is declared, never inferred: every send path says so at its head, and the
 // map is keyed off that declaration alone. A run that declares nothing is not steerable,
 // which is what stops the next kind of run someone adds from silently eating corrections.
-assert.strictEqual((source.match(/this\.declareSteerable\(sessionId, runId, mode === 'agent', post\)/g) ?? []).length, 2,
-	'both the direct and the Auto send declare whether their run can be steered');
+assert.strictEqual((source.match(/this\.declareSteerable\(sessionId, runId, mode === 'agent', post\)/g) ?? []).length, 3,
+	'all three send paths (direct, Auto, and the Claude Code engine) declare whether their run can be steered');
 const steerCase = /case 'steer':[\s\S]*?\n\t\t\tcase /.exec(source)?.[0] ?? '';
 assert.match(steerCase, /steerableRuns\.get\(message\.sessionId\) !== \(message\.runId \?\? ''\)/,
 	'a steer is checked against the run actually in flight, not against what the tab assumed');
@@ -71,23 +71,24 @@ assert.doesNotMatch(source, /steerQueues\.delete\(sessionId\);\s*\n\s*const runn
 	'a starting loop keeps the steering typed into its own run');
 // A run's queue dies with the run, so whatever it accepted and never read has to go back
 // the same way a rejected steer does — otherwise the loss just moves to the end of the run.
-assert.strictEqual((source.match(/if \(!controller\.signal\.aborted\) \{\s*\n\s*this\.bounceUndelivered\(sessionId, runId, post\);/g) ?? []).length, 3,
+assert.strictEqual((source.match(/if \(!controller\.signal\.aborted\) \{\s*\n\s*this\.bounceUndelivered\(sessionId, runId\);/g) ?? []).length, 3,
 	'all three send paths (direct, Auto, and the Claude Code engine) hand back steering their run never delivered — '
 	+ 'except after a Stop, where returning it would start a fresh run out of the press that ended this one');
-// The Claude Code engine does not drain Stormcoder's steering queue, so it declares its run
-// not steerable (never inferred), and a correction typed into it is handed back, not dropped.
+// The Claude Code engine declares its run steerable, so it has to be handed the drain as well.
+assert.match(source, /steering: mode === 'agent' \? \(\) => this\.drainSteering\(sessionId, runId\) : undefined/,
+	'the Claude Code engine reads what is typed into its run');
 assert.strictEqual((source.match(/this\.declareSteerable\(sessionId, runId, false, post\)/g) ?? []).length, 1,
-	'the Claude Code engine path explicitly declares its run as not steerable');
-assert.match(source, /bounceUndelivered[\s\S]{0,700}?post\(\{ type: 'steerRejected', text: entry\.text \}\)/,
+	'/compact declares its run as not steerable');
+assert.match(source, /bounceUndelivered[\s\S]{0,900}?postTo\(entry\.origin \?\? WEBVIEW_SINK_ID, \{ type: 'steerRejected', sessionId, runId, text: entry\.text, turnId: entry\.turnId \}\)/,
 	'…through the same message the webview already knows how to undo');
 // Vacuous-pass guard: test-webview derives host-sent types from `post({ type: … })` calls,
 // so a message sent through any other shape is one nothing checks the webview handles.
-assert.match(source, /\bpost\(\{ type: 'steerRejected'/,
+assert.match(source, /\bpostTo\([^,]*, \{ type: 'steerRejected'/,
 	'steerRejected is sent in the shape the host↔webview contract test can see');
 const webview = fs.readFileSync(path.join(here, '..', 'media', 'main.js'), 'utf8');
 assert.match(webview, /case 'steerable':[\s\S]{0,600}?s\.steerable = !!msg\.steerable/,
 	'and the webview records it');
-assert.match(webview, /case 'steerRejected':[\s\S]{0,300}?undoSteer\(s, msg\.text\)/,
+assert.match(webview, /case 'steerRejected':[\s\S]{0,300}?undoSteer\(s, msg\.text, msg\.turnId\)/,
 	'a bounced steer is taken back by the webview');
 assert.match(webview, /function undoSteer[\s\S]{0,1200}?pushQueue\(s, text/,
 	'…and lands in the queue, which the done handler already sends');

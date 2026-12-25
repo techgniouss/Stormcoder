@@ -118,6 +118,13 @@ const KNOWN = new Set(['read_file', 'list_dir', 'search_files', 'glob_files', 'w
 		cases.map(([, want]) => want));
 }
 
+// 6b. An everyday word that is also a tool's other name is a call only when it comes with arguments.
+{
+	const known = new Set(['glob', 'read_file']);
+	assert.deepStrictEqual(extractTextToolCalls('```json\n{"name": "glob", "version": "1.0.0"}\n```', known).calls, []);
+	assert.strictEqual(extractTextToolCalls('{"name": "glob", "arguments": {"pattern": "*.ts"}}', known).calls.length, 1);
+}
+
 // 7. An unrecognized name is left as-is, so executeTool can name the real tools rather
 //    than this layer guessing.
 {
@@ -130,6 +137,41 @@ const KNOWN = new Set(['read_file', 'list_dir', 'search_files', 'glob_files', 'w
 	assert.deepStrictEqual(bad.calls, []);
 	assert.equal(bad.unparsed, 1);
 	assert.equal(extractTextToolCalls('plain prose with { braces }', KNOWN).unparsed, undefined);
+}
+
+// The native call forms of current models, when a gateway leaves them in the text. Values are text
+// unless the tool's schema says otherwise.
+{
+	const types = tool => tool === 'read_file' ? { path: 'string', limit: 'integer' } : tool === 'edit_file' ? { path: 'string', edits: 'array', replaceAll: 'boolean' } : { content: 'string' };
+	const calls = text => {
+		const got = extractTextToolCalls(text, KNOWN, types);
+		return [got.calls.map(c => [c.name, c.args]), got.text];
+	};
+	const want = [[['read_file', { path: 'src/a.ts', limit: 20 }]], 'Reading.'];
+	for (const form of [
+		'<function_calls>\n<invoke name="read_file">\n<parameter name="path">src/a.ts</parameter>\n<parameter name="limit">20</parameter>\n</invoke>\n</function_calls>',
+		'<tool_call>read_file\n<arg_key>path</arg_key>\n<arg_value>src/a.ts</arg_value>\n<arg_key>limit</arg_key>\n<arg_value>20</arg_value>\n</tool_call>',
+		'<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/a.ts\n</parameter>\n<parameter=limit>\n20\n</parameter>\n</function>\n</tool_call>',
+		'<|tool_calls_section_begin|><|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"src/a.ts","limit":20}<|tool_call_end|><|tool_calls_section_end|>',
+		'<tool_call>{"name":"read_file","arguments":{"path":"src/a.ts","limit":20}}</tool_call>',
+	]) {
+		assert.deepStrictEqual(calls(`Reading.\n${form}`), want, form);
+	}
+	// Two calls in one block, a typed array and boolean, and digits that are meant as text.
+	const [two] = calls('<function_calls><invoke name="edit_file"><parameter name="path">a.ts</parameter><parameter name="edits">[{"oldText":"a","newText":"b"}]</parameter><parameter name="replaceAll">true</parameter></invoke><invoke name="write_file"><parameter name="content">123</parameter></invoke></function_calls>');
+	assert.deepStrictEqual(two, [['edit_file', { path: 'a.ts', edits: [{ oldText: 'a', newText: 'b' }], replaceAll: true }], ['write_file', { content: '123' }]]);
+	// A call that never closed was still meant as one; the same tag shown as code was not.
+	assert.strictEqual(extractTextToolCalls('Now: <tool_call>{"name":"read_file"', KNOWN).unparsed, 1);
+	assert.strictEqual(extractTextToolCalls('Models write `<tool_call>` before JSON { like this }.', KNOWN).unparsed, undefined);
+	assert.deepStrictEqual(extractTextToolCalls('<invoke name="build-target">x {}</invoke>', KNOWN).calls, [], 'ordinary XML');
+}
+
+// Repairs only touch the JSON around a value, never the value: Python words, commas before a
+// bracket and comments inside a string are the file's own text.
+{
+	const content = 'x = [1, 2, ]\nif True: return None\nurl = "http://a//b" # {a: 1,}';
+	const raw = `{"path": "a.py", "content": ${JSON.stringify(content)}, "replaceAll": True,}`;
+	assert.deepStrictEqual(parseToolArgs(raw), { path: 'a.py', content, replaceAll: true });
 }
 
 console.log('test-tool-calls.mjs: all assertions passed');

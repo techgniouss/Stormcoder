@@ -5,6 +5,10 @@
 
 import { RateLimitSnapshot } from './rateLimits';
 import { stripThinking } from '../persona/thinking';
+import { ProviderError, headerRetryAfterMs, httpError, networkError } from './errors';
+
+export { ProviderError, httpError, isTransientProviderError, redactSecrets, retryAfterMsOf, streamError } from './errors';
+export type { ProviderErrorKind } from './errors';
 
 export type ChatRole = 'system' | 'user' | 'assistant' | 'tool';
 
@@ -54,15 +58,31 @@ export interface ChatMessage {
 	 * readable reasoning reaches the transcript through `onToken`, not through this field.
 	 */
 	readonly thinkingBlocks?: ThinkingBlock[];
-	/**
-	 * The readable reasoning behind this turn's tool calls, kept for the backends that refuse the
-	 * next step without it (DeepSeek and Kimi in thinking mode). Never shown and normally not sent.
-	 */
-	readonly reasoning?: string;
+	/** The same, for the providers that hand reasoning back in another form. See {@link ReasoningReplay}. */
+	readonly reasoning?: ReasoningReplay;
+	/** This tool result reports a failed or refused call. Never sent; it says that nothing earlier was replaced by it. */
+	readonly failed?: boolean;
+	/** The end of this tool result that stays when the rest is shortened: rules of the folder it came from. */
+	readonly keepTail?: string;
 }
 
-/** Most characters of {@link ChatMessage.reasoning} replayed per turn: its presence is what is checked, and it is paid for on every step. */
-export const MAX_REPLAYED_REASONING = 4_000;
+/**
+ * Reasoning a provider wants back with the turn it produced, kept verbatim. Opaque to everything
+ * but the provider named here, and only replayed to the model that wrote it.
+ */
+export interface ReasoningReplay {
+	readonly provider: string;
+	readonly model: string;
+	/** Plain reasoning text (`reasoning_content`: Kimi, DeepSeek, GLM; Mistral's thinking chunks). */
+	readonly text?: string;
+	/** OpenRouter's `reasoning_details`, in the order they arrived. */
+	readonly details?: Record<string, unknown>[];
+	/** Encrypted reasoning items of the OpenAI Responses API. */
+	readonly items?: Record<string, unknown>[];
+}
+
+/** How hard a model is asked to think. Leaving it out means the model's own default. */
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 /** A provider reasoning block as it must be replayed: signed thinking, or redacted thinking. */
 export type ThinkingBlock =
@@ -86,6 +106,14 @@ export interface ModelEntry {
 	 * table doesn't know, which makes compaction fire constantly and degrade long runs.
 	 */
 	readonly contextLength?: number;
+	/** Whether the catalog says the model reads images; the name patterns decide when it does not say. */
+	readonly visionCapable?: boolean;
+	/** The most output tokens one reply may ask for, when the catalog states it. */
+	readonly maxOutput?: number;
+	/** The reasoning efforts the catalog lists for this model; an empty list means none. */
+	readonly effort?: ReasoningEffort[];
+	/** When the model was added (epoch seconds), when the catalog says. */
+	readonly created?: number;
 }
 
 /** JSON-schema description of a tool the model may call (Agent mode). */
@@ -133,6 +161,8 @@ export interface ChatRequest {
 	 * behavior, which is exactly what the completions non-interference contract forbids.
 	 */
 	readonly isCompletion?: boolean;
+	/** How hard to think; omitted, the model's own default applies. */
+	readonly effort?: ReasoningEffort;
 }
 
 /** An agent step: ask the model what to do next (text and/or tool calls). */
@@ -148,6 +178,8 @@ export interface AgentRequest {
 	readonly onToken?: (delta: string) => void;
 	/** Out-of-band transport status (auto-retry, slow start). See {@link ChatRequest.onNotice}. */
 	readonly onNotice?: (text: string) => void;
+	/** How hard to think; omitted, the model's own default applies. */
+	readonly effort?: ReasoningEffort;
 }
 
 /**
@@ -172,8 +204,8 @@ export interface AgentStep {
 	readonly finishReason?: FinishReason;
 	/** The step's reasoning blocks, for replay with its tool calls. See {@link ChatMessage.thinkingBlocks}. */
 	readonly thinkingBlocks?: ThinkingBlock[];
-	/** The step's readable reasoning, when it came with tool calls. See {@link ChatMessage.reasoning}. */
-	readonly reasoning?: string;
+	/** Reasoning to replay in another provider's form. See {@link ReasoningReplay}. */
+	readonly reasoning?: ReasoningReplay;
 	/**
 	 * True when the prose held a text tool-call wrapper (`<tool_call>`, `<function_call>`)
 	 * that matched but could not be parsed, so no call was recovered from it.
@@ -192,27 +224,39 @@ export interface StreamChatResult {
 	readonly finishReason?: FinishReason;
 }
 
+/** Raw stop reasons this app knows the meaning of; see {@link normalizeFinishReason}. */
+const FINISH_REASONS: Record<string, FinishReason> = {
+	length: 'length', max_tokens: 'length', max_output_tokens: 'length', model_context_window_exceeded: 'length', model_length: 'length',
+	tool_calls: 'tool_calls', tool_use: 'tool_calls', function_call: 'tool_calls',
+	content_filter: 'filtered', sensitive: 'filtered', safety: 'filtered', prohibited_content: 'filtered', recitation: 'filtered',
+	refusal: 'refused',
+	stop: 'stop', end_turn: 'stop', stop_sequence: 'stop', eos: 'stop', completed: 'stop',
+};
+
+/** The {@link FinishReason} of a raw stop reason, or undefined for one this app does not know. */
+function knownFinishReason(raw: string): FinishReason | undefined {
+	const key = raw.toLowerCase();
+	return FINISH_REASONS[key] ?? (key.startsWith('content_filter') ? 'filtered' : undefined);
+}
+
 /** Maps a raw backend stop reason onto the normalized {@link FinishReason} set. */
 export function normalizeFinishReason(raw: string | undefined | null): FinishReason | undefined {
-	switch (raw) {
-		case 'length':
-		case 'max_tokens':
-			return 'length';
-		case 'tool_calls':
-		case 'tool_use':
-		case 'function_call':
-			return 'tool_calls';
-		case 'content_filter':
-			return 'filtered';
-		case 'refusal':
-			return 'refused';
-		case 'stop':
-		case 'end_turn':
-		case 'stop_sequence':
-			return 'stop';
-		default:
-			return raw ? 'stop' : undefined;
-	}
+	return raw ? knownFinishReason(raw) ?? 'stop' : undefined;
+}
+
+/**
+ * Whether a reply that ended with `raw` may have been cut short. True for the output limit, and
+ * for any reason this app does not know: tool arguments from such a reply are never completed by
+ * guesswork, because a call that parses is a call that runs, on half its content.
+ */
+export function mayBeCutShort(raw: string | undefined | null): boolean {
+	const known = raw ? knownFinishReason(raw) : undefined;
+	return !!raw && (known === undefined || known === 'length');
+}
+
+/** Whether `raw` reports a failure on the provider's side rather than a finished reply (Z.AI, OpenRouter). */
+export function isFailedFinish(raw: string | undefined | null): boolean {
+	return /^(error|network_error)$/i.test(raw ?? '');
 }
 
 export interface ProviderInfo {
@@ -266,6 +310,11 @@ export interface ProviderInfo {
 	 * for why this default is the opposite of {@link ProviderInfo.toolModelPatterns}.
 	 */
 	readonly fimModelPatterns?: string[];
+	/**
+	 * True when the live catalog leaves out models the provider still serves (Z.AI's free ones),
+	 * so a model missing from it is not reported as gone.
+	 */
+	readonly partialCatalog?: boolean;
 }
 
 /**
@@ -316,6 +365,11 @@ export function modelSupportsVision(info: ProviderInfo, model: string): boolean 
 			return false;
 		}
 	});
+}
+
+/** Whether a specific model accepts images, preferring the catalog's own report. Mirrored in the webview. */
+export function entrySupportsVision(info: ProviderInfo, entries: ModelEntry[] | undefined, model: string): boolean {
+	return entries?.find(e => e.id === model)?.visionCapable ?? modelSupportsVision(info, model);
 }
 
 /**
@@ -551,6 +605,19 @@ export interface ChatProvider {
 	streamChat(request: ChatRequest): Promise<StreamChatResult | void>;
 	/** List the models available for the given key (id + metadata), for the model dropdown. */
 	listModels(apiKey: string, baseUrl: string, signal: AbortSignal): Promise<ModelEntry[]>;
+	/**
+	 * Proves the credential works and returns the models it can use. Only defined where
+	 * {@link listModels} would not prove it: it falls back to a built-in list, or the list is public.
+	 */
+	testConnection?(apiKey: string, baseUrl: string, signal: AbortSignal): Promise<ModelEntry[]>;
+	/** Whether earlier reasoning goes back to `model` with every step, and so takes room in its window. */
+	replaysReasoning?(model: string): boolean;
+
+	/**
+	 * The reasoning efforts `model` accepts, weakest first. Absent or empty means the choice is
+	 * not offered; `entry` is the catalog's record of the model, when one is loaded.
+	 */
+	effortLevels?(model: string, entry?: ModelEntry): ReasoningEffort[];
 	/** Run one agent step with tools. Only meaningful when `info.supportsTools` is true. */
 	runAgentStep?(request: AgentRequest): Promise<AgentStep>;
 	/**
@@ -559,8 +626,6 @@ export interface ChatProvider {
 	 * callers fall back to learning a ceiling from the rejection when one arrives.
 	 */
 	rateLimit?(model: string): RateLimitSnapshot | undefined;
-	/** Whether `model` is now sent the reasoning of its earlier tool-calling turns, so it can be budgeted for. */
-	replaysReasoning?(model: string): boolean;
 	/**
 	 * Complete the text between `prefix` and `suffix` using a real fill-in-the-middle
 	 * endpoint. Only defined by providers that have one; callers fall back to a chat prompt.
@@ -645,6 +710,14 @@ export async function readSSE(
 	}
 	const label = opts?.label ?? 'The provider';
 	const idleMs = opts?.idleMs ?? streamIdleMs;
+	const type = response.headers?.get('content-type') ?? '';
+	if (/text\/html/i.test(type)) {
+		await response.body.cancel().catch(() => { /* already closed */ });
+		throw new ProviderError(`${label}: this address returned a web page, not an API reply. Check the server address, or sign in to the network you are on.`, { kind: 'request', transient: false });
+	}
+	if (/application\/json/i.test(type)) {
+		return readWholeReply(response, onEvent, signal, label, opts);
+	}
 	const reader = response.body.getReader();
 	const decoder = new TextDecoder();
 	let buffer = '';
@@ -690,6 +763,11 @@ export async function readSSE(
 			}
 			buffer += decoder.decode(value, { stream: true });
 			drain();
+			// Nothing follows the sentinel. A server that keeps the connection open after it used
+			// to turn a finished answer into a two-minute wait and a "stalled" error.
+			if (sawDone) {
+				break;
+			}
 		}
 		// Stop cancelled the read, so what is left is a partial line nobody wants: delivering it
 		// would stream tokens into the transcript after the user pressed Stop.
@@ -704,7 +782,7 @@ export async function readSSE(
 		if (tail) {
 			emit(tail);
 		}
-		finished = true;
+		finished = !sawDone;
 	} finally {
 		signal.removeEventListener('abort', onAbort);
 		// Leaving early — a stream error event, a stall, a caller that threw — closes the
@@ -720,6 +798,34 @@ export async function readSSE(
 	const terminal = opts?.sawTerminal ? opts.sawTerminal() || sawDone : true;
 	if (!terminal) {
 		throw new Error(`${label}: the response ended before it was complete — the connection was dropped mid-stream. Send "continue" to resume.`);
+	}
+}
+
+/** Reads a reply that arrived whole although a stream was asked for, as one event. */
+async function readWholeReply(response: Response, onEvent: (data: string) => void, signal: AbortSignal, label: string, opts?: ReadSSEOptions): Promise<void> {
+	const onAbort = () => { void response.body?.cancel().catch(() => { /* locked or closed */ }); };
+	signal.addEventListener('abort', onAbort, { once: true });
+	try {
+		const text = await response.text();
+		if (signal.aborted) {
+			throw new DOMException('Aborted', 'AbortError');
+		}
+		if (/^\s*(?:data|event|id|:)/.test(text)) {
+			// Really an event stream, sent under the wrong label by a gateway.
+			for (const line of text.split('\n')) {
+				const data = /^data:(.*)$/.exec(line.trim())?.[1].trim();
+				if (data && data !== '[DONE]') {
+					onEvent(data);
+				}
+			}
+		} else if (text.trim()) {
+			onEvent(text);
+		}
+	} finally {
+		signal.removeEventListener('abort', onAbort);
+	}
+	if (opts?.sawTerminal && !opts.sawTerminal()) {
+		throw new ProviderError(`${label}: the server answered without streaming, in a form this app cannot read. Check that the address is an OpenAI-compatible API.`, { kind: 'request', transient: false });
 	}
 }
 
@@ -820,40 +926,33 @@ function linkAbort(caller: AbortSignal, child: AbortController): () => void {
 /** Floor for a server-stated wait, so `Retry-After: 0` still backs off briefly. */
 const MIN_RETRY_AFTER_MS = 500;
 
-/**
- * Longest wait a rate limit may ask for and still be sat out. Free tiers ask for 20-60s when a
- * model is busy. Anything longer is a spent quota: waiting a capped 30s and asking again just
- * failed the same way, twenty requests and eleven minutes long for an hour's limit. DeepSeek
- * Harness draws the same line. The error names the wait, so a caller can switch key or model.
- */
-export const MAX_RATE_LIMIT_WAIT_MS = 60_000;
-
-/** The wait a response asks for in ms (`retry-after-ms`, or `retry-after` as seconds or a date). */
-function statedWaitMs(response?: Response): number | undefined {
-	const precise = Number(response?.headers.get('retry-after-ms') || NaN);
-	if (Number.isFinite(precise)) {
-		return precise;
-	}
-	const retryAfter = response?.headers.get('retry-after');
-	if (!retryAfter) {
-		return undefined;
-	}
-	const seconds = Number(retryAfter);
-	if (!Number.isNaN(seconds)) {
-		return seconds * 1000;
-	}
-	const date = Date.parse(retryAfter);
-	return Number.isNaN(date) ? undefined : date - Date.now();
-}
-
 function backoffMs(attempt: number, response?: Response): number {
-	const stated = statedWaitMs(response);
+	const stated = response && headerRetryAfterMs(response.headers);
 	if (stated !== undefined) {
-		// `Retry-After: 0` (or a negative) must not turn into a hot retry loop, nor a hostile
-		// value stall us indefinitely.
-		return Math.min(Math.max(stated, MIN_RETRY_AFTER_MS), response?.status === 429 ? MAX_RATE_LIMIT_WAIT_MS : 30_000);
+		// Free tiers legitimately ask for 20-60s when a model is saturated; `apiFetch` returns
+		// anything longer to the caller. `Retry-After: 0` must not turn into a hot retry loop.
+		return Math.max(stated, MIN_RETRY_AFTER_MS);
 	}
 	return Math.min(500 * 2 ** attempt, 8_000);
+}
+
+/** The longest stated wait the transport sits out itself; past it the caller decides, and can say so. */
+const MAX_TRANSPORT_WAIT_MS = 60_000;
+
+/**
+ * Whether waiting here cannot help: the response names a wait beyond {@link MAX_TRANSPORT_WAIT_MS},
+ * or a 429 without one says the account's credit or plan window is used up.
+ */
+async function pointlessToRetry(response: Response): Promise<boolean> {
+	const stated = headerRetryAfterMs(response.headers);
+	if (stated !== undefined) {
+		return stated > MAX_TRANSPORT_WAIT_MS;
+	}
+	if (response.status !== 429) {
+		return false;
+	}
+	const text = await response.clone().text().catch(() => '');
+	return /insufficient_quota|usage_limit_reached|credit balance/i.test(text);
 }
 
 /**
@@ -1007,7 +1106,7 @@ export async function apiFetch(
 			// Before any status branching, so a 429's headers — the most informative ones a
 			// backend sends — are recorded rather than lost to the retry path.
 			opts?.onResponse?.(response);
-			if (response.status === 429 && rateLimitAttempts < rateLimitRetries && (statedWaitMs(response) ?? 0) <= MAX_RATE_LIMIT_WAIT_MS) {
+			if (response.status === 429 && rateLimitAttempts < rateLimitRetries && !await pointlessToRetry(response)) {
 				const delayMs = backoffMs(rateLimitAttempts, response);
 				opts?.onRetry?.({ attempt: rateLimitAttempts, delayMs, reason: 'rate-limit', status: 429 });
 				rateLimitAttempts++;
@@ -1015,7 +1114,7 @@ export async function apiFetch(
 				await sleep(delayMs, signal);
 				continue;
 			}
-			if ((response.status >= 500 || RETRYABLE_CLIENT_STATUSES.has(response.status)) && networkAttempts < retries) {
+			if ((response.status >= 500 || RETRYABLE_CLIENT_STATUSES.has(response.status)) && networkAttempts < retries && !await pointlessToRetry(response)) {
 				const delayMs = backoffMs(networkAttempts, response);
 				opts?.onRetry?.({ attempt: networkAttempts, delayMs, reason: 'server', status: response.status });
 				networkAttempts++;
@@ -1030,9 +1129,14 @@ export async function apiFetch(
 			if (signal.aborted && !timedOut) {
 				throw new DOMException('Aborted', 'AbortError'); // user-initiated abort: do not retry
 			}
+			// A header the runtime refuses to send fails the same way every time, and its message
+			// quotes the header: the whole key would end up in the chat.
+			if (!timedOut && /invalid header value|ByteString|Headers\.(?:append|set)/i.test(err instanceof Error ? err.message : '')) {
+				throw new ProviderError('The saved API key contains characters that cannot be sent (a line break or an invisible character). Remove it in Settings > Providers and paste it again.', { kind: 'auth', transient: false });
+			}
 			lastError = timedOut
 				? new Error(`The provider did not start responding within ${Math.round(timeoutMs / 1000)}s. Free tiers often queue requests when a model is busy or cold — try again in a moment, pick a different (more popular) model, or switch providers.`)
-				: err;
+				: networkError(url, err);
 			if (networkAttempts < retries) {
 				const delayMs = backoffMs(networkAttempts);
 				opts?.onRetry?.({ attempt: networkAttempts, delayMs, reason: timedOut ? 'timeout' : 'network' });
@@ -1071,99 +1175,7 @@ export function isAbortError(err: unknown): boolean {
 	return !!candidate && (candidate.name === 'AbortError' || candidate.code === 'ABORT_ERR');
 }
 
-/**
- * Failures that are definitively the caller's fault and will fail identically forever:
- * a bad key, a revoked token, a model the account can't reach. Checked first, because a
- * 403 body routinely contains words ("try again", "temporarily") that the transient
- * patterns below would otherwise match.
- */
-const PERMANENT_PATTERNS: RegExp[] = [
-	/authentication failed/,
-	/\bhttp 40[13]\b/,
-	/invalid api key|incorrect api key|no api key|unauthorized|forbidden/,
-	/does not support/,
-];
-
-/**
- * Failures that a later identical request has a real chance of surviving: the provider
- * fell over, the gateway queue timed out, the socket dropped mid-stream. Matched against
- * the messages this module produces ({@link describeHttpError}, {@link readSSE},
- * {@link apiFetch}) plus the raw runtime network errors underneath them.
- */
-const TRANSIENT_PATTERNS: RegExp[] = [
-	/\bhttp 5\d\d\b/,
-	/\bhttp (408|409|425|429)\b/,
-	/rate limited|rate limit reached|rate_limit_exceeded|too many requests/,
-	/response stalled/,
-	/ended before it was complete/,
-	/did not start responding within/,
-	/fetch failed|network error|socket hang up|premature close|terminated/,
-	/econnreset|econnrefused|etimedout|enotfound|eai_again|epipe/,
-	/temporarily unavailable|service unavailable|overloaded|bad gateway|gateway timeout/,
-];
-
-/**
- * Whether a failed provider request is worth retrying as-is.
- *
- * The agent loop uses this to decide between resuming a run and ending it: a dropped
- * stream halfway through a twenty-step task used to destroy the whole run — every tool
- * result it had gathered lives only in that run's message array — while a bad API key
- * retried three times just wastes the user's time. Unrecognized failures are treated as
- * permanent, so a genuinely broken request fails fast and loudly.
- */
-export function isTransientProviderError(message: string): boolean {
-	const m = message.toLowerCase();
-	if (PERMANENT_PATTERNS.some(p => p.test(m))) {
-		return false;
-	}
-	return TRANSIENT_PATTERNS.some(p => p.test(m));
-}
-
-/**
- * Masks credential-shaped tokens (API keys, bearer tokens, JWTs) in text that is about to be
- * shown to the user or logged, because some backends echo the rejected key in their error body.
- */
-export function redactSecrets(text: string): string {
-	return text
-		.replace(/\b(sk|rk|gsk|xai|nvapi|ghp|gho|ghu|ghs|pk)[-_][A-Za-z0-9_-]{16,}/g, '$1-****')
-		.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/gi, 'Bearer ****')
-		.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*/g, 'eyJ****');
-}
-
-/** Builds a friendly error message from a failed (non-OK) HTTP response. */
+/** The message of {@link httpError}, for callers that only show it. */
 export async function describeHttpError(provider: string, response: Response): Promise<string> {
-	let detail = '';
-	let resetSeconds: number | undefined;
-	try {
-		const text = await response.text();
-		try {
-			const json = JSON.parse(text);
-			detail = json?.error?.message ?? json?.message ?? json?.detail ?? text;
-			const resetAt = json?.error?.resets_at ?? json?.resets_at;
-			const resetIn = json?.error?.resets_in_seconds ?? json?.resets_in_seconds;
-			if (typeof resetAt === 'number' && Number.isFinite(resetAt)) { resetSeconds = Math.max(0, resetAt - Date.now() / 1000); }
-			else if (typeof resetIn === 'number' && Number.isFinite(resetIn)) { resetSeconds = Math.max(0, resetIn); }
-		} catch {
-			detail = text;
-		}
-	} catch {
-		// ignore body read errors
-	}
-	detail = redactSecrets((detail || '').toString().slice(0, 500));
-	if (response.status === 401 || response.status === 403) {
-		return `${provider}: authentication failed (HTTP ${response.status}). Check that your API key is valid. ${detail}`;
-	}
-	if (response.status === 413) {
-		// The wording matters: `isContextLengthError` keys off "request too large", which is
-		// what lets the agent loop adopt the stated ceiling and retry instead of ending the
-		// run. A backend that sends an empty 413 body must still say it here.
-		return `${provider}: request too large (HTTP 413) — it exceeded the per-request or per-minute token allowance for this model. ${detail}`.trim();
-	}
-	if (response.status === 429) {
-		const stated = statedWaitMs(response);
-		const seconds = stated !== undefined ? Math.max(0, stated / 1000) : resetSeconds ?? NaN;
-		const wait = Number.isFinite(seconds) ? `try again in ~${Math.ceil(seconds)}s` : 'try again shortly';
-		return `${provider}: rate limited (HTTP 429) — the model's free-tier quota is spent or requests came too fast. Please ${wait}, switch to a less busy model, or add your own API key for higher limits. ${detail}`.trim();
-	}
-	return `${provider}: request failed (HTTP ${response.status}). ${detail}`;
+	return (await httpError(provider, response)).message;
 }

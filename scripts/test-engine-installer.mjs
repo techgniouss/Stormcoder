@@ -23,7 +23,7 @@ Module._load = function (request, parent, isMain) {
 };
 
 const installer = await import(new URL('../out/engine/installer.js', import.meta.url));
-const { installClaudeSdk, extractTarStream, entryTarget, pickVersion, pickPlatformPackage, SDK_PACKAGE_NAME } = installer;
+const { installClaudeSdk, recoverInstall, extractTarStream, entryTarget, pickVersion, pickPlatformPackage, SDK_PACKAGE_NAME } = installer;
 
 // --- a small tar writer, so the test needs no tar program -----------------------------------------
 
@@ -88,6 +88,9 @@ await test('pickVersion: newest stable release in the series, never a prerelease
 	assert.equal(pickVersion(['0.3.5', '0.3.17', '0.3.9', '0.30.1', '0.4.0', '0.3.18-beta.1', '0.2.99', '1.3.5'], '0.3'), '0.3.17');
 	assert.equal(pickVersion(['0.4.0'], '0.3'), undefined);
 	assert.equal(pickVersion([], '0.3'), undefined);
+	assert.equal(pickVersion(['0.3.5', '0.3.17', '0.3.40'], '0.3', '0.3.20'), '0.3.17', 'never above the release that was checked');
+	assert.equal(pickVersion(['0.3.5', '0.3.20', '0.3.40'], '0.3', '0.3.20'), '0.3.20');
+	assert.equal(pickVersion(['0.3.30', '0.3.40'], '0.3', '0.3.20'), '0.3.30', 'only later ones left: the closest');
 });
 
 await test('pickPlatformPackage: the exact build for the machine, musl only on Linux', () => {
@@ -353,6 +356,86 @@ await test('an update replaces the old install completely', async () => {
 	assert.ok(fs.existsSync(path.join(sdk, 'sdk.mjs')));
 	assert.deepEqual(leftovers(dir), []);
 	reg.close();
+	fs.rmSync(dir, { recursive: true, force: true });
+});
+
+/** Runs `fn` with `fs.renameSync` failing as Windows does while another program holds a file, for the calls `held` picks. */
+async function withHeldFiles(held, fn) {
+	const real = fs.renameSync;
+	let n = 0;
+	fs.renameSync = (from, to) => {
+		if (held(++n, String(from))) { throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' }); }
+		return real(from, to);
+	};
+	try {
+		return await fn();
+	} finally {
+		fs.renameSync = real;
+	}
+}
+
+/** The version installed in `dir`, if any. */
+function installedVersion(dir) {
+	try {
+		return JSON.parse(fs.readFileSync(path.join(dir, 'node_modules', ...SDK_PACKAGE_NAME.split('/'), 'package.json'), 'utf8')).version;
+	} catch {
+		return undefined;
+	}
+}
+
+/** A folder with an older engine in place. */
+function withOldInstall() {
+	const dir = tmp('held-');
+	const old = path.join(dir, 'node_modules', ...SDK_PACKAGE_NAME.split('/'));
+	fs.mkdirSync(old, { recursive: true });
+	fs.writeFileSync(path.join(old, 'package.json'), JSON.stringify({ name: SDK_PACKAGE_NAME, version: '0.3.1' }));
+	return dir;
+}
+
+await test('a file another program holds for a moment is waited for', async () => {
+	const r = await registry();
+	const dir = withOldInstall();
+	await withHeldFiles(n => n === 1 || n === 3 || n === 4, () => installClaudeSdk({ dir, registry: r.url }));
+	assert.equal(installedVersion(dir), '0.3.17');
+	assert.deepEqual(fs.readdirSync(dir).filter(name => name.startsWith('.')), [], 'nothing left behind');
+	r.close();
+	fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await test('a file that stays held is explained, and the old engine comes back, at the latest at the next start', async () => {
+	const r = await registry();
+	const dir = withOldInstall();
+	await withHeldFiles((n, from) => from.includes('.staging-'), () => assert.rejects(installClaudeSdk({ dir, registry: r.url, lockWaitMs: 300 }), /Another program is holding the engine's files/));
+	assert.equal(installedVersion(dir), '0.3.1');
+	// Putting it back is refused as well: the app is left with no engine in place until it starts again.
+	await withHeldFiles(n => n > 1, () => assert.rejects(installClaudeSdk({ dir, registry: r.url, lockWaitMs: 300 }), /Another program/));
+	assert.equal(installedVersion(dir), undefined);
+	recoverInstall(dir);
+	assert.equal(installedVersion(dir), '0.3.1');
+	assert.deepEqual(fs.readdirSync(dir).filter(name => name.startsWith('.')), []);
+	recoverInstall(path.join(dir, 'nothing-here'));
+	r.close();
+	fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await test('an old engine that cannot be deleted yet does not turn a good install into a failure', async () => {
+	const r = await registry();
+	const dir = withOldInstall();
+	const real = fs.rmSync;
+	fs.rmSync = (target, options) => {
+		if (String(target).includes('.previous-')) { throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); }
+		return real(target, options);
+	};
+	try {
+		assert.equal((await installClaudeSdk({ dir, registry: r.url })).version, '0.3.17');
+	} finally {
+		fs.rmSync = real;
+	}
+	assert.equal(installedVersion(dir), '0.3.17');
+	recoverInstall(dir);
+	assert.equal(installedVersion(dir), '0.3.17', 'the newer one stays');
+	assert.ok(!fs.readdirSync(dir).some(name => name.startsWith('.previous-')), 'and the old one is gone at the next start');
+	r.close();
 	fs.rmSync(dir, { recursive: true, force: true });
 });
 

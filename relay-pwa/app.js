@@ -10,7 +10,7 @@
 // this file also duplicates that list by hand, and the contract test checks the two stay equal.
 'use strict';
 
-import { render as renderTranscript, renderPending, appendEntry, updateToolRow, appendNotice, renderTodos } from './transcript.js';
+import { render as renderTranscript, renderPending, appendEntry, updateToolRow, appendNotice, renderTodos, updateDelivery, removeEntry, mergeActivity, awaySummary } from './transcript.js';
 import { create as createCards } from './cards.js';
 import { b32decode, deriveCode, makeClaim, completeHandshake, seal, open as openFrame, ReplayGuard, nextStreamId } from './e2e.js';
 
@@ -29,6 +29,10 @@ const HEARTBEAT_INTERVAL_MS = 25_000;
  * actually prone to a backgrounded tab zombying its socket, never did.
  */
 const HEARTBEAT_TIMEOUT_MS = 10_000;
+/** How long the answer to a ping may take when the app has just been opened again: a socket the phone's system closed meanwhile still says it is open. */
+const WAKE_PONG_MS = 3_000;
+/** How long opening a connection may take before it is given up and tried again. */
+const CONNECT_TIMEOUT_MS = 15_000;
 /** Mirrors `../src/room.ts`'s `HEARTBEAT_PING_JSON` byte for byte — see `sendPing`. */
 const HEARTBEAT_PING_JSON = JSON.stringify({ v: 1, t: 'c', seq: 0, p: { c: 'ping' } });
 const RECONNECT_MIN_MS = 1_000;
@@ -76,7 +80,6 @@ function el(tag, className, text) {
 /** Stroke paths (24×24 grid, 1.75 stroke) for the icons drawn from script — index.html inlines the same set for its static buttons. */
 const ICON_PATHS = {
 	x: 'M6 6l12 12M18 6L6 18',
-	file: 'M14 3H6v18h12V7l-4-4zM14 3v4h4M10 12l-2 2 2 2M14 12l2 2-2 2',
 	image: 'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15.5 8.5h.01',
 	clock: 'M12 8v4l2.5 1.5M4 12a8 8 0 1 0 2.3-5.6M4 4v4h4',
 };
@@ -130,7 +133,11 @@ const els = {
 	queueChips: document.getElementById('queueChips'),
 	attachImageInput: /** @type {HTMLInputElement} */ (document.getElementById('attachImageInput')),
 	attachImageBtn: document.getElementById('attachImageBtn'),
-	attachActiveBtn: document.getElementById('attachActiveBtn'),
+	linkNote: document.getElementById('linkNote'),
+	linkNoteText: document.getElementById('linkNoteText'),
+	linkNoteBtn: document.getElementById('linkNoteBtn'),
+	standby: document.getElementById('standby'),
+	standbyBtn: document.getElementById('standbyBtn'),
 	pairForm: document.getElementById('pairForm'),
 	scanBtn: document.getElementById('scanBtn'),
 	modeSeg: document.getElementById('modeSeg'),
@@ -142,7 +149,12 @@ const els = {
 	unpairBtn: document.getElementById('unpairBtn'),
 };
 
-const cards = createCards({ container: els.messages, post: sendApp });
+/**
+ * Answers a prompt, and tells the card how that went (see `Handlers` in "Delivery" below).
+ * @param {Record<string, unknown> & { type: string }} message
+ * @param {Handlers} handlers
+ */
+const cards = createCards({ container: els.messages, post: (message, handlers) => sendTracked(message, handlers) });
 
 // ---- Connection state ------------------------------------------------------------------------
 
@@ -157,6 +169,12 @@ let missedPongs = 0;
 let reconnectDelayMs = RECONNECT_MIN_MS;
 /** Consecutive `close` events without an intervening `open` — see `REVOKE_HINT_AFTER_FAILURES`'s own doc. Reset to 0 the moment a connection actually opens. */
 let consecutiveReconnectFailures = 0;
+/** @type {number | undefined} the next dial, while waiting between tries */
+let reconnectTimer;
+/** @type {number | undefined} gives up on a connection that never opens */
+let connectTimer;
+/** Set when another tab or window of this app on this phone took over (see "One active copy"). */
+let stoodDown = false;
 let roomId = '';
 let deviceToken = '';
 
@@ -175,8 +193,14 @@ let modelErrors = {};
  * @type {Map<string, number>}
  */
 const pendingImages = new Map();
-/** Which session each in-flight upload belongs to, until its `attachOk` arrives. @type {Map<string, string>} */
-const uploadSessions = new Map();
+/**
+ * Each image on its way to the desktop, until its `attachOk` arrives. `sent` once a message went out
+ * after it: the desktop puts the image in that message, so it must not be announced for the next.
+ * @type {Map<string, { sessionId: string, at: number, sent: boolean }>}
+ */
+const uploads = new Map();
+/** How long an upload may go unconfirmed before the phone says it failed. */
+const UPLOAD_TIMEOUT_MS = 60_000;
 
 /** @param {string} sessionId */
 function pendingImageCount(sessionId) {
@@ -223,14 +247,6 @@ let skillsCatalog = [];
 let slashCommands = [];
 /** Archived conversations, from the host's `history` message — used by the History panel below. @type {{id: string, title?: string, savedAt?: number}[]} */
 let historyEntries = [];
-/**
- * The current `attachContext`/`attachActive` reply, awaiting the next `send` — mirrors
- * media/main.js's own `currentContext`. Set from a `context` message, cleared once actually
- * sent (or removed via the chip's own ✕).
- * @type {{label: string, content: string} | null}
- */
-let attachedContext = null;
-
 // ---- Storage (bearer-token-only for this phase; the non-extractable ECDSA key binding from
 // the plan's Auth step 5 is Phase 7 work, tracked in src/room.ts's upgradeClient comment) -------
 
@@ -253,18 +269,183 @@ function storageKey(room) {
 	return `openvsRelay.device.${room}`;
 }
 
-// ---- Drafts and the offline outbox ------------------------------------------------------------
-// What is typed but not sent is kept per chat, on this device only, so it survives a reload, a
-// switch to another chat, or the app being closed. A message sent while there is no connection is
-// not lost and not pretended to be sent: it waits in an outbox, shown above the composer, and goes
-// out when the connection is back. Both are kept in localStorage under the room they belong to.
+// ---- Delivery -----------------------------------------------------------------------------------
+// A message sent into a dead connection vanishes without an error: the socket still says it is open
+// for up to a minute after the phone's system closed it. So everything that must not get lost (a
+// message, a correction, an approval, Stop, a slash command) carries an id, and is only taken as
+// delivered when the desktop confirms that id (`ack`). After a break in the link, or when a
+// confirmation is late, the phone asks about the ids it is unsure of (`unacked` in `ready` and `sync`)
+// and the desktop answers which arrived (`remoteState`). Nothing is sent again without that answer,
+// and the desktop acts on one id once, so asking or repeating can never run something twice.
 
-/** The most messages one chat's outbox holds; more than this while offline is a draft, not a queue. */
+/** Mirrors `../../src/remote/protocol.ts`'s `APP_PROTOCOL_VERSION`; scripts/test-pwa-contract.mjs compares the two. */
+const APP_PROTOCOL_VERSION = 2;
+/** How long the desktop may take to confirm before the phone asks. */
+const ACK_TIMEOUT_MS = 8_000;
+/** How long after the first settings message the desktop may take to say its version; one that never does is an old one. */
+const OLD_HOST_AFTER_MS = 1_500;
+/**
+ * The version the connected desktop speaks: `null` until it says, 1 for one from before it said
+ * (it confirms nothing, so messages count as delivered once sent, as they always did there).
+ * @type {number | null}
+ */
+let hostProtocol = null;
+let oldHostTimer = 0;
+let toldOldHost = false;
+
+/**
+ * @typedef {{ settled(applied: boolean): void, lost(gaveUp: boolean): void }} Handlers
+ * `settled`: the desktop has it (`applied` false: an answer to a prompt that was settled elsewhere).
+ * `lost`: it never arrived. With `gaveUp` the desktop is not answering at all.
+ */
+/** What has been sent and not confirmed, by id. @type {Map<string, Handlers & { at: number, asked: number }>} */
+const tracked = new Map();
+
+/** Whether a message sent now has a real chance to arrive: a live, secured link to a desktop that is there. */
+function linkReady() {
+	return !!ws && ws.readyState === WebSocket.OPEN && !!e2eKeys && welcomeSeen && hostOnline !== false && !stoodDown;
+}
+
+/**
+ * Sends a message that must not get lost.
+ * @param {Record<string, unknown> & { type: string }} message
+ * @param {Handlers} handlers
+ * @param {string} [id] its id; a message sent again keeps its own
+ * @returns {boolean} false if there is no link to send it over (no handler runs then)
+ */
+function sendTracked(message, handlers, id = crypto.randomUUID()) {
+	if (!linkReady() || !sendApp({ ...message, cid: id })) { return false; }
+	if (hostProtocol === 1) {
+		queueMicrotask(() => handlers.settled(true));
+		return true;
+	}
+	track(id, handlers);
+	return true;
+}
+
+/**
+ * @param {string} id
+ * @param {Handlers} handlers
+ */
+function track(id, handlers) {
+	tracked.set(id, { ...handlers, at: Date.now(), asked: 0 });
+}
+
+/**
+ * The desktop confirmed `id`.
+ * @param {string} id
+ * @param {boolean} applied
+ */
+function settle(id, applied) {
+	const entry = tracked.get(id);
+	if (!entry) { return; }
+	tracked.delete(id);
+	entry.settled(applied);
+}
+
+/**
+ * `id` did not arrive.
+ * @param {string} id
+ * @param {boolean} gaveUp
+ */
+function lose(id, gaveUp) {
+	const entry = tracked.get(id);
+	if (!entry) { return; }
+	tracked.delete(id);
+	entry.lost(gaveUp);
+}
+
+/** What `ready` and `sync` carry so the desktop can answer for the messages still unconfirmed. */
+function deliveryState() {
+	return { protocol: APP_PROTOCOL_VERSION, unacked: [...tracked.keys()].slice(0, 100) };
+}
+
+/** Asks for this phone's chat again, and about anything unconfirmed. */
+function requestSync(sessionId = activeSessionId) {
+	return sendApp({ type: 'sync', ...(sessionId ? { sessionId } : {}), ...deliveryState() });
+}
+
+/**
+ * Looks after confirmations that are late. First the desktop is asked; if that goes unanswered too
+ * the link is dropped and dialled again, which is what a dead one needs; if a fresh link does not
+ * help either, the message is reported as not delivered.
+ */
+function checkUnconfirmed() {
+	if (!tracked.size || !linkReady() || hostProtocol === 1) { return; }
+	const now = Date.now();
+	const late = [...tracked].filter(([, t]) => now - t.at > ACK_TIMEOUT_MS);
+	if (!late.length) { return; }
+	const rounds = Math.max(...late.map(([, t]) => t.asked));
+	for (const [id, t] of late) {
+		if (t.asked >= 2) { lose(id, true); } else { t.asked++; t.at = now; }
+	}
+	if (rounds === 0) { requestSync(); } else if (rounds === 1) { dropLink('no answer'); }
+}
+setInterval(checkUnconfirmed, 2000);
+
+/** The desktop said which version it speaks, what it has of this phone's messages and which prompts still wait. */
+function handleRemoteState(msg) {
+	hostProtocol = typeof msg.protocol === 'number' ? msg.protocol : 1;
+	clearTimeout(oldHostTimer);
+	for (const r of Array.isArray(msg.received) ? msg.received : []) { settle(String(r && r.id), !r || r.applied !== false); }
+	for (const id of Array.isArray(msg.missing) ? msg.missing : []) { lose(String(id), false); }
+	if (Array.isArray(msg.prompts)) { cards.retain(msg.prompts.map(String)); }
+}
+
+/** Settings arrived; if the desktop's version does not follow shortly, it is from before it had one. */
+function expectVersion() {
+	if (hostProtocol !== null) { return; }
+	clearTimeout(oldHostTimer);
+	oldHostTimer = setTimeout(() => {
+		if (hostProtocol !== null || !linkReady()) { return; }
+		hostProtocol = 1;
+		for (const id of [...tracked.keys()]) { settle(id, true); }
+		if (!toldOldHost) {
+			toldOldHost = true;
+			note(activeSession(), 'info', 'Stormcoder on your computer is older than this app, so it cannot confirm that a message arrived. Update it there.');
+		}
+	}, OLD_HOST_AFTER_MS);
+}
+
+// ---- Drafts and the outbox --------------------------------------------------------------------
+// What is typed but not sent is kept per chat, on this device only, so it survives a reload, a
+// switch to another chat, or the app being closed. Every message goes through an outbox: it is put
+// there first and leaves it when the desktop has confirmed it. With a link and an idle chat that takes
+// a moment and is not noticed; otherwise it waits, shown above the composer, for the link to come
+// back or for the run it was queued behind to end. Kept in localStorage under the room it belongs to.
+
+/** The most messages one chat's outbox holds; more than this is a draft, not a queue. */
 const MAX_OUTBOX = 20;
+/**
+ * @typedef {{ id: string, text: string, sent?: boolean, failed?: boolean, followUp?: boolean,
+ *   steerRun?: string, mode?: string, fromQueue?: boolean, recheck?: boolean, images?: number }} OutboxEntry
+ * `sent`: on its way, not confirmed. `failed`: given up on until the user retries. `followUp`: typed
+ * while a run was going, so it waits for that to end, and for Resume if it was stopped. `steerRun`: the
+ * run it is meant to correct, while that one is going. `fromQueue`: taken from the desktop's own queue;
+ * `recheck`: that attempt did not arrive, so whether the desktop still has it has to be seen first.
+ */
 /** @type {Record<string, string>} sessionId -> unsent composer text */
 let drafts = {};
-/** @type {Record<string, string[]>} sessionId -> messages written while disconnected, oldest first */
+/** @type {Record<string, OutboxEntry[]>} sessionId -> messages not delivered yet, oldest first */
 let outbox = {};
+/** The transcript entry shown for an outbox message that is on its way. @type {Map<string, any>} */
+const bubbles = new Map();
+/**
+ * When this phone last sent each chat a message whose run has not been seen starting. Until it has,
+ * the chat counts as busy: a second message sent in that gap would end the run the first one starts.
+ * @type {Map<string, number>}
+ */
+const awaitingRun = new Map();
+const AWAIT_RUN_MS = 10_000;
+/**
+ * Whether the chat list is from before the link last broke. Until a new one says which chats are
+ * busy, nothing is sent: a message into a chat with a run going would end that run.
+ */
+let listStale = false;
+/** Corrections the desktop took, in case it hands one back (`steerRejected`). @type {{ sessionId: string, runId: string, text: string, bubble: any }[]} */
+const steered = [];
+/** Runs that turned out not to take corrections from this phone. @type {Set<string>} */
+const unsteerable = new Set();
 
 function loadLocalWork(room) {
 	const read = key => {
@@ -279,8 +460,14 @@ function loadLocalWork(room) {
 	}
 	outbox = {};
 	for (const [id, list] of Object.entries(read('outbox'))) {
-		const kept = Array.isArray(list) ? list.filter(t => typeof t === 'string' && t.trim()).slice(0, MAX_OUTBOX) : [];
+		// A plain string is how the previous version of this app kept them.
+		const kept = (Array.isArray(list) ? list : [])
+			.map(e => typeof e === 'string' ? { id: crypto.randomUUID(), text: e } : e)
+			.filter(e => e && typeof e.id === 'string' && typeof e.text === 'string' && e.text.trim())
+			.slice(0, MAX_OUTBOX);
 		if (kept.length) { outbox[id] = kept; }
+		// On its way when the page went away: the desktop is asked about it on connecting.
+		for (const e of kept) { if (e.sent) { track(e.id, outboxHandlers(id, e)); } }
 	}
 }
 
@@ -317,58 +504,154 @@ function restoreDraft(sessionId) {
 	autosizeComposer();
 }
 
-/** Holds a message written while disconnected. False when that chat's outbox is full. */
-function addToOutbox(sessionId, text) {
+/**
+ * Puts a message in a chat's outbox; {@link flushOutbox} sends it as soon as it may go.
+ * @param {string} sessionId
+ * @param {string} text
+ * @param {Partial<OutboxEntry>} [how]
+ * @returns {boolean} false when that chat's outbox is full
+ */
+function addToOutbox(sessionId, text, how = {}) {
 	const list = outbox[sessionId] || (outbox[sessionId] = []);
 	if (list.length >= MAX_OUTBOX) { return false; }
-	list.push(text);
+	list.push({ ...how, id: crypto.randomUUID(), text });
 	saveLocalWork('outbox');
 	return true;
 }
 
+/** Removes a message from its chat's outbox. */
+function dropFromOutbox(sessionId, id) {
+	const list = (outbox[sessionId] || []).filter(e => e.id !== id);
+	if (list.length) { outbox[sessionId] = list; } else { delete outbox[sessionId]; }
+	saveLocalWork('outbox');
+}
+
+/** Whether a chat has a run going, or is about to (see {@link awaitingRun}). */
+function isBusy(session) {
+	return !!session.streaming || Date.now() - (awaitingRun.get(session.id) || 0) < AWAIT_RUN_MS;
+}
+
+/** Whether the run going in a chat takes corrections from this phone. */
+function canSteer(session) {
+	return !!session.streaming && session.runMode === 'agent' && session.steerable !== false && !!session.runId && !unsteerable.has(session.runId);
+}
+
 /**
- * Sends what waited while disconnected: for each chat that still exists and is idle, its
- * oldest waiting message, as an ordinary send. The rest follow one at a time as each run
- * finishes (the `done` handler calls this again), so they arrive in the order they were
- * written and never pile into one run. A message whose chat was closed meanwhile cannot be
- * sent anywhere sensible; it is dropped, and the chat on screen is told what was dropped.
+ * What happens to an outbox message once the desktop has answered for it.
+ * @param {string} sessionId
+ * @param {OutboxEntry} e
+ * @returns {Handlers}
+ */
+function outboxHandlers(sessionId, e) {
+	return {
+		settled() {
+			const bubble = bubbles.get(e.id);
+			if (bubble) {
+				bubbles.delete(e.id);
+				bubble.delivery = undefined;
+				updateDelivery(bubble);
+			}
+			if (e.steerRun) {
+				steered.push({ sessionId, runId: e.steerRun, text: e.text, bubble });
+				if (steered.length > 20) { steered.shift(); }
+			}
+			dropFromOutbox(sessionId, e.id);
+			renderQueueChips();
+			flushOutbox();
+		},
+		lost(gaveUp) {
+			takeBackBubble(sessionId, e.id);
+			awaitingRun.delete(sessionId);
+			e.sent = false;
+			e.steerRun = undefined;
+			e.failed = gaveUp;
+			if (e.images) { pendingImages.set(sessionId, pendingImageCount(sessionId) + e.images); e.images = 0; }
+			if (e.fromQueue) {
+				// The desktop may still have it in its own queue, which is then the copy that counts:
+				// its next chat list says (see `case 'sessions'`).
+				e.fromQueue = false;
+				e.recheck = true;
+				pendingQueues.delete(sessionId);
+				requestSync(sessionId);
+			}
+			saveLocalWork('outbox');
+			renderQueueChips();
+			renderContextChip();
+			if (!gaveUp) { flushOutbox(); }
+		},
+	};
+}
+
+/** Takes a message that did not arrive back off the transcript. */
+function takeBackBubble(sessionId, id) {
+	const bubble = bubbles.get(id);
+	bubbles.delete(id);
+	if (bubble) { removeTurn(sessions.find(s => s.id === sessionId), bubble); }
+}
+
+/** Removes one user turn this phone had shown. */
+function removeTurn(session, bubble) {
+	if (!session || !bubble) { return; }
+	session.messages = (session.messages || []).filter(m => m !== bubble);
+	session.unconfirmed = (session.unconfirmed || []).filter(u => u.entry !== bubble);
+	removeEntry(bubble);
+}
+
+/** Shows, on the messages that were on their way when the link broke, that it is not known whether they arrived. */
+function markUnsure() {
+	for (const bubble of bubbles.values()) {
+		bubble.delivery = 'unsure';
+		updateDelivery(bubble);
+	}
+}
+
+/**
+ * Sends what may go now: for each chat, its oldest waiting message, if nothing is in its way. The
+ * rest follow one at a time as each run finishes (the `done` handler calls this again), so they
+ * arrive in the order they were written and never pile into one run. A message whose chat was closed
+ * meanwhile cannot be sent anywhere sensible; it is dropped, and the chat on screen is told so.
  */
 function flushOutbox() {
-	// Only over a live, secured link to a desktop that is there. A send into anything less is
-	// reported as sent and then dropped by the desktop.
-	if (!ws || ws.readyState !== WebSocket.OPEN || !e2eKeys || !welcomeSeen || hostOnline === false) { return; }
+	if (!linkReady() || listStale || !sessions.length) { return; }
 	let changed = false;
 	for (const [sessionId, list] of Object.entries(outbox)) {
 		const session = sessions.find(s => s.id === sessionId);
 		if (!session) {
-			if (sessions.length) {
-				const active = activeSession();
-				if (active) { note(active, 'info', `A message written offline for a chat that has since been closed was not sent: "${list[0].slice(0, 80)}"${list.length > 1 ? ` (and ${list.length - 1} more)` : ''}`); }
-				delete outbox[sessionId];
-				changed = true;
-			}
+			const active = activeSession();
+			if (active) { note(active, 'info', `A message for a chat that has since been closed was not sent: "${list[0].text.slice(0, 80)}"${list.length > 1 ? ` (and ${list.length - 1} more)` : ''}`); }
+			list.forEach(e => tracked.delete(e.id));
+			delete outbox[sessionId];
+			changed = true;
 			continue;
 		}
-		if (session.streaming || !list.length) { continue; }
+		const next = list.find(e => !e.failed);
+		// One that is on its way holds back those behind it, or they could overtake it.
+		if (!next || next.sent || next.recheck) { continue; }
 		// The chat on screen is being caught up after a reconnect: its transcript is on the way
 		// and replaces what is shown, so a message sent ahead of it would vanish from view.
 		if (sessionId === catchingUp) { continue; }
-		if (dispatchSend(session, list[0])) {
-			list.shift();
-			if (!list.length) { delete outbox[sessionId]; }
-			changed = true;
+		if (isBusy(session)) {
+			if (next.steerRun && next.steerRun === session.runId && canSteer(session)) { changed = sendEntry(session, next) || changed; }
+			continue;
 		}
+		// Stopped by the user: what was queued behind that run waits for Resume.
+		if (next.followUp && session.queuePaused) { continue; }
+		// The desktop's own queue was there first, and the desktop is about to send from it.
+		if (session.queue && session.queue.length && !session.queuePaused) { continue; }
+		next.steerRun = undefined;
+		changed = sendEntry(session, next) || changed;
 	}
 	if (changed) {
 		saveLocalWork('outbox');
 		renderQueueChips();
+		renderContextChip();
 	}
 }
 
-// The chat list and the caught-up transcript arriving are what normally send the outbox. If
-// neither does it (the desktop was closed when the link came back, say), nothing else would
-// retry until the next run finished, so a waiting message is retried quietly while there is one.
-setInterval(() => { if (Object.keys(outbox).length && sessions.length) { flushOutbox(); } }, 2500);
+// The chat list, the caught-up transcript, a confirmation and the end of a run are what normally
+// send the outbox. If none does (the desktop was closed when the link came back, say), a waiting
+// message is retried quietly while there is one.
+setInterval(() => { if (Object.keys(outbox).length) { flushOutbox(); } }, 2500);
 
 function loadDevice(room) {
 	try {
@@ -569,6 +852,9 @@ function armHandshakeTimer() {
 async function resetPairing(message) {
 	clearHandshakeTimer();
 	stopHeartbeat();
+	if (reconnectTimer) { window.clearTimeout(reconnectTimer); reconnectTimer = undefined; }
+	setLinkNote('');
+	tracked.clear();
 	const dead = ws;
 	ws = null;
 	if (dead) { try { dead.close(); } catch { /* already closed */ } }
@@ -596,7 +882,9 @@ function showPairScreen(message) {
 	setStatus(message, 'status-warn');
 	if (els.app) { els.app.hidden = true; }
 	if (els.pairScreen) { els.pairScreen.hidden = false; }
-	if (els.historyPanel) { els.historyPanel.hidden = true; }
+	closePickerSheet();
+	closeInfoPanel();
+	closeHistoryPanel();
 	if (els.pairError) { els.pairError.textContent = message; }
 }
 
@@ -839,7 +1127,7 @@ function sendControl(frame) {
  * instead of silently letting the phone send a message the relay's own policy would reject.
  */
 const REMOTE_ALLOWED = [
-	'ready', 'send', 'promptResponse', 'stop', 'stopAll', 'setProvider', 'setModel', 'listModels',
+	'ready', 'send', 'promptResponse', 'stop', 'stopAll', 'setProvider', 'setModel', 'setEffort', 'listModels',
 	'listSkills', 'setSkill', 'toggleSkill', 'listMcp', 'enhancePrompt', 'steer', 'createSession',
 	'switchSession', 'closeSession', 'clearSession', 'restoreSession', 'setMode', 'setQueue',
 	'sync', 'fetchTranscript', 'undoRun', 'slash', 'attachActive', 'attachImage',
@@ -945,6 +1233,14 @@ function renderAll(scrollToEnd = true) {
 	if (scrollToEnd) { scrollIfStuck(true); }
 }
 
+/** Rebuilds the chat on screen without moving what the reader is looking at: they had scrolled up. */
+function renderKeepingPlace() {
+	if (!els.messages) { return; }
+	const offset = els.messages.scrollHeight - els.messages.scrollTop;
+	renderAll(false);
+	els.messages.scrollTop = els.messages.scrollHeight - offset;
+}
+
 /** The Undo bar under the tab's latest run that changed files; mirrors media/main.js's `renderUndoBar`. */
 function renderUndoBar(session) {
 	if (!els.messages) { return; }
@@ -981,7 +1277,7 @@ function renderChrome() {
 	if (els.stopBtn) { els.stopBtn.hidden = !session.streaming; }
 	if (els.composer) {
 		els.composer.placeholder = session.streaming
-			? (session.runMode === 'agent' && session.steerable !== false ? 'Steer the running agent…' : 'Queue a follow-up…')
+			? (canSteer(session) ? 'Steer the running agent…' : 'Queue a follow-up…')
 			: 'Message…';
 	}
 	renderQueueChips();
@@ -1171,27 +1467,22 @@ function renderSkills() {
 	}
 }
 
-/** Renders the pending `attachedContext` as a removable chip above the composer, or hides it. */
+/** Shows, above the composer, the images attached to the next message and those still uploading. */
 function renderContextChip() {
 	if (!els.contextChip) { return; }
 	els.contextChip.replaceChildren();
 	const session = activeSession();
 	const imageCount = session ? pendingImageCount(session.id) : 0;
-	if (!attachedContext && !imageCount) {
+	const uploading = session ? [...uploads.values()].filter(u => u.sessionId === session.id && !u.sent).length : 0;
+	if (!imageCount && !uploading) {
 		els.contextChip.hidden = true;
 		return;
 	}
 	els.contextChip.hidden = false;
-	if (attachedContext) {
-		const chip = el('span', 'chip');
-		chip.appendChild(icon('file'));
-		chip.appendChild(el('span', 'chip-text', attachedContext.label || 'Active file'));
-		const remove = el('button', 'chip-remove');
-		remove.type = 'button';
-		remove.setAttribute('aria-label', 'Remove attached file');
-		remove.appendChild(icon('x'));
-		remove.addEventListener('click', () => { attachedContext = null; renderContextChip(); });
-		chip.appendChild(remove);
+	if (uploading) {
+		const chip = el('span', 'chip chip-busy');
+		chip.appendChild(icon('image'));
+		chip.appendChild(el('span', 'chip-text', uploading === 1 ? 'Uploading image…' : `Uploading ${uploading} images…`));
 		els.contextChip.appendChild(chip);
 	}
 	if (imageCount) {
@@ -1230,54 +1521,122 @@ function sameQueue(a, b) {
 	return true;
 }
 
-/** Renders the active session's queued follow-ups as removable chips above the composer — mirrors media/main.js's own `renderQueueChips`. */
+/**
+ * Adds one removable chip to the area above the composer.
+ * @param {string} className
+ * @param {string} text
+ * @param {string} removeLabel
+ * @param {() => void} onRemove
+ * @returns {HTMLElement} the chip, for a caller that adds a button of its own
+ */
+function addQueueChip(className, text, removeLabel, onRemove) {
+	const chip = el('span', className);
+	chip.title = text;
+	chip.appendChild(icon('clock'));
+	chip.appendChild(el('span', 'queue-chip-text', text));
+	const remove = el('button');
+	remove.type = 'button';
+	remove.setAttribute('aria-label', removeLabel);
+	remove.appendChild(icon('x'));
+	remove.addEventListener('click', onRemove);
+	chip.appendChild(remove);
+	els.queueChips.appendChild(chip);
+	return chip;
+}
+
+/**
+ * Shows what is waiting in the chat on screen: messages of this phone that are not delivered yet,
+ * then the desktop's queue. After Stop both wait, and a line says so and offers to go on.
+ */
 function renderQueueChips() {
 	if (!els.queueChips) { return; }
 	const session = activeSession();
 	els.queueChips.replaceChildren();
 	const queue = (session && session.queue) || [];
-	const waiting = (session && outbox[session.id]) || [];
-	if (!queue.length && !waiting.length) {
-		els.queueChips.hidden = true;
-		return;
+	// One that is on its way is in the transcript already, marked as such.
+	const waiting = ((session && outbox[session.id]) || []).filter(e => !bubbles.has(e.id));
+	els.queueChips.hidden = !queue.length && !waiting.length;
+	if (!session || els.queueChips.hidden) { return; }
+	const held = session.queuePaused ? queue.length + waiting.filter(e => e.followUp && !e.failed).length : 0;
+	if (held) {
+		const line = el('span', 'queue-chip queue-paused');
+		line.setAttribute('role', 'status');
+		line.appendChild(el('span', 'queue-chip-text', `Paused after Stop, ${held} waiting`));
+		const resume = el('button', 'queue-resume', 'Resume');
+		resume.type = 'button';
+		resume.addEventListener('click', () => resumeQueue(session.id));
+		line.appendChild(resume);
+		els.queueChips.appendChild(line);
 	}
-	els.queueChips.hidden = false;
-	// Written while disconnected: not sent yet, and said so.
-	waiting.forEach((text, index) => {
-		const chip = el('span', 'queue-chip outbox-chip');
-		chip.title = text;
-		chip.appendChild(icon('clock'));
-		chip.appendChild(el('span', 'queue-chip-text', `Waiting to send: ${text}`));
-		const remove = el('button');
-		remove.type = 'button';
-		remove.setAttribute('aria-label', 'Remove waiting message');
-		remove.appendChild(icon('x'));
-		remove.addEventListener('click', () => {
-			waiting.splice(index, 1);
-			if (!waiting.length) { delete outbox[session.id]; }
-			saveLocalWork('outbox');
+	for (const e of waiting) {
+		const label = e.failed ? 'Not delivered' : e.sent ? 'Checking' : !linkReady() ? 'Waiting to send' : 'Queued';
+		const chip = addQueueChip(`queue-chip outbox-chip${e.failed ? ' outbox-failed' : ''}`, `${label}: ${e.text}`, 'Remove waiting message', () => {
+			tracked.delete(e.id);
+			dropFromOutbox(session.id, e.id);
 			renderQueueChips();
 		});
-		chip.appendChild(remove);
-		els.queueChips.appendChild(chip);
-	});
+		if (e.failed) {
+			const retry = el('button', 'queue-resume', 'Retry');
+			retry.type = 'button';
+			retry.addEventListener('click', () => {
+				e.failed = false;
+				saveLocalWork('outbox');
+				renderQueueChips();
+				flushOutbox();
+			});
+			chip.insertBefore(retry, chip.lastChild);
+		}
+	}
 	queue.forEach((text, index) => {
-		const chip = el('span', 'queue-chip');
-		chip.title = text;
-		chip.appendChild(icon('clock'));
-		chip.appendChild(el('span', 'queue-chip-text', text));
-		const remove = el('button');
-		remove.type = 'button';
-		remove.setAttribute('aria-label', 'Remove queued message');
-		remove.appendChild(icon('x'));
-		remove.addEventListener('click', () => {
+		addQueueChip('queue-chip', text, 'Remove queued message', () => {
 			session.queue.splice(index, 1);
 			persistQueue(session);
 			renderQueueChips();
 		});
-		chip.appendChild(remove);
-		els.queueChips.appendChild(chip);
 	});
+}
+
+/**
+ * Goes on with what Stop held back. The first waiting message is sent as one the user asked for,
+ * which ends the pause on the desktop too; the rest follow as usual when its run ends.
+ * @param {string} sessionId
+ */
+function resumeQueue(sessionId) {
+	const s = sessions.find(x => x.id === sessionId);
+	if (!s || isBusy(s)) { return; }
+	if (!linkReady()) {
+		note(s, 'info', 'Not connected. Tap Resume again once connected.');
+		return;
+	}
+	s.queuePaused = false;
+	if (s.queue && s.queue.length) {
+		const next = s.queue.shift();
+		persistQueue(s);
+		dispatchSend(s, next, s.runMode);
+		return;
+	}
+	const first = (outbox[sessionId] || []).find(e => e.followUp && !e.failed);
+	if (first) { first.followUp = false; }
+	flushOutbox();
+	renderQueueChips();
+}
+
+/** How long after a run ends the phone leaves the desktop's queue to the desktop, which sends the next one itself. */
+const DRAIN_AFTER_MS = 1_500;
+
+/**
+ * Sends the next message of the desktop's own queue, if the desktop has not (its window is closed,
+ * say). The desktop refuses it if it was sent after all, so nothing runs twice.
+ * @param {string} sessionId
+ */
+function drainQueueLater(sessionId) {
+	setTimeout(() => {
+		const s = sessions.find(x => x.id === sessionId);
+		if (!s || !s.queue || !s.queue.length || s.queuePaused || isBusy(s) || !linkReady()) { return; }
+		const next = s.queue.shift();
+		persistQueue(s);
+		dispatchSend(s, next, s.runMode, true);
+	}, DRAIN_AFTER_MS);
 }
 
 // ---- History panel (Phase 6 polish: `history`/`restoreSession` were already wired end-to-end —
@@ -1337,13 +1696,42 @@ function openInfoPanel(view, title) {
 	infoView = view;
 	els.infoTitle.textContent = title;
 	els.infoBody.replaceChildren(el('p', 'info-note', 'Asking the desktop…'));
-	els.infoPanel.hidden = false;
 	closeHistoryPanel();
+	openDialog(els.infoPanel, els.infoCloseBtn);
 }
 
 function closeInfoPanel() {
-	if (els.infoPanel) { els.infoPanel.hidden = true; }
+	closeDialog(els.infoPanel);
 	infoView = '';
+}
+
+/** What had focus before a full-screen panel opened. @type {Element | null} */
+let dialogReturnFocus = null;
+
+/**
+ * Shows a full-screen panel as the dialog it says it is: focus moves into it, and what is behind it
+ * cannot be reached by keyboard or screen reader until it closes.
+ * @param {HTMLElement} panel
+ * @param {HTMLElement | null} focus
+ */
+function openDialog(panel, focus) {
+	if (panel.hidden) { dialogReturnFocus = document.activeElement; }
+	panel.hidden = false;
+	if (els.app) { els.app.inert = true; }
+	if (focus) { focus.focus(); }
+}
+
+/**
+ * @param {HTMLElement | null} panel
+ * @returns {boolean} whether it was open
+ */
+function closeDialog(panel) {
+	if (!panel || panel.hidden) { return false; }
+	panel.hidden = true;
+	if (els.app) { els.app.inert = stoodDown; }
+	if (dialogReturnFocus instanceof HTMLElement) { dialogReturnFocus.focus(); }
+	dialogReturnFocus = null;
+	return true;
 }
 
 function openChanges() {
@@ -1491,12 +1879,11 @@ function toggleDictation() {
 function openHistoryPanel() {
 	if (!els.historyPanel) { return; }
 	renderHistoryList();
-	els.historyPanel.hidden = false;
+	openDialog(els.historyPanel, els.historyCloseBtn);
 }
 
 function closeHistoryPanel() {
-	if (!els.historyPanel) { return; }
-	els.historyPanel.hidden = true;
+	closeDialog(els.historyPanel);
 }
 
 /** Draws the Ask / Plan / Agent segmented control; the hidden `#modeSelect` stays the source of truth. */
@@ -1604,13 +1991,61 @@ function closePickerSheet() {
 	if (!pickerSheet) { return false; }
 	pickerSheet.remove();
 	pickerSheet = null;
-	if (els.app) { els.app.inert = false; }
+	// A panel may still be open underneath (the question before unpairing is asked from History).
+	const panelOpen = (els.infoPanel && !els.infoPanel.hidden) || historyPanelOpen();
+	if (els.app) { els.app.inert = panelOpen || stoodDown; }
 	if (pickerReturnFocus instanceof HTMLElement) { pickerReturnFocus.focus(); }
 	pickerReturnFocus = null;
 	return true;
 }
 
-document.addEventListener('keydown', event => { if (event.key === 'Escape') { closePickerSheet(); } });
+/**
+ * Closes the topmost thing that is open over the chat: for Escape and the Android Back button.
+ * @returns {boolean} whether there was one
+ */
+function closeTopmost() {
+	if (closePickerSheet()) { return true; }
+	if (els.infoPanel && !els.infoPanel.hidden) { closeInfoPanel(); return true; }
+	if (historyPanelOpen()) { closeHistoryPanel(); return true; }
+	if (els.slashMenu && !els.slashMenu.hidden) { hideSlashMenu(); return true; }
+	return false;
+}
+
+document.addEventListener('keydown', event => { if (event.key === 'Escape') { closeTopmost(); } });
+
+/**
+ * Asks before something that cannot be undone, in the same sheet the pickers use.
+ * @param {string} title
+ * @param {string} text
+ * @param {string} action the label of the button that does it
+ * @param {() => void} run
+ */
+function confirmSheet(title, text, action, run) {
+	closePickerSheet();
+	pickerReturnFocus = document.activeElement;
+	const backdrop = el('div', 'sheet-backdrop');
+	backdrop.addEventListener('click', event => { if (event.target === backdrop) { closePickerSheet(); } });
+	const sheet = el('div', 'sheet');
+	sheet.setAttribute('role', 'alertdialog');
+	sheet.setAttribute('aria-modal', 'true');
+	sheet.setAttribute('aria-label', title);
+	sheet.appendChild(el('h2', 'sheet-title', title));
+	sheet.appendChild(el('p', 'sheet-text', text));
+	const actions = el('div', 'sheet-actions');
+	const cancel = el('button', 'prompt-btn', 'Cancel');
+	cancel.type = 'button';
+	cancel.addEventListener('click', () => closePickerSheet());
+	const confirm = el('button', 'prompt-btn sheet-confirm', action);
+	confirm.type = 'button';
+	confirm.addEventListener('click', () => { closePickerSheet(); run(); });
+	actions.append(cancel, confirm);
+	sheet.appendChild(actions);
+	backdrop.appendChild(sheet);
+	document.body.appendChild(backdrop);
+	pickerSheet = backdrop;
+	if (els.app) { els.app.inert = true; }
+	cancel.focus();
+}
 
 function historyPanelOpen() {
 	return !!els.historyPanel && !els.historyPanel.hidden;
@@ -1675,6 +2110,7 @@ function markStreamGaps() {
 	for (const s of sessions) {
 		if (s.streaming) {
 			s.gap = true;
+			s.missedRun = true;
 			s.pending = '';
 		}
 	}
@@ -1687,17 +2123,18 @@ function markStreamGaps() {
  * different chat open before the link dropped, ask for that one too.
  */
 function resyncOwnSession() {
-	if (activeSessionId) {
-		sendApp({ type: 'sync', sessionId: activeSessionId });
-	}
+	if (activeSessionId) { requestSync(); }
 }
+
+/** Chats waiting for a page of older messages. Not on the session objects: every `sessions` push rebuilds those. @type {Set<string>} */
+const loadingEarlier = new Set();
 
 /** Asks the host for the page of messages before the oldest one shown. */
 function loadEarlier() {
 	const s = activeSession();
-	if (!s || !s.from || s.loadingEarlier) { return; }
+	if (!s || !s.from || loadingEarlier.has(s.id)) { return; }
 	if (sendApp({ type: 'fetchTranscript', sessionId: s.id, before: s.from, count: 30 })) {
-		s.loadingEarlier = true;
+		loadingEarlier.add(s.id);
 	}
 }
 
@@ -1762,155 +2199,146 @@ function withUnconfirmed(session, page) {
 function echoUserTurn(session, text, imageCount = 0) {
 	const entry = { role: 'user', content: text, imageCount };
 	(session.unconfirmed = session.unconfirmed || []).push({ at: Date.now(), entry });
+	entry.delivery = hostProtocol === 1 ? undefined : 'sending';
 	pushEntry(session, entry);
 	if (session.id === activeSessionId) {
 		// Sending (or steering) a turn always lands the view on it, the same as every native
 		// chat app — even if the user had scrolled up to reread something first.
 		scrollIfStuck(true);
 	}
+	return entry;
 }
 
 /**
- * Sends `text` as a new turn in `session` right now — the shared path behind the composer's own
- * (non-streaming) send, a queue entry drained on `done`, and a bounced steer that falls back to
- * an immediate send once its run has actually ended (see `case 'steerRejected'`). `modeOverride`
- * lets a drain/bounce resend in the run's own `runMode` rather than whatever the mode dropdown
- * currently shows, which may have changed since — mirrors media/main.js's own queue drain.
+ * Puts `text` first in line in `session`'s outbox and sends it if it may go: a queued message whose
+ * turn it is. `modeOverride` is the finished run's own mode, not whatever the mode control shows now.
  * @param {any} session
  * @param {string} text
  * @param {string} [modeOverride]
- * @returns {boolean} whether the frame actually went out — see `sendApp`'s own doc.
+ * @param {boolean} [fromQueue] it comes from the desktop's queue
  */
 function dispatchSend(session, text, modeOverride, fromQueue = false) {
-	// `provider`/`model` must be sent explicitly, same as `media/main.js` always does (see
-	// its own `send` payload) — `handleSend`'s fallback (`message.provider ||
-	// registry.getDefaultProviderId()`) only kicks in when they're absent, and this used to
-	// always omit them, so picking a provider/model here only ever worked by way of a shared
-	// *global* setting (`setProvider`/`setModel`'s `openvsChat.defaultProvider`/`<id>.model`)
-	// that anything else touching those settings — the desktop webview included, which never
-	// writes them itself — could leave stale. Sending them directly is what the desktop
-	// already does and is the only way this client's own dropdowns reliably drive its own runs.
-	//
-	// `attachedContext` is only ever meant for whatever the user is *actively* composing —
-	// this function is now also the queue-drain and steer-bounce path (both of which can fire
-	// for a *background* session, e.g. a different tab's run finishing while the user is
-	// looking at and attaching context to another one entirely). Scoping it to the active
-	// session avoids two bugs a global read here would otherwise cause: a background session's
-	// queued follow-up silently picking up context the user attached for a completely
-	// different chat, and — worse — that background send then clearing the chip out from under
-	// context the user is still actively composing with in the tab they're looking at.
-	const isActiveSend = session.id === activeSessionId;
-	const context = isActiveSend ? attachedContext : undefined;
-	const ok = sendApp({
-		type: 'send', sessionId: session.id, text, mode: modeOverride || session.mode || 'ask',
-		provider: selectedProvider, model: els.modelSelect ? els.modelSelect.value : '',
-		...(context ? { context } : {}),
-		// Marks a queue drain: the desktop panel drains the same queue on the same `done`, and
-		// the host accepts only the first drain per finished run (see handleSend).
-		...(fromQueue ? { fromQueue: true } : {}),
-	});
-	if (!ok) { return false; }
-	echoUserTurn(session, text, pendingImageCount(session.id));
-	// The host merged this session's held `attachImage` uploads into the turn just sent.
-	pendingImages.delete(session.id);
-	if (isActiveSend) {
-		attachedContext = null;
-		renderContextChip();
+	const list = outbox[session.id] || (outbox[session.id] = []);
+	const entry = { id: crypto.randomUUID(), text, ...(modeOverride ? { mode: modeOverride } : {}), ...(fromQueue ? { fromQueue: true } : {}) };
+	list.unshift(entry);
+	if (!sendEntry(session, entry) && fromQueue) { list.shift(); }
+	saveLocalWork('outbox');
+	renderQueueChips();
+}
+
+/**
+ * Sends one outbox message: as a correction to the run it was typed for while that is going, else as
+ * a new turn. The turn shows in the chat at once, marked until the desktop confirms it.
+ *
+ * `provider` and `model` go with every message, as from the desktop's own composer: the host only
+ * falls back to its shared settings, which another client may have changed, when they are absent.
+ * @param {any} session
+ * @param {OutboxEntry} e
+ * @returns {boolean} whether it went out
+ */
+function sendEntry(session, e) {
+	const handlers = outboxHandlers(session.id, e);
+	const text = e.text;
+	const fromQueue = e.fromQueue === true;
+	const images = e.steerRun ? 0 : pendingImageCount(session.id);
+	const uploading = e.steerRun ? [] : [...uploads.values()].filter(u => u.sessionId === session.id && !u.sent);
+	const sent = e.steerRun
+		? sendTracked({ type: 'steer', sessionId: session.id, runId: e.steerRun, text }, handlers, e.id)
+		: sendTracked({
+			type: 'send', sessionId: session.id, text, mode: e.mode || session.mode || 'ask',
+			provider: selectedProvider, model: els.modelSelect ? els.modelSelect.value : '',
+			// Marks a queue drain: the desktop panel drains the same queue on the same `done`, and
+			// the host accepts only the first drain per finished run (see handleSend).
+			...(fromQueue ? { fromQueue: true } : {}),
+		}, handlers, e.id);
+	if (!sent) { return false; }
+	e.sent = true;
+	if (!e.steerRun) {
+		awaitingRun.set(session.id, Date.now());
+		// The desktop puts this chat's uploaded images into the turn just sent.
+		e.images = images;
+		pendingImages.delete(session.id);
+		uploading.forEach(u => { u.sent = true; });
 	}
+	const bubble = echoUserTurn(session, text, images + uploading.length);
+	bubbles.set(e.id, bubble);
 	return true;
 }
 
 /**
- * True if `text` was consumed as a leading-slash command, forwarded to the host's `slash`
- * dispatch (`extensions/openvs-chat/src/session/slash.ts`'s `runSlash`) instead of an ordinary
- * `send` — a plain-text port of `media/main.js`'s own `handleSlash`. Checked, like there, *before*
- * the streaming steer-vs-queue decision below: `/clear`, `/mode`, `/skill`, … must act immediately
- * even mid-run, not get queued behind whatever the current run is doing. `/history` and `/enhance`
- * stay client-owned on the desktop (a UI panel and a composer prefill, respectively) — this shell
- * has no history panel yet (see `case 'history':`'s own doc) and `/enhance` already has its own
- * ✨ button, so both are simply left to fall through to the host's "unrecognized — forward as an
- * ordinary message" fallback, exactly as an unrecognized command like `/foo` already does.
+ * Handles `text` if it is a slash command: `/history` here, anything else by the host's own `slash`
+ * dispatch (`src/session/slash.ts`'s `runSlash`). Checked before the steer-or-queue decision in
+ * {@link sendMessage}: `/clear`, `/mode` or `/skill` must act at once even while a run is going. What
+ * the host does not recognise it treats as an ordinary message.
  * @param {any} session
- * @param {string} text
- * @returns {boolean}
+ * @param {string} rawText
+ * @returns {'no' | 'done' | 'unsent'} whether it was a command, and whether it could be sent
  */
 function handleSlash(session, rawText) {
 	const text = rawText.trim();
-	if (!/^\/\w+/.test(text)) { return false; }
+	if (!/^\/\w+/.test(text)) { return 'no'; }
 	hideSlashMenu();
-	// `/history` is client-owned on the desktop too (opens a local panel; the host has no
-	// business acting on it — see `session/slash.ts`'s `runSlash` doc) — handled fully locally,
-	// same as `media/main.js`'s own `handleSlash`, rather than forwarded to fall through the
-	// host's "unrecognized — send as a normal message" path and get read out to the model.
+	// `/history` opens a panel; the host has no part in it (see `runSlash`'s doc).
 	if (/^\/history\b/i.test(text)) {
 		openHistoryPanel();
-		return true;
+		return 'done';
+	}
+	// The host appends any turn this makes itself and tells every client, so it is not echoed here.
+	const sent = sendTracked({ type: 'slash', sessionId: session.id, command: text }, {
+		settled() { /* its effect shows by itself */ },
+		lost() {
+			const s = sessions.find(x => x.id === session.id);
+			if (els.composer && !els.composer.value && activeSessionId === session.id) {
+				els.composer.value = rawText;
+				saveDraft(session.id, rawText);
+				autosizeComposer();
+			}
+			note(s, 'error', `"${text.slice(0, 60)}" did not reach your computer. Try it again.`);
+		},
+	});
+	if (!sent) {
+		note(session, 'error', 'Not connected, so the command was not sent. It is still in the composer.');
+		return 'unsent';
 	}
 	if (/^\/clear\b/i.test(text)) {
-		// Composer attachments are client-only UI state; the host owns archiving/resetting the
-		// session itself (`SessionStore.clearSession`, reached via `slash` below) — mirrors
-		// `media/main.js`'s own `/clear` handling.
-		attachedContext = null;
+		// Attached images are the only composer state here; the host archives and resets the chat.
 		pendingImages.delete(session.id);
 		renderContextChip();
 	}
-	// The host appends this turn to the session store itself and broadcasts the resulting
-	// `sessions`/`transcript` update to every connected sink (see `sendFollowUp`/each
-	// `SlashEffects` callback in `chatViewProvider.ts`) — unlike `dispatchSend`, this must not
-	// also echo the turn locally, or it would show twice once that broadcast arrives.
-	sendApp({ type: 'slash', sessionId: session.id, command: text });
-	return true;
+	return 'done';
 }
 
+/**
+ * Sends what is in the composer. It always goes through the outbox (see "Drafts and the outbox"): to an
+ * idle chat over a working link it leaves at once, while a run is going it corrects that run or waits
+ * for its end, and without a link it waits for one.
+ */
 function sendMessage() {
 	const session = activeSession();
 	if (!session || !els.composer) { return; }
 	const text = els.composer.value;
-	if (!text.trim() && !(pendingImageCount(session.id) && !session.streaming)) { return; }
-	if (handleSlash(session, text)) {
-		clearComposer();
+	const busy = isBusy(session);
+	const hasImages = pendingImageCount(session.id) > 0;
+	if (!text.trim() && (!hasImages || busy)) { return; }
+	const command = handleSlash(session, text);
+	if (command !== 'no') {
+		if (command === 'done') { clearComposer(); }
 		return;
 	}
-	if (session.streaming) {
-		// Mid-run input: steer a live agent run, queue for anything else — mirrors
-		// media/main.js's own `send()` decision (`s.runMode === 'agent' && s.steerable !== false`).
-		if (session.runMode === 'agent' && session.steerable !== false) {
-			const ok = sendApp({ type: 'steer', sessionId: session.id, runId: session.runId, text });
-			// `sendApp` silently no-ops while the socket isn't OPEN (e.g. a reconnect in flight
-			// after the phone was backgrounded) — bail out before touching any UI state so the
-			// text stays in the composer and the user knows to wait for "Connected" and retry,
-			// instead of believing it went out.
-			if (!ok) {
-				note(session, 'error', 'Not connected — nothing was sent. Your message is still in the composer; send it again once reconnected.');
-				return;
-			}
-			echoUserTurn(session, text);
-			clearComposer();
-			return;
-		}
-		// Not steerable right now (no agent loop, or the host said this run can't be): queue it
-		// instead — sent once this session's current run finishes (see the `done` handler's own
-		// drain) — rather than delivering it into a run that has nothing steering to receive it.
-		// Not echoed into the transcript: nothing has actually been sent yet, only queued —
-		// the chip above the composer is what shows it is pending.
-		(session.queue = session.queue || []).push(text);
-		persistQueue(session);
-		renderQueueChips();
-		clearComposer();
+	// Images are held by the desktop for the next message; without a link there is no telling whether
+	// it still has them, so such a message stays in the composer.
+	if (hasImages && !linkReady()) {
+		note(session, 'error', 'Not connected, so nothing was sent. Your message is still in the composer; send it again once connected.');
 		return;
 	}
-	if (!dispatchSend(session, text)) {
-		// No connection. Images are uploaded as they are attached and cannot wait here, so a
-		// message with attachments stays in the composer; plain text waits in the outbox.
-		if (pendingImageCount(session.id) || !text.trim() || !addToOutbox(session.id, text)) {
-			note(session, 'error', 'Not connected — nothing was sent. Your message is still in the composer; send it again once reconnected.');
-			return;
-		}
-		clearComposer();
-		renderQueueChips();
+	const how = busy ? { followUp: true, ...(canSteer(session) ? { steerRun: session.runId } : {}), ...(session.streaming && session.runMode ? { mode: session.runMode } : {}) } : {};
+	if (!addToOutbox(session.id, text, how)) {
+		note(session, 'error', `${MAX_OUTBOX} messages are already waiting in this chat. Your message is still in the composer.`);
 		return;
 	}
 	clearComposer();
+	flushOutbox();
+	renderQueueChips();
 }
 
 /** Empties the composer and shrinks it back to one line. */
@@ -1988,8 +2416,13 @@ async function uploadImage(file) {
 		note(session, 'error', `Couldn’t attach the image: ${err instanceof Error ? err.message : String(err)}`);
 		return;
 	}
+	if (!linkReady()) {
+		note(session, 'error', 'Not connected, so the image was not attached. Attach it again once connected.');
+		return;
+	}
 	const uploadId = crypto.randomUUID();
-	uploadSessions.set(uploadId, session.id);
+	uploads.set(uploadId, { sessionId: session.id, at: Date.now(), sent: false });
+	renderContextChip();
 	const total = Math.max(1, Math.ceil(resized.data.length / ATTACH_CHUNK_CHARS));
 	for (let index = 0; index < total; index++) {
 		sendApp({
@@ -2006,6 +2439,26 @@ async function uploadImage(file) {
 }
 
 /**
+ * Gives up on uploads the desktop did not confirm, and says so: all of them when the link broke
+ * (their pieces are gone), else the ones that have taken too long.
+ * @param {boolean} all
+ */
+function failUploads(all) {
+	const failed = new Map();
+	for (const [id, u] of uploads) {
+		if (all || Date.now() - u.at > UPLOAD_TIMEOUT_MS) {
+			uploads.delete(id);
+			failed.set(u.sessionId, (failed.get(u.sessionId) || 0) + 1);
+		}
+	}
+	for (const [sessionId, count] of failed) {
+		note(sessions.find(s => s.id === sessionId), 'error', `${count === 1 ? 'An image was' : `${count} images were`} not attached: the upload did not finish. Attach ${count === 1 ? 'it' : 'them'} again.`);
+	}
+	if (failed.size) { renderContextChip(); }
+}
+setInterval(() => failUploads(false), 5000);
+
+/**
  * Set while this device waits for a chat it asked for (`createSession`, `restoreSession`) to
  * show up in a `sessions` push — the push that lists a new id is the only thing that names it,
  * so the new id seen then is the one to open. Cleared once that happens.
@@ -2015,8 +2468,10 @@ let openNextNewSession = false;
 function createSession() {
 	// `activate: false`: this device opens its new chat itself (see `openNextNewSession`); the
 	// desktop stays on whatever chat it has open instead of being switched away mid-thought.
-	if (sendApp({ type: 'createSession', activate: false, mode: (els.modeSelect && els.modeSelect.value) || 'ask' })) {
+	if (linkReady() && sendApp({ type: 'createSession', activate: false, mode: (els.modeSelect && els.modeSelect.value) || 'ask' })) {
 		openNextNewSession = true;
+	} else {
+		note(activeSession(), 'info', 'Not connected, so no chat was opened. Try again once connected.');
 	}
 }
 
@@ -2046,7 +2501,7 @@ function switchSession(id) {
 	restoreDraft(id);
 	renderTabs();
 	renderAll();
-	sendApp({ type: 'sync', sessionId: id });
+	requestSync(id);
 }
 
 function closeSession(id) {
@@ -2062,7 +2517,8 @@ function clearSession() {
 function stopRun() {
 	const session = activeSession();
 	if (!session) { return; }
-	sendApp({ type: 'stop', sessionId: session.id });
+	const failed = () => note(sessions.find(s => s.id === session.id), 'error', 'Stop did not reach your computer, so the run may still be going. Try again once connected.');
+	if (!sendTracked({ type: 'stop', sessionId: session.id }, { settled() { /* the run's end shows it */ }, lost: failed })) { failed(); }
 }
 
 function setMode(mode) {
@@ -2148,6 +2604,7 @@ function handleAppMessage(msg) {
 					pendingModel = null;
 				}
 			}
+			expectVersion();
 			if (typeof msg.workspaceName === 'string') { workspaceName = msg.workspaceName.slice(0, 60); }
 			renderProviderSelect();
 			renderModelSelect();
@@ -2193,13 +2650,28 @@ function handleAppMessage(msg) {
 					// the host says the run is over: `done` may still be on its way to commit it.
 					pending: prev.pending ?? '',
 					gap: !!prev.gap,
+					// What the host's list does not carry either, and an unlocked phone used to lose.
+					undo: prev.undo,
+					missedRun: !!prev.missedRun,
+					away: prev.away,
 					from: prev.from ?? 0,
 					messages: prev.messages || [],
 					unconfirmed: prev.unconfirmed || [],
 				};
 			});
+			listStale = false;
+			// A run that began while this phone was away (or was started by it a moment ago).
+			for (const s of sessions) {
+				if (s.streaming) { awaitingRun.delete(s.id); }
+				for (const e of outbox[s.id] || []) {
+					if (!e.recheck) { continue; }
+					// Still in the desktop's queue: that copy goes out, this one is not needed.
+					if (s.queue.includes(e.text)) { dropFromOutbox(s.id, e.id); } else { e.recheck = false; }
+				}
+			}
 			// Drop pending edits for sessions this snapshot no longer lists (closed elsewhere).
 			const liveIds = new Set(sessions.map(s => s.id));
+			for (const id of [...loadingEarlier]) { if (!liveIds.has(id)) { loadingEarlier.delete(id); } }
 			for (const id of [...pendingQueues.keys()]) {
 				if (!liveIds.has(id)) { pendingQueues.delete(id); }
 			}
@@ -2229,27 +2701,42 @@ function handleAppMessage(msg) {
 			if (!s) { break; }
 			const page = Array.isArray(msg.messages) ? msg.messages : [];
 			const from = typeof msg.from === 'number' ? msg.from : 0;
-			if (s.loadingEarlier && from < (s.from ?? 0) && from + page.length === s.from) {
+			const isOlder = from + page.length < (typeof msg.total === 'number' ? msg.total : from + page.length);
+			if ((isOlder || loadingEarlier.has(s.id)) && from < (s.from ?? 0) && from + page.length === s.from) {
 				// The page directly before what's shown (`fetchTranscript`) — prepend it and keep
 				// the reader's place instead of jumping them to the top or bottom.
-				s.loadingEarlier = false;
+				loadingEarlier.delete(s.id);
 				s.messages = page.concat(s.messages || []);
 				s.from = from;
-				if (s.id === activeSessionId && els.messages) {
-					const offset = els.messages.scrollHeight - els.messages.scrollTop;
-					renderAll(false);
-					els.messages.scrollTop = els.messages.scrollHeight - offset;
-				}
+				if (s.id === activeSessionId && els.messages) { renderKeepingPlace(); }
 				break;
 			}
-			s.loadingEarlier = false;
-			s.messages = withUnconfirmed(s, page);
-			s.from = from;
-			// The authoritative transcript supersedes this device's live tool rows.
+			if (isOlder) {
+				// Another phone asked for older messages: they are not this chat's end, and taking them
+				// for it would replace the newest messages with old ones.
+				break;
+			}
+			loadingEarlier.delete(s.id);
+			const activity = msg.activity && typeof msg.activity === 'object' ? msg.activity : undefined;
+			const merged = mergeActivity(page, from, activity);
+			// The transcript and the desktop's log of the run supersede this device's live tool rows; one
+			// that is still going carries on where it is.
 			for (const key of [...liveTools.keys()]) {
 				if (key.startsWith(`${s.id}:`)) { liveTools.delete(key); }
 			}
-			if (s.id === activeSessionId) { renderAll(); }
+			for (const entry of merged) {
+				if (entry && entry.live && entry.status === 'running') { liveTools.set(`${s.id}:${entry.callId || entry.name}`, { entry, row: undefined }); }
+			}
+			if (activity) {
+				s.undo = activity.undo && Array.isArray(activity.undo.files) && activity.undo.files.length ? { runId: String(activity.undo.runId), files: activity.undo.files.map(String) } : undefined;
+				// A run ended while this phone was not looking: say in a line what it did.
+				if (s.missedRun && !s.streaming && !activity.running) { s.away = { runId: activity.runId, text: awaySummary(activity) }; }
+				if (s.away && s.away.text && s.away.runId === activity.runId) { merged.push({ role: 'assistant', kind: 'info', content: s.away.text }); }
+			}
+			if (!s.streaming) { s.missedRun = false; }
+			s.messages = withUnconfirmed(s, merged);
+			s.from = from;
+			if (s.id === activeSessionId) { if (stickToBottom) { renderAll(); } else { renderKeepingPlace(); } }
 			// This chat is caught up: what waited for it while offline can go out now.
 			if (s.id === catchingUp) {
 				beginCatchUp('');
@@ -2260,6 +2747,9 @@ function handleAppMessage(msg) {
 		case 'runStart': {
 			const s = sessions.find(x => x.id === msg.sessionId);
 			if (!s) { break; }
+			awaitingRun.delete(s.id);
+			s.away = undefined;
+			s.missedRun = false;
 			s.runId = msg.runId;
 			s.runMode = msg.mode;
 			s.streaming = true;
@@ -2305,6 +2795,9 @@ function handleAppMessage(msg) {
 			const s = sessionFor(msg);
 			if (!s) { break; }
 			if (typeof msg.content === 'string' && msg.content) { s.pending = msg.content; }
+			// Empty is the runner's word for "drop what was streamed": an attempt that failed and is
+			// about to be made again. Kept, the answer would stand there twice (as in media/main.js).
+			else if (msg.content === '') { s.pending = ''; }
 			commitPending(s);
 			break;
 		}
@@ -2323,6 +2816,8 @@ function handleAppMessage(msg) {
 			const key = `${s.id}:${msg.id || msg.name}`;
 			const live = liveTools.get(key);
 			if (!live) { break; }
+			// A call that came with the catch-up was drawn by a full render, which keeps no row for it.
+			const rebuilt = !live.row && s.id === activeSessionId;
 			liveTools.delete(key);
 			live.entry.status = msg.isError ? 'error' : 'done';
 			live.entry.result = typeof msg.result === 'string' ? msg.result : String(msg.result ?? '');
@@ -2330,6 +2825,8 @@ function handleAppMessage(msg) {
 				updateToolRow(live.row, live.entry);
 				if (els.messages) { renderPending(els.messages, s); }
 				scrollIfStuck(false);
+			} else if (rebuilt) {
+				if (stickToBottom) { renderAll(); } else { renderKeepingPlace(); }
 			}
 			break;
 		}
@@ -2346,13 +2843,14 @@ function handleAppMessage(msg) {
 			const s = sessionFor(msg);
 			if (!s) { break; }
 			s.streaming = false;
+			awaitingRun.delete(s.id);
 			if (s.gap) {
 				// Tokens were lost while this device (or VS Code) was off the relay, so the text
 				// streamed here has a hole in it — fetch the reply as the host recorded it
 				// rather than commit a spliced one.
 				s.gap = false;
 				s.pending = '';
-				sendApp({ type: 'sync', sessionId: s.id });
+				requestSync(s.id);
 			} else {
 				commitPending(s);
 			}
@@ -2364,23 +2862,14 @@ function handleAppMessage(msg) {
 				if (live.row) { updateToolRow(live.row, live.entry); }
 				liveTools.delete(key);
 			}
-			// A queued follow-up starts as soon as the tab is idle again — mirrors media/main.js's
-			// own drain, in the run's own `runMode`, not whatever the mode dropdown now shows.
-			if (s.queue && s.queue.length) {
-				const next = s.queue.shift();
-				persistQueue(s);
-				if (!dispatchSend(s, next, s.runMode, true)) {
-					// Couldn't reach the host — put it back rather than lose it; it's retried the
-					// next time this session goes idle or the queue is otherwise touched.
-					s.queue.unshift(next);
-					persistQueue(s);
-					if (s.id === activeSessionId) { note(s, 'info', 'Not connected — your queued message will send once reconnected.'); }
-				}
-			}
+			// What is queued goes on now, unless Stop holds it: the desktop's own queue first (it sends
+			// from it itself), then what was typed here.
+			drainQueueLater(s.id);
 			// The run is over, so the desktop's transcript holds the turn that started it.
 			s.unconfirmed = [];
-			// And the next message that waited while this device was offline, if any.
+			// And the next message that waited here, if any.
 			flushOutbox();
+			renderQueueChips();
 			renderTabs();
 			if (s.id === activeSessionId) {
 				renderChrome();
@@ -2473,26 +2962,19 @@ function handleAppMessage(msg) {
 		case 'steerRejected': {
 			const s = sessionFor(msg);
 			if (!s || typeof msg.text !== 'string') { break; }
-			// The host had no agent loop to deliver this into — take back the optimistic bubble
-			// `sendMessage`'s steer branch showed (mirrors media/main.js's `undoSteer`).
-			if (Array.isArray(s.messages)) {
-				for (let i = s.messages.length - 1; i >= 0; i--) {
-					if (s.messages[i].role === 'user' && s.messages[i].content === msg.text) {
-						s.messages.splice(i, 1);
-						break;
-					}
-				}
+			// The run takes no corrections (or not from a phone: one started on the desktop runs under the
+			// desktop's own approval setting). Take back the bubble and let the text wait for the run to
+			// end instead. Only this phone's own: the same text from another one is not ours to send.
+			const at = steered.findIndex(e => e.sessionId === s.id && e.text.trim() === msg.text.trim());
+			if (at < 0) { break; }
+			const [steer] = steered.splice(at, 1);
+			unsteerable.add(steer.runId);
+			removeTurn(s, steer.bubble);
+			if (!addToOutbox(s.id, steer.text, { followUp: true, ...(s.runMode ? { mode: s.runMode } : {}) })) {
+				note(s, 'error', `Not sent, too many messages are waiting: "${steer.text.slice(0, 80)}"`);
 			}
-			if (s.streaming) {
-				// The run is still going (just not steerable) — queue it instead of losing it.
-				(s.queue = s.queue || []).push(msg.text);
-				persistQueue(s);
-			} else if (!dispatchSend(s, msg.text, s.runMode)) {
-				(s.queue = s.queue || []).push(msg.text);
-				persistQueue(s);
-				if (s.id === activeSessionId) { note(s, 'info', 'Not connected — your message was queued and will send once reconnected.'); }
-			}
-			if (s.id === activeSessionId) { renderAll(); }
+			flushOutbox();
+			if (s.id === activeSessionId) { renderChrome(); }
 			break;
 		}
 		case 'autoPhase': {
@@ -2521,19 +3003,20 @@ function handleAppMessage(msg) {
 		case 'enhanceError':
 			note(activeSession(), 'error', `Couldn’t enhance the prompt: ${msg.message || 'unknown error'}`);
 			break;
-		case 'context':
-			// The reply to `attachActive` (`attachContext` itself is REMOTE_DENIED). Shown as a
-			// removable chip and sent with the next `send`, like media/main.js's `currentContext`.
-			attachedContext = (msg.context && typeof msg.context.label === 'string') ? msg.context : null;
-			renderContextChip();
-			break;
 		case 'attachOk': {
-			const sessionId = uploadSessions.get(msg.uploadId) || activeSessionId;
-			uploadSessions.delete(msg.uploadId);
-			pendingImages.set(sessionId, pendingImageCount(sessionId) + 1);
+			const upload = uploads.get(msg.uploadId);
+			uploads.delete(msg.uploadId);
+			// Another phone's, or one that went out with a message already.
+			if (upload && !upload.sent) { pendingImages.set(upload.sessionId, pendingImageCount(upload.sessionId) + 1); }
 			renderContextChip();
 			break;
 		}
+		case 'ack':
+			settle(String(msg.id), msg.applied !== false);
+			break;
+		case 'remoteState':
+			handleRemoteState(msg);
+			break;
 		default:
 			// Anything else (selectProvider/newChat/inline/editProposal) is desktop-editor-only
 			// traffic — see scripts/test-pwa-contract.mjs's documented exclusion list.
@@ -2548,7 +3031,10 @@ function handleAppMessage(msg) {
  * used to trigger. Runs when both the relay's `welcome` and the keys exist.
  */
 function bootstrapApp() {
-	sendApp({ type: 'ready' });
+	// The desktop may have been updated since: it says its version again in answer to `ready`.
+	hostProtocol = null;
+	listStale = true;
+	sendApp({ type: 'ready', ...deliveryState() });
 	// The chat on screen is about to be replaced by the desktop's copy of it.
 	beginCatchUp(activeSessionId);
 	resyncOwnSession();
@@ -2583,14 +3069,16 @@ function handleControlFrame(frame) {
 			// nobody, so ask again — otherwise the app stays empty until the next reconnect.
 			if (hostOnline && wasOffline && e2eKeys) {
 				markStreamGaps();
-				sendApp({ type: 'ready' });
-				resyncOwnSession();
-				sendApp({ type: 'listSkills' });
+				bootstrapApp();
+			} else if (!hostOnline) {
+				markUnsure();
+				failUploads(true);
 			}
+			renderQueueChips();
 			break;
 		}
 		case 'snapshotNeeded':
-			sendApp({ type: 'sync', ...(activeSessionId ? { sessionId: activeSessionId } : {}) });
+			requestSync();
 			break;
 		case 'pong':
 			handlePong();
@@ -2685,15 +3173,18 @@ function stopHeartbeat() {
 	awaitingPong = false;
 }
 
-/** Sends one heartbeat ping and arms the missed-pong timeout. Mirrors socket.ts's `sendPing`. */
-function sendPing() {
+/**
+ * Sends one heartbeat ping and arms the missed-pong timeout. Mirrors socket.ts's `sendPing`.
+ * @param {number} [timeout]
+ */
+function sendPing(timeout = HEARTBEAT_TIMEOUT_MS) {
 	awaitingPong = true;
 	// Exactly the relay's `HEARTBEAT_PING_JSON` (seq 0, this key order): it answers pings by
 	// exact-string match, so a ping stamped with a running seq was never answered and the
 	// missed-pong check below dropped and re-dialled the socket about once a minute.
 	if (ws && ws.readyState === WebSocket.OPEN) { ws.send(HEARTBEAT_PING_JSON); }
 	if (pongTimeoutTimer) { window.clearTimeout(pongTimeoutTimer); }
-	pongTimeoutTimer = window.setTimeout(handleMissedPong, HEARTBEAT_TIMEOUT_MS);
+	pongTimeoutTimer = window.setTimeout(handleMissedPong, timeout);
 }
 
 /** A `pong` arrived for the outstanding ping — connection's alive. Mirrors socket.ts's `handlePong`. */
@@ -2717,29 +3208,65 @@ function handleMissedPong() {
 	if (!awaitingPong) { return; }
 	missedPongs++;
 	awaitingPong = false;
-	if (missedPongs >= 2 && ws) {
-		ws.close(4000, 'heartbeat timeout');
+	if (missedPongs >= 2) { dropLink('heartbeat timeout'); }
+}
+
+/**
+ * Treats the connection as closed now and dials again, rather than waiting for its own `close` event:
+ * on a dead link the closing handshake never completes, and the event can take minutes. Mirrors
+ * socket.ts's `abandon`.
+ * @param {string} reason
+ */
+function dropLink(reason) {
+	const sock = ws;
+	if (!sock) { return; }
+	try { sock.close(4000, reason); } catch { /* already closing */ }
+	linkClosed(sock, 4000, true);
+}
+
+/**
+ * The app is in front of the user again, or the phone has a network again. The connection may be long
+ * gone without the page knowing: between tries, dial at once instead of waiting out the delay; with
+ * one that says it is open, find out within {@link WAKE_PONG_MS}.
+ */
+function wakeLink() {
+	if (stoodDown || !deviceToken) { return; }
+	if (reconnectTimer) {
+		reconnectDelayMs = RECONNECT_MIN_MS;
+		connect();
+		return;
 	}
+	if (!ws || ws.readyState !== WebSocket.OPEN) { return; }
+	// One missed answer is enough here: this is the moment a dead link is likely.
+	missedPongs = 1;
+	sendPing(WAKE_PONG_MS);
+	requestSync();
 }
 
 function connect() {
-	if (!deviceToken) { return; }
+	if (reconnectTimer) { window.clearTimeout(reconnectTimer); reconnectTimer = undefined; }
+	if (!deviceToken || stoodDown) { return; }
 	const base = new URL(relayBase());
 	const scheme = base.protocol === 'https:' ? 'wss:' : 'ws:';
 	const url = `${scheme}//${base.host}/ws/client?room=${encodeURIComponent(roomId)}&token=${encodeURIComponent(deviceToken)}`;
 	setStatus('Connecting…', 'status-warn');
 	const sock = new WebSocket(url);
 	ws = sock;
+	welcomeSeen = false;
+	if (connectTimer) { window.clearTimeout(connectTimer); }
+	connectTimer = window.setTimeout(() => { if (ws === sock && sock.readyState !== WebSocket.OPEN) { dropLink('connect timeout'); } }, CONNECT_TIMEOUT_MS);
 	ws.addEventListener('open', () => {
-		welcomeSeen = false;
+		if (ws !== sock) { return; }
+		if (connectTimer) { window.clearTimeout(connectTimer); connectTimer = undefined; }
 		// A new link, a new stream: the desktop only accepts frames newer than the last it saw.
 		startSendStream();
 		reconnectDelayMs = RECONNECT_MIN_MS;
 		consecutiveReconnectFailures = 0;
+		setLinkNote('');
 		// "Connected" waits for `welcome` (see `refreshStatus`), which also says whether VS Code is there.
 		setStatus('Connecting…', 'status-warn');
 		missedPongs = 0;
-		heartbeatTimer = window.setInterval(sendPing, HEARTBEAT_INTERVAL_MS);
+		heartbeatTimer = window.setInterval(() => sendPing(), HEARTBEAT_INTERVAL_MS);
 		// Bootstrap gate: `handleControlFrame`'s `case 'welcome':` is what actually sends
 		// `ready`/`listSkills`/`listMcp` — nothing else here does. The relay only answers a
 		// `hello` with `welcome` (room.ts), so without this the socket sits "Connected" with an
@@ -2747,6 +3274,7 @@ function connect() {
 		sendControl({ c: 'hello', role: 'client' });
 	});
 	ws.addEventListener('message', event => {
+		if (ws !== sock) { return; } // a dropped connection that still had something to say
 		let envelope;
 		try {
 			envelope = JSON.parse(event.data);
@@ -2761,40 +3289,95 @@ function connect() {
 			handleControlFrame(envelope.p);
 		}
 	});
-	ws.addEventListener('close', event => {
-		// A socket that was replaced or abandoned (revoke, unpair) must not schedule a reconnect.
-		if (ws !== sock) { return; }
-		// A revoked device must stay locked out, not retry forever with the same dead token —
-		// see `handleRevoked`'s own doc. `room.ts`'s `revokeDevice` closes a *live* socket with
-		// this exact code; `/ws/client` rejecting a stale token on a fresh connect attempt (the
-		// app was closed when it got revoked) can't be told apart from an ordinary network drop
-		// this way — the browser's WebSocket API doesn't expose the 403 an upgrade never
-		// completed for — so that case still retries and relies on the server continuing to
-		// reject it, same as before this fix.
-		if (event.code === DEVICE_REVOKED_CLOSE_CODE) {
-			handleRevoked();
-			return;
-		}
-		consecutiveReconnectFailures++;
-		// Still retries either way (a real outage does eventually clear on its own) — this only
-		// changes what the status line says while it keeps trying, since silently spinning
-		// "Reconnecting…" forever for a revoked-while-disconnected device (see
-		// REVOKE_HINT_AFTER_FAILURES's doc) reads as "still working on it" rather than the
-		// permanent "no" it likely is.
-		setStatus(
-			consecutiveReconnectFailures >= REVOKE_HINT_AFTER_FAILURES
-				? 'Still trying to reconnect — if this device was revoked, re-pair with a fresh code instead of waiting.'
-				: 'Reconnecting…',
-			'status-warn',
-		);
-		stopHeartbeat();
-		const delay = reconnectDelayMs;
-		reconnectDelayMs = Math.min(reconnectDelayMs * 2, RECONNECT_MAX_MS);
-		window.setTimeout(connect, delay + Math.random() * delay * 0.5);
-	});
-	ws.addEventListener('error', () => {
-		if (ws) { ws.close(); }
-	});
+	ws.addEventListener('close', event => linkClosed(sock, event.code, false));
+	ws.addEventListener('error', () => { try { sock.close(); } catch { /* the close event follows */ } });
+}
+
+/**
+ * The connection `sock` is over: closed, refused, or given up on. Says so, and dials again after a
+ * growing delay, or `atOnce` for the first try after a link was found dead.
+ * @param {WebSocket} sock
+ * @param {number} code
+ * @param {boolean} atOnce
+ */
+function linkClosed(sock, code, atOnce) {
+	// A socket that was replaced or abandoned (revoke, unpair) must not schedule a reconnect.
+	if (ws !== sock) { return; }
+	ws = null;
+	welcomeSeen = false;
+	stopHeartbeat();
+	if (connectTimer) { window.clearTimeout(connectTimer); connectTimer = undefined; }
+	// A revoked device must stay locked out, not retry forever with the same dead token — see
+	// `handleRevoked`'s own doc. The relay closes a *live* socket with this exact code; a stale token
+	// refused on a fresh connect (the app was closed when it was revoked) can't be told apart from an
+	// ordinary network drop — the browser doesn't expose the 403 — so that case still retries, and
+	// the note below says what else it may be.
+	if (code === DEVICE_REVOKED_CLOSE_CODE) {
+		handleRevoked();
+		return;
+	}
+	consecutiveReconnectFailures++;
+	setStatus('Reconnecting…', 'status-warn');
+	// Still retries either way (an outage does clear on its own); this only adds what to do about it,
+	// since "Reconnecting…" alone reads as "wait", which is wrong for the cases waiting cannot fix.
+	if (consecutiveReconnectFailures >= REVOKE_HINT_AFTER_FAILURES) { setLinkNote(unreachableText()); }
+	markUnsure();
+	failUploads(true);
+	renderQueueChips();
+	const delay = atOnce && consecutiveReconnectFailures === 1 ? 0 : reconnectDelayMs;
+	if (delay) { reconnectDelayMs = Math.min(reconnectDelayMs * 2, RECONNECT_MAX_MS); }
+	reconnectTimer = window.setTimeout(connect, delay + Math.random() * delay * 0.5);
+}
+
+/** What to do when the computer has not been reachable for several tries. */
+function unreachableText() {
+	let host = '';
+	try { host = new URL(relayBase()).hostname; } catch { /* no address */ }
+	// A quick tunnel gets a new address every time it starts, and this page only knows the old one.
+	return host.endsWith('.trycloudflare.com')
+		? 'Your computer cannot be reached at the address this phone knows. If Stormcoder was restarted, the address changed: on the computer, open Settings, then Remote control, then Pair a device, and scan the new code.'
+		: 'Your computer cannot be reached. Check that it is on, online, and that Stormcoder is open. If this phone was removed there, pair it again.';
+}
+
+/** Shows (or, with no text, hides) the line under the top bar that says what to do about the connection. */
+function setLinkNote(text) {
+	if (!els.linkNote || !els.linkNoteText) { return; }
+	els.linkNoteText.textContent = text;
+	els.linkNote.hidden = !text;
+	// The Android app is not tied to an address the way a web page is: it can take the new one.
+	if (els.linkNoteBtn) { els.linkNoteBtn.hidden = !(native && typeof native.scanQr === 'function'); }
+}
+
+// ---- One active copy ----------------------------------------------------------------------------
+// The tab a phone was paired in and the installed app share one device and its keys. The desktop only
+// takes messages from the newest stream of a device, so with both open the older one kept receiving and
+// saying "Connected" while everything it sent was thrown away. Only the copy opened last is active: it
+// takes a lock from the other, which stops and says where the app is open now.
+
+/** Counts this page's own requests, so pairing again here is not mistaken for another copy. */
+let copyRequests = 0;
+
+/** Makes this copy the active one for the paired room. Browsers without Web Locks go on as before. */
+function becomeActiveCopy() {
+	const locks = navigator.locks;
+	if (!locks || typeof locks.request !== 'function' || !roomId) { return; }
+	const mine = ++copyRequests;
+	locks.request(`stormcoder-remote:${roomId}`, { steal: true }, () => new Promise(() => { /* held until this page closes or another copy takes it */ }))
+		.catch(() => { if (copyRequests === mine && deviceToken) { standDown(); } });
+}
+
+/** Another copy took over: stop here, without redialling, and offer to take it back. */
+function standDown() {
+	stoodDown = true;
+	if (reconnectTimer) { window.clearTimeout(reconnectTimer); reconnectTimer = undefined; }
+	stopHeartbeat();
+	const sock = ws;
+	ws = null;
+	if (sock) { try { sock.close(); } catch { /* already closed */ } }
+	setStatus('Open in another tab', 'status-warn');
+	if (els.app) { els.app.inert = true; }
+	if (els.standby) { els.standby.hidden = false; }
+	if (els.standbyBtn) { els.standbyBtn.focus(); }
 }
 
 // ---- Boot -------------------------------------------------------------------------------------
@@ -2831,6 +3414,7 @@ function startApp() {
 		}
 	} catch { /* no address to read */ }
 	registerServiceWorker();
+	becomeActiveCopy();
 	connect();
 }
 
@@ -2925,13 +3509,15 @@ async function boot() {
 // rejected — until the tab is reloaded or a new chat is opened. Re-requesting `sync` the
 // moment the tab is foregrounded again is a cheap, harmless no-op when nothing was missed,
 // and self-heals exactly this desync when something was: `case 'sync':`
-// (chatViewProvider.ts) answers with the store's authoritative per-session `streaming`.
+// (chatViewProvider.ts) answers with the store's authoritative per-session `streaming`. The socket
+// itself is checked too, and redialled at once if it is gone: see `wakeLink`.
 document.addEventListener('visibilitychange', () => {
 	if (document.visibilityState === 'hidden') { persistRecvState(); }
-	if (document.visibilityState === 'visible' && ws && ws.readyState === WebSocket.OPEN) {
-		sendApp({ type: 'sync', ...(activeSessionId ? { sessionId: activeSessionId } : {}) });
-	}
+	if (document.visibilityState === 'visible') { wakeLink(); }
 });
+window.addEventListener('online', wakeLink);
+// Back from the browser's page cache: timers and the socket were frozen with the page.
+window.addEventListener('pageshow', event => { if (event && event.persisted) { wakeLink(); } });
 
 window.addEventListener('pagehide', persistRecvState);
 
@@ -2977,7 +3563,8 @@ if (els.attachImageBtn && els.attachImageInput) {
 		if (file) { void uploadImage(file); }
 	});
 }
-if (els.attachActiveBtn) { els.attachActiveBtn.addEventListener('click', () => sendApp({ type: 'attachActive' })); }
+// Taking over again starts this copy afresh: the other one may have sent and received since.
+if (els.standbyBtn) { els.standbyBtn.addEventListener('click', () => location.reload()); }
 /**
  * Pairs from what was pasted, typed, scanned or handed over by the native shell (a deep link).
  * @param {string} input a pairing link or key
@@ -2991,7 +3578,12 @@ async function pairFromInput(input) {
 		if (els.pairError) { els.pairError.textContent = err instanceof Error ? err.message : String(err); }
 		return false;
 	}
-	if (parsed.room) { roomId = parsed.room; }
+	if (parsed.room && parsed.room !== roomId) {
+		roomId = parsed.room;
+		// The stream counter of a room paired before must only ever grow (docs/REMOTE-E2E.md).
+		const before = await e2eGet('stream', roomId);
+		lastStreamId = typeof before === 'number' && Number.isSafeInteger(before) && before > 0 ? before : 0;
+	}
 	if (parsed.origin) { nativeOrigin = parsed.origin; }
 	if (!roomId || (native && !nativeOrigin)) {
 		if (els.pairError) {
@@ -3002,6 +3594,44 @@ async function pairFromInput(input) {
 		return false;
 	}
 	return pairWith(roomId, parsed.ps);
+}
+
+/**
+ * Takes a pairing code scanned while already paired, because the computer could not be reached. For
+ * the same project it only says where the computer is now: the keys still hold, so the new address is
+ * remembered and nothing is claimed. Any other code is a new pairing.
+ * @param {string} input
+ */
+async function moveOrPair(input) {
+	let parsed;
+	try {
+		parsed = parsePairingInput(input);
+	} catch (err) {
+		setLinkNote(err instanceof Error ? err.message : String(err));
+		return;
+	}
+	const stored = loadDevice(roomId);
+	if (parsed.room === roomId && parsed.origin && e2eKeys && stored && stored.token) {
+		nativeOrigin = parsed.origin;
+		saveDevice(roomId, { ...stored, origin: nativeOrigin });
+		consecutiveReconnectFailures = 0;
+		reconnectDelayMs = RECONNECT_MIN_MS;
+		setLinkNote('');
+		if (ws) { dropLink('address changed'); } else { connect(); }
+		return;
+	}
+	if (!await pairFromInput(input)) { setLinkNote((els.pairError && els.pairError.textContent) || 'That code did not work. Show a new one on the computer and scan it.'); }
+}
+
+if (els.linkNoteBtn && native && typeof native.scanQr === 'function') {
+	els.linkNoteBtn.addEventListener('click', async () => {
+		try {
+			const text = await native.scanQr();
+			if (typeof text === 'string' && text) { await moveOrPair(text); }
+		} catch (err) {
+			setLinkNote(err instanceof Error ? err.message : 'Could not scan.');
+		}
+	});
 }
 
 if (els.pairForm) {
@@ -3022,10 +3652,7 @@ if (native) {
 	if (intro) { intro.textContent = 'Scan the QR code shown on your computer to pair this phone.'; }
 	// The Android Back button: close what is open first, and only leave the app from a plain screen.
 	window.addEventListener('stormcoder:back', event => {
-		let handled = false;
-		if (closePickerSheet()) { handled = true; }
-		else if (historyPanelOpen()) { closeHistoryPanel(); handled = true; }
-		else if (els.slashMenu && !els.slashMenu.hidden) { els.slashMenu.hidden = true; handled = true; }
+		const handled = closeTopmost();
 		const detail = /** @type {CustomEvent} */ (event).detail;
 		if (detail && typeof detail === 'object') { detail.handled = handled; }
 	});
@@ -3044,7 +3671,9 @@ if (native) {
 }
 if (els.unpairBtn) {
 	els.unpairBtn.addEventListener('click', () => {
-		void resetPairing('This phone is unpaired. Scan a new QR code or paste a fresh pairing link to pair again.');
+		confirmSheet('Unpair this phone?', 'It stops working with this computer until you pair it again, which needs the code shown on the computer. The computer keeps listing it until you revoke it there.', 'Unpair', () => {
+			void resetPairing('This phone is unpaired. Scan a new QR code or paste a fresh pairing link to pair again.');
+		});
 	});
 }
 

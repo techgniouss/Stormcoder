@@ -65,6 +65,12 @@ const server = http.createServer((req, res) => {
 		res.end('x'.repeat(5000));
 		return;
 	}
+	if (req.url === '/docs/guide') {
+		res.writeHead(200, { 'content-type': 'text/html' });
+		res.end('<body><p>See <a href="../api/next?a=1&amp;b=2">the <b>next</b> page</a>, <a href="#top">top</a> or <a href="javascript:x()">run</a>.</p>'
+			+ '<pre><code>def f():\n    if a:\n        return &lt;1&gt;\n</code></pre><p>5 < 6 &amp;lt; done</p></body>');
+		return;
+	}
 	if (req.url === '/binary') {
 		res.writeHead(200, { 'content-type': 'image/png' });
 		res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
@@ -108,7 +114,7 @@ function fetch_(args, approver, approval = 'yolo') {
 	settings = { 'guardrails.approval': 'yolo', 'guardrails.protectedPaths': [] };
 	const got = await executeTool({ id: 'c1', name: 'fetch_url', args: { url: `${base}/big` } },
 		approverThat({ approved: true }), loadGuardrails(), { maxReadChars: 500 });
-	assert.match(got.result, /Showing the first 500 of 5000 characters/);
+	assert.match(got.result, /Showing characters 0–500 of 5000\. Call fetch_url with offset=500/);
 	assert.equal(got.result.split('\n\n').slice(1).join('\n\n').length, 500);
 }
 
@@ -213,6 +219,23 @@ function fetch_(args, approver, approval = 'yolo') {
 	assert.match(got.result, /no metadata/, 'a redirect to the metadata address is refused even under Full Auto');
 	assert.equal(calls, 2, 'asked about the loopback start and about the metadata target');
 	meta.close();
+}
+
+// A long page can be read to its end, and what comes back keeps its links and its code.
+{
+	settings = { 'guardrails.approval': 'yolo', 'guardrails.protectedPaths': [] };
+	const page = offset => executeTool({ id: 'c1', name: 'fetch_url', args: { url: `${base}/big`, offset } }, approverThat({ approved: true }), loadGuardrails(), { maxReadChars: 3000 });
+	const last = await page(3000);
+	assert.match(last.result, /Showing characters 3000–5000 of 5000\.\n\nx{2000}$/);
+	assert.match((await page(9000)).result, /offset 9000 is past its end/);
+
+	const guide = (await fetch_({ url: `${base}/docs/guide` }, approverThat({ approved: true }))).result.split('\n\n').slice(1).join('\n\n');
+	assert.equal(guide, `See the next page (${base}/api/next?a=1&b=2), top or run.\n\ndef f():\n    if a:\n        return <1>\n\n5 < 6 &lt; done`);
+
+	const { htmlToText } = await import(new URL('../out/agent/htmlText.js', import.meta.url));
+	const began = Date.now();
+	htmlToText(`${'<a href="/x">'.repeat(60_000)}${'<script>'.repeat(20_000)}${'<p>word </p>'.repeat(60_000)}`, base);
+	assert.ok(Date.now() - began < 2_000, 'a malformed page does not take long');
 }
 
 server.close();

@@ -2,7 +2,7 @@
  *  Copyright (c) Stormcoder contributors. All rights reserved.
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
-// Tests for media/qr.js, the hand-rolled byte-mode QR encoder (ECC level L, versions 1-6)
+// Tests for media/qr.js, the hand-rolled byte-mode QR encoder (ECC level L, versions 1-10)
 // media/pairing.js renders into an SVG. Run:
 //   node extensions/openvs-chat/scripts/test-qr.mjs
 //
@@ -14,7 +14,7 @@
 // consistency that a broken encoder is very unlikely to pass by accident:
 //
 //   * matrix size and version selection match the spec's per-version capacity table (a widely
-//     published, unambiguous constant: 17/32/53/78/106/134 payload bytes for versions 1-6 at
+//     published, unambiguous constant: 17/32/53/78/106/134 payload bytes for versions 1-6, then 154/192/230/271, at
 //     ECC level L) — this is checked both by capacity boundary (does N bytes throw or not) and
 //     by the resulting size (4*version+17).
 //   * the three finder patterns are the standard 7x7 alternating dark/light/dark ring,
@@ -52,8 +52,8 @@ function loadQr() {
 
 const StormQr = loadQr();
 
-/** Published byte-mode capacity per version (1-6) at ECC level L — ISO/IEC 18004 Table 7-11. */
-const CAPACITY = { 1: 17, 2: 32, 3: 53, 4: 78, 5: 106, 6: 134 };
+/** Published byte-mode capacity per version (1-10) at ECC level L — ISO/IEC 18004 Table 7-11. */
+const CAPACITY = { 1: 17, 2: 32, 3: 53, 4: 78, 5: 106, 6: 134, 7: 154, 8: 192, 9: 230, 10: 271 };
 
 // 1. Version selection follows the published capacity table, at every boundary.
 {
@@ -62,7 +62,7 @@ const CAPACITY = { 1: 17, 2: 32, 3: 53, 4: 78, 5: 106, 6: 134 };
 		const expectedSize = 4 * v + 17;
 		const atCapacity = StormQr.encode('x'.repeat(capacity));
 		assert.strictEqual(atCapacity.size, expectedSize, `version ${v}'s own capacity (${capacity} bytes) fits in version ${v}`);
-		if (v < 6) {
+		if (v < 10) {
 			const oneMore = StormQr.encode('x'.repeat(capacity + 1));
 			assert.strictEqual(oneMore.size, 4 * (v + 1) + 17, `${capacity + 1} bytes overflows into version ${v + 1}`);
 		}
@@ -72,7 +72,7 @@ const CAPACITY = { 1: 17, 2: 32, 3: 53, 4: 78, 5: 106, 6: 134 };
 // 1b. One byte over the largest supported version's capacity is rejected outright, rather than
 // silently producing a corrupt (too-small) symbol.
 {
-	assert.throws(() => StormQr.encode('x'.repeat(CAPACITY[6] + 1)), /too large/);
+	assert.throws(() => StormQr.encode('x'.repeat(CAPACITY[10] + 1)), /too large/);
 }
 
 // 2. Matrix shape: square, side length matches the version formula, every cell is a boolean.
@@ -107,7 +107,7 @@ function assertFinderPattern(modules, row0, col0, label) {
 
 // 3. All three finder patterns, at every version this encoder supports.
 {
-	for (const version of [1, 2, 3, 4, 5, 6]) {
+	for (const version of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
 		const { size, modules } = StormQr.encode('x'.repeat(CAPACITY[version]));
 		assertFinderPattern(modules, 0, 0, `v${version} top-left`);
 		assertFinderPattern(modules, 0, size - 7, `v${version} top-right`);
@@ -127,7 +127,7 @@ function assertFinderPattern(modules, row0, col0, label) {
 
 // 5. The fixed dark module at (4*version+9, 8) is dark, for every version.
 {
-	for (const version of [1, 2, 3, 4, 5, 6]) {
+	for (const version of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
 		const { modules } = StormQr.encode('x'.repeat(CAPACITY[version]));
 		assert.strictEqual(modules[4 * version + 9][8], true, `v${version} fixed dark module`);
 	}
@@ -159,7 +159,7 @@ function assertFinderPattern(modules, row0, col0, label) {
 		return g;
 	}
 
-	for (const version of [1, 2, 3, 4, 5, 6]) {
+	for (const version of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
 		const { size, modules } = StormQr.encode('x'.repeat(CAPACITY[version]));
 		const bit = (row, col) => (modules[row][col] ? 1 : 0);
 
@@ -190,6 +190,60 @@ function assertFinderPattern(modules, row0, col0, label) {
 	const dark = modules.flat().filter(Boolean).length;
 	const ratio = dark / total;
 	assert.ok(ratio > 0.3 && ratio < 0.7, `dark-module ratio ${ratio.toFixed(2)} should be roughly balanced`);
+}
+
+// 9. Reading it back: a small decoder, written from the standard and sharing nothing with qr.js,
+// recovers the exact text at every version. It leaves out error correction (nothing here is
+// damaged) but not the layout: alignment patterns, version information and block interleaving.
+// (At the time of writing the output was also compared, module for module, with an independent
+// encoder at 18 lengths across all ten versions.)
+{
+	const ALIGN = { 1: [], 2: [18], 3: [22], 4: [26], 5: [30], 6: [34], 7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50] };
+	const BLOCKS = { 1: [19], 2: [34], 3: [55], 4: [80], 5: [108], 6: [68, 68], 7: [78, 78], 8: [97, 97], 9: [116, 116], 10: [68, 68, 69, 69] };
+	const VERSION_BITS = { 7: 0x07c94, 8: 0x085bc, 9: 0x09a99, 10: 0x0a4d3 }; // ISO/IEC 18004 Annex D
+	const MASK = [
+		(r, c) => (r + c) % 2, r => r % 2, (_r, c) => c % 3, (r, c) => (r + c) % 3, (r, c) => ((r >> 1) + Math.floor(c / 3)) % 2,
+		(r, c) => (r * c) % 2 + (r * c) % 3, (r, c) => ((r * c) % 2 + (r * c) % 3) % 2, (r, c) => ((r + c) % 2 + (r * c) % 3) % 2,
+	];
+	const decode = ({ size, modules }) => {
+		const version = (size - 17) / 4;
+		const near = (r, c) => (r <= 8 && c <= 8) || (r <= 8 && c >= size - 8) || (r >= size - 8 && c <= 8);
+		const reserved = (r, c) => near(r, c) || r === 6 || c === 6
+			|| ALIGN[version].some(a => ALIGN[version].some(b => Math.abs(r - a) <= 2 && Math.abs(c - b) <= 2 && !near(a, b)))
+			|| (version >= 7 && ((r < 6 && c >= size - 11) || (c < 6 && r >= size - 11)));
+		if (version >= 7) {
+			for (const at of [(i, j) => modules[i][size - 11 + j], (i, j) => modules[size - 11 + j][i]]) {
+				let bits = 0;
+				for (let i = 0; i < 18; i++) { bits |= Number(at(Math.floor(i / 3), i % 3)) << i; }
+				assert.equal(bits, VERSION_BITS[version], `v${version} states its version`);
+			}
+		}
+		const mask = ((modules[8][2] << 2) | (modules[8][3] << 1) | Number(modules[8][4])) ^ 0b101;
+		const bits = [];
+		for (let right = size - 1, up = true; right > 0; right -= 2, up = !up) {
+			if (right === 6) { right--; }
+			for (let i = 0; i < size; i++) {
+				const r = up ? size - 1 - i : i;
+				for (const c of [right, right - 1]) { if (!reserved(r, c)) { bits.push(Number(modules[r][c]) ^ Number(MASK[mask](r, c) === 0)); } }
+			}
+		}
+		const byte = i => parseInt(bits.slice(i * 8, i * 8 + 8).join(''), 2);
+		const blocks = BLOCKS[version].map(() => []);
+		for (let col = 0, at = 0; col < Math.max(...BLOCKS[version]); col++) {
+			BLOCKS[version].forEach((length, b) => { if (col < length) { blocks[b].push(byte(at++)); } });
+		}
+		const data = blocks.flat().map(b => b.toString(2).padStart(8, '0')).join('');
+		assert.equal(data.slice(0, 4), '0100', 'byte mode');
+		const width = version < 10 ? 8 : 16;
+		const length = parseInt(data.slice(4, 4 + width), 2);
+		return Buffer.from(Array.from({ length }, (_, i) => parseInt(data.slice(4 + width + i * 8, 12 + width + i * 8), 2))).toString('utf8');
+	};
+	// A pairing link over a long tunnel name, which used to get no code at all, and every size around it.
+	const link = 'https://' + 'consolidated-photographs-implementation-refrigerator'.repeat(4);
+	for (const length of [5, 17, 40, 78, 100, 134, 135, 154, 155, 192, 193, 200, 230, 231, 260, 271]) {
+		const words = (link + '.trycloudflare.com/p/Zk3x9#ABCD'.repeat(3)).slice(0, length);
+		assert.equal(decode(StormQr.encode(words)), words, `${length} bytes read back`);
+	}
 }
 
 console.log('test-qr: all assertions passed');

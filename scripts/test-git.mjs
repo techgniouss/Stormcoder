@@ -179,7 +179,7 @@ s = await g.status(repo);
 assert.equal(s.merging, true);
 assert.equal(s.files.find(f => f.path === 'one.txt').conflict, true);
 await rejects(g.commit(repo, 'nope'), 'conflict');
-await g.abortMerge(repo);
+await g.abortOperation(repo);
 assert.equal((await g.status(repo)).merging, false);
 
 // Files tab: tracked and untracked, never ignored.

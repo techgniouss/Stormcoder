@@ -365,6 +365,8 @@ const TOOL_VERBS = {
 	run_command: ['Running', 'Ran'],
 	command_output: ['Checking a command', 'Checked a command'],
 	read_output: ['Reading more output', 'Read more output'],
+	find_tools: ['Looking up tools', 'Looked up tools'],
+	use_skill: ['Opening a skill', 'Opened a skill'],
 	read_file: ['Reading', 'Read'],
 	write_file: ['Writing', 'Wrote'],
 	edit_file: ['Editing', 'Edited'],
@@ -465,6 +467,7 @@ function renderMessage(message, results) {
 	}
 	const role = message.role === 'user' ? 'user' : 'assistant';
 	const row = el('div', `msg msg-${role}`);
+	if (role === 'user') { userRows.set(message, row); }
 	const body = el('div', 'msg-body');
 	const content = String(message.content ?? message.text ?? '');
 	if (content) { renderBody(body, content); }
@@ -484,7 +487,103 @@ function renderMessage(message, results) {
 		}
 		row.appendChild(calls);
 	}
+	fillDelivery(row, message.delivery);
 	return row;
+}
+
+/** The row drawn for each user message, so its delivery line can change without a rebuild. */
+const userRows = new WeakMap();
+
+/** What a message this phone sent says while the desktop has not confirmed it. */
+const DELIVERY_TEXT = { sending: 'Sending…', unsure: 'Not confirmed yet. Checking when connected.' };
+
+/**
+ * @param {any} row
+ * @param {string | undefined} state `sending`, `unsure`, or nothing once delivered
+ */
+function fillDelivery(row, state) {
+	const text = state && DELIVERY_TEXT[/** @type {keyof typeof DELIVERY_TEXT} */ (state)];
+	let line = row.deliveryLine;
+	if (!text) {
+		if (line) { row.removeChild(line); row.deliveryLine = undefined; }
+		return;
+	}
+	if (!line) {
+		line = row.deliveryLine = el('div', 'msg-delivery');
+		line.setAttribute('role', 'status');
+		row.appendChild(line);
+	}
+	line.className = `msg-delivery msg-delivery-${state}`;
+	line.textContent = text;
+}
+
+/**
+ * Brings a user message's delivery line in line with `message.delivery`.
+ * @param {TranscriptMessage} message
+ */
+export function updateDelivery(message) {
+	const row = userRows.get(message);
+	if (row) { fillDelivery(row, message.delivery); }
+}
+
+/**
+ * Takes a user message's row off the screen: it was not delivered, and is shown as waiting instead.
+ * @param {TranscriptMessage} message
+ */
+export function removeEntry(message) {
+	const row = userRows.get(message);
+	if (row && row.parentNode) { row.parentNode.removeChild(row); }
+	userRows.delete(message);
+}
+
+/**
+ * Puts what a run did (its tool calls and errors, which the desktop's transcript does not hold)
+ * back between the messages of a transcript page. Each entry says how many transcript messages came
+ * before it (`at`), so its place does not depend on what the messages are. Anything the page itself
+ * already shows is skipped.
+ * @param {TranscriptMessage[]} page
+ * @param {number} from index of the page's first message in the whole transcript
+ * @param {{ entries?: any[] } | undefined} activity
+ * @returns {TranscriptMessage[]}
+ */
+export function mergeActivity(page, from, activity) {
+	const entries = activity && Array.isArray(activity.entries) ? activity.entries : [];
+	if (!entries.length) { return page; }
+	const known = new Set();
+	for (const m of page) {
+		if (!m) { continue; }
+		if (m.kind === 'error') { known.add(`error:${m.content}`); }
+		for (const call of Array.isArray(m.toolCalls) ? m.toolCalls : []) { known.add(`tool:${call && call.id}`); }
+	}
+	/** @type {TranscriptMessage[][]} what goes before each message; the last slot is the end */
+	const before = Array.from({ length: page.length + 1 }, () => []);
+	for (const e of entries) {
+		if (!e || typeof e.at !== 'number' || e.at < from) { continue; }
+		const slot = before[Math.min(e.at - from, page.length)];
+		if (e.kind === 'error') {
+			if (e.text && !known.has(`error:${e.text}`)) { slot.push({ role: 'assistant', kind: 'error', content: String(e.text) }); }
+		} else if (e.kind === 'tool' && !known.has(`tool:${e.id}`)) {
+			slot.push({ role: 'tool', live: true, callId: String(e.id || ''), name: String(e.name || 'tool'), args: e.args, status: e.status || 'done', result: typeof e.result === 'string' ? e.result : undefined });
+		}
+	}
+	return page.flatMap((m, i) => [...before[i], m]).concat(before[page.length]);
+}
+
+/**
+ * One line on what a run did while nobody was looking at this phone, or nothing if there is
+ * nothing to say.
+ * @param {{ entries?: any[], undo?: { runId?: string, files?: string[] }, runId?: string }} activity
+ */
+export function awaySummary(activity) {
+	const entries = Array.isArray(activity.entries) ? activity.entries : [];
+	const count = (/** @type {number} */ n, /** @type {string} */ one, /** @type {string} */ many) => n ? [`${n} ${n === 1 ? one : many}`] : [];
+	const files = activity.undo && activity.undo.runId === activity.runId && Array.isArray(activity.undo.files) ? activity.undo.files.length : 0;
+	const parts = [
+		...count(files, 'file changed', 'files changed'),
+		...count(entries.filter(e => e && e.kind === 'tool' && e.name === 'run_command').length, 'command run', 'commands run'),
+		...count(entries.filter(e => e && e.kind === 'error').length, 'error', 'errors'),
+	];
+	return parts.length ? `While you were away: ${parts.join(', ')}.` : '';
 }
 
 /**

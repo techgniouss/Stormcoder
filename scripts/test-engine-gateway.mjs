@@ -18,7 +18,7 @@ Module._load = function (request, parent, isMain) {
 	return originalLoad(request, parent, isMain);
 };
 
-const { AnthropicGateway, UsageTap, MAX_BODY_BYTES } = await import(new URL('../out/engine/gateway.js', import.meta.url));
+const { AnthropicGateway, UsageTap, MAX_BODY_BYTES, limitFromRefusal } = await import(new URL('../out/engine/gateway.js', import.meta.url));
 const wire = await import(new URL('../out/engine/anthropicWire.js', import.meta.url));
 const { OPEN_MARK, CLOSE_MARK } = await import(new URL('../out/persona/thinking.js', import.meta.url));
 const { resolveTarget, engineModelEnv, MAIN_ALIAS, FAST_ALIAS } = await import(new URL('../out/engine/modelMap.js', import.meta.url));
@@ -288,10 +288,11 @@ await test('pass-through rotates to the next key on 429 before any byte reaches 
 await test('pass-through hands a final 429 back with its headers when no key is left', async () => {
 	upstreamSeen.length = 0;
 	activeKey = 1; // the last key
-	upstreamBehavior = () => ({ status: 429, headers: { 'retry-after': '7' }, json: { type: 'error', error: { type: 'rate_limit_error', message: 'slow down' } } });
+	upstreamBehavior = () => ({ status: 429, headers: { 'retry-after': '7', 'x-should-retry': 'false' }, json: { type: 'error', error: { type: 'rate_limit_error', message: 'slow down' } } });
 	const r = await call('/v1/messages', { token: claudeSession.token, body: { model: 'claude-sonnet-x', max_tokens: 9, messages: [{ role: 'user', content: 'x' }] } });
 	assert.equal(r.status, 429);
 	assert.equal(r.headers['retry-after'], '7');
+	assert.equal(r.headers['x-should-retry'], 'false');
 	activeKey = 0;
 });
 
@@ -363,8 +364,9 @@ await test('translated: Anthropic messages become provider messages, tools and t
 	assert.equal(r.json.stop_reason, 'tool_use');
 	assert.deepEqual(r.json.content, [
 		{ type: 'text', text: 'Let me look.' },
-		{ type: 'tool_use', id: 'toolu_2', name: 'Read', input: { file_path: 'b.ts' } },
+		{ type: 'tool_use', id: r.json.content[1].id, name: 'Read', input: { file_path: 'b.ts' } },
 	]);
+	assert.match(r.json.content[1].id, /^toolu_[0-9a-f]{24}$/, 'every call gets an id of the gateway\'s own');
 	assert.ok(notices.some(n => /hosted tool "web_search"/.test(n)), 'the user is told a tool was left out');
 });
 
@@ -426,10 +428,173 @@ await test('translated: a tool-only reply still opens the stream correctly', asy
 	assert.deepEqual(frames(r.text).map(x => x.event), ['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']);
 });
 
-await test('translated: calls with unparseable arguments become an empty input the harness reports back', async () => {
+const readRequest = extra => ({ model: MAIN_ALIAS, max_tokens: 100, tools: [readFileTool], messages: [{ role: 'user', content: 'go' }], ...extra });
+
+await test('translated: unparseable arguments are streamed as they are, so the harness can name the real problem', async () => {
 	agentBehavior = async () => ({ content: '', toolCalls: [{ id: 't', name: 'Read', args: { __malformedArgs: '{oops' } }], finishReason: 'tool_calls' });
-	const r = await call('/v1/messages', { body: { model: MAIN_ALIAS, max_tokens: 100, tools: [readFileTool], messages: [{ role: 'user', content: 'go' }] } });
-	assert.deepEqual(r.json.content[0].input, {});
+	const streamed = await call('/v1/messages', { body: readRequest({ stream: true }) });
+	assert.equal(frames(streamed.text).find(f => f.data.delta?.type === 'input_json_delta').data.delta.partial_json, '{oops');
+	const whole = await call('/v1/messages', { body: readRequest() });
+	assert.deepEqual(whole.json.content[0].input, {}, 'a whole message must hold an object');
+});
+
+await test('translated: a provider that numbers its calls from zero every step gives the harness different ids', async () => {
+	agentBehavior = async () => ({ content: '', toolCalls: [{ id: 'call_0', name: 'Read', args: {} }, { id: 'call_0', name: 'Read', args: {} }], finishReason: 'tool_calls' });
+	const ids = [];
+	for (let step = 0; step < 2; step++) {
+		ids.push(...(await call('/v1/messages', { body: readRequest() })).json.content.map(b => b.id));
+	}
+	assert.equal(new Set(ids).size, 4);
+});
+
+await test('translated: a call\'s continuation token goes back to the provider with it', async () => {
+	agentBehavior = async () => ({ content: '', toolCalls: [{ id: 'call_0', name: 'Read', args: {}, signature: 'gem-sig' }], finishReason: 'tool_calls' });
+	const { id } = (await call('/v1/messages', { body: readRequest() })).json.content[0];
+	await call('/v1/messages', { body: readRequest({ messages: [
+		{ role: 'user', content: 'go' }, { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Read', input: {} }] },
+		{ role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] },
+	] }) });
+	assert.equal(lastAgentRequest.messages[1].toolCalls[0].signature, 'gem-sig');
+});
+
+await test('translated: a step cut off at the reply limit runs no call and says why it stopped', async () => {
+	for (const cut of [{ truncated: true }, { finishReason: 'length' }]) {
+		agentBehavior = async () => ({ content: 'Writing', toolCalls: [{ id: 't', name: 'Read', args: { file_path: 'half' } }], ...cut });
+		const r = await call('/v1/messages', { body: readRequest() });
+		assert.equal(r.json.stop_reason, 'max_tokens');
+		assert.deepEqual(r.json.content, [{ type: 'text', text: 'Writing' }]);
+		const streamed = frames((await call('/v1/messages', { body: readRequest({ stream: true }) })).text);
+		assert.equal(streamed.find(f => f.event === 'message_delta').data.delta.stop_reason, 'max_tokens');
+		assert.ok(!streamed.some(f => f.data.content_block?.type === 'tool_use'));
+	}
+});
+
+await test('translated: the harness\'s system messages join the user turn, ahead of the request, the same in both forms', async () => {
+	agentBehavior = async () => ({ content: 'x', toolCalls: [], finishReason: 'stop' });
+	const environment = '# Environment\nLinux\n\nYou are powered by the model stormcoder-main.';
+	const first = [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }, { role: 'system', content: [{ type: 'text', text: environment }] }];
+	await call('/v1/messages', { body: readRequest({ messages: first }) });
+	const before = lastAgentRequest.messages;
+	assert.deepEqual(before.map(m => m.role), ['user']);
+	assert.ok(before[0].content.startsWith('<system-reminder>\n# Environment'));
+	assert.ok(before[0].content.endsWith('</system-reminder>\nhello'), 'the request stays last');
+	assert.ok(before[0].content.includes('powered by the model fake-big.'), 'the model is told its real name');
+	await call('/v1/messages', { body: readRequest({ messages: [
+		{ role: 'user', content: 'hello' }, { role: 'system', content: environment },
+		{ role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] },
+		{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'data' }] },
+		{ role: 'system', content: 'a file changed' },
+	] }) });
+	const after = lastAgentRequest.messages;
+	assert.deepEqual(after[0], before[0], 'the prefix is the same bytes in the next request');
+	assert.deepEqual(after.map(m => m.role), ['user', 'assistant', 'tool', 'user']);
+	assert.equal(after[3].content, '<system-reminder>\na file changed\n</system-reminder>');
+	const leading = wire.toInternal({ model: 'm', messages: [{ role: 'system', content: 'S' }, { role: 'user', content: 'u' }] }, { allowImages: true });
+	assert.deepEqual(leading.messages, [{ role: 'user', content: '<system-reminder>\nS\n</system-reminder>\nu' }]);
+});
+
+await test('translated: two chats start with the same bytes, and the placeholder tool is left out', async () => {
+	agentBehavior = async () => ({ content: 'x', toolCalls: [], finishReason: 'stop' });
+	const starts = [];
+	for (const suffix of ['828', '8fb']) {
+		await call('/v1/messages', { body: readRequest({
+			system: [{ type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.357.${suffix}; cc_entrypoint=sdk-cli;` }, { type: 'text', text: 'You are an agent.' }],
+			tools: [readFileTool, { name: 'DeferredToolPlaceholder', description: 'never call this tool', input_schema: { type: 'object', properties: {} } }],
+		}) });
+		starts.push(lastAgentRequest.messages[0].content);
+		assert.deepEqual(lastAgentRequest.tools.map(t => t.name), ['Read']);
+	}
+	assert.deepEqual(starts, ['You are an agent.', 'You are an agent.']);
+});
+
+await test('translated: a PDF in a tool result is named as missing; images count towards the size', async () => {
+	notices.length = 0;
+	const fresh = gateway.registerSession({ id: 'pdf', route, onNotice: t => notices.push(t) });
+	agentBehavior = async () => ({ content: 'x', toolCalls: [], finishReason: 'stop' });
+	await call('/v1/messages', { token: fresh.token, body: readRequest({ messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: [{ type: 'text', text: 'PDF file read: spec.pdf' }, { type: 'document', source: {} }] }] }] }) });
+	assert.match(lastAgentRequest.messages[0].content, /^PDF file read: spec\.pdf\n\[This model cannot be shown this document/);
+	assert.match(notices.join(), /"document" in a tool result/);
+	const size = images => wire.estimateRequestTokens({ model: 'm', messages: [{ role: 'user', content: [...Array(images).fill({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(400_000) } }), { type: 'text', text: 'see' }] }] });
+	assert.equal(size(2) - size(0), 3_200, 'by pixels, not by encoded bytes');
+});
+
+await test('translated: reasoning travels as a thinking block, and not back to the provider', async () => {
+	agentBehavior = async request => {
+		[OPEN_MARK, 'let me ', 'think', CLOSE_MARK, 'Answer'].forEach(t => request.onToken(t));
+		return { content: `${OPEN_MARK}let me think${CLOSE_MARK}Answer`, toolCalls: [], finishReason: 'stop' };
+	};
+	const f = frames((await call('/v1/messages', { body: readRequest({ stream: true }) })).text);
+	assert.deepEqual(f.filter(x => x.event.startsWith('content_block')).map(x => x.data.content_block?.type ?? x.data.delta?.thinking ?? x.data.delta?.text ?? 'stop'), ['thinking', 'let me ', 'think', 'stop', 'text', 'Answer', 'stop']);
+	assert.deepEqual([...new Set(f.filter(x => x.data.index !== undefined).map(x => x.data.index))], [0, 1]);
+});
+
+await test('pass-through: a chat that began on another model loses that model\'s unsigned reasoning; Claude\'s own is untouched', () => {
+	const signed = { model: 'c', messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: 'sig' }, { type: 'text', text: 'a' }] }] };
+	assert.equal(wire.withoutUnsignedThinking(signed), signed, 'the same object: the bytes are forwarded as they came');
+	const mixed = { model: 'c', messages: [{ role: 'user', content: 'q' }, { role: 'assistant', content: [{ type: 'thinking', thinking: 'x', signature: '' }] }, { role: 'assistant', content: [{ type: 'thinking', thinking: 'x', signature: '' }, { type: 'text', text: 'a' }] }] };
+	assert.deepEqual(wire.withoutUnsignedThinking(mixed).messages, [{ role: 'user', content: 'q' }, { role: 'assistant', content: [{ type: 'text', text: 'a' }] }]);
+});
+
+/** A gateway of its own, for the options the shared one does not set. */
+async function withGateway(deps, run) {
+	const own = new AnthropicGateway({ registry, pingMs: 20, ...deps });
+	await own.start();
+	const s = own.registerSession({ id: 'own', route });
+	try {
+		await run((path, options) => fetch(own.baseUrl + path, { method: 'POST', headers: { authorization: `Bearer ${s.token}`, 'content-type': 'application/json' }, body: JSON.stringify(options.body) }));
+	} finally {
+		await own.stop();
+	}
+}
+
+await test('translated: the harness gets the long replies it asks for unless the user set a limit', async () => {
+	const ask = { body: readRequest({ max_tokens: 64_000 }) };
+	const big = { catalog: () => [{ id: 'fake-big', contextLength: 400_000 }] };
+	agentBehavior = async () => ({ content: 'x', toolCalls: [], finishReason: 'stop' });
+	await withGateway({ ...big, replyLimit: () => undefined }, async post => { await post('/v1/messages', ask); });
+	assert.equal(lastAgentRequest.maxTokens, 32_000);
+	await withGateway({ ...big, replyLimit: () => 5_000 }, async post => { await post('/v1/messages', ask); });
+	assert.equal(lastAgentRequest.maxTokens, 5_000);
+	await withGateway({ catalog: () => [{ id: 'fake-big', contextLength: 40_000 }], replyLimit: () => undefined }, async post => { await post('/v1/messages', ask); });
+	assert.ok(lastAgentRequest.maxTokens > 8_192 && lastAgentRequest.maxTokens < 32_000, `leaves room for the conversation: ${lastAgentRequest.maxTokens}`);
+});
+
+await test('translated: a model\'s own reply limit is learned from its refusal', async () => {
+	const asked = [];
+	agentBehavior = async request => {
+		asked.push(request.maxTokens);
+		if (request.maxTokens > 16_384) { throw new Error('OpenAI request failed (HTTP 400): max_tokens is too large: 32000. This model supports at most 16384 completion tokens, whereas you provided 32000.'); }
+		return { content: 'x', toolCalls: [], finishReason: 'stop' };
+	};
+	await withGateway({ catalog: () => [{ id: 'fake-big', contextLength: 400_000 }], replyLimit: () => undefined }, async post => {
+		assert.equal((await post('/v1/messages', { body: readRequest({ max_tokens: 32_000 }) })).status, 200);
+		assert.equal((await post('/v1/messages', { body: readRequest({ max_tokens: 32_000 }) })).status, 200);
+	});
+	assert.deepEqual(asked, [32_000, 16_384, 16_384], 'asked once too much, then remembered');
+	assert.equal(limitFromRefusal('Request too large for model x on tokens per minute (TPM): Limit 12000, Requested 45000', 32_000, 8_192), 8_192);
+	assert.equal(limitFromRefusal('max_tokens is not valid', 32_000, 8_192), 8_192);
+});
+
+await test('translated: a failure that will not pass is not retried, a named wait is passed on', async () => {
+	const failing = async (message, extra) => { agentBehavior = async () => { throw new Error(message); }; return call('/v1/messages', { body: readRequest(extra) }); };
+	const daily = await failing('Fake: daily quota exhausted (HTTP 429)');
+	assert.equal(daily.status, 429);
+	assert.equal(daily.headers['x-should-retry'], 'false');
+	assert.equal((await failing('bad key (HTTP 401)')).headers['x-should-retry'], 'false');
+	const busy = await failing('Fake: rate limited (HTTP 429). Try again in ~40s');
+	assert.equal(busy.headers['x-should-retry'], undefined);
+	assert.equal(busy.headers['retry-after'], '40');
+	assert.equal((await failing('upstream exploded (HTTP 502)')).headers['x-should-retry'], undefined);
+	// Met after the response had begun, the same failure answers the harness's retry without another paid request.
+	let calls = 0;
+	agentBehavior = async request => { calls++; request.onToken('part'); throw new Error('monthly limit reached (HTTP 429)'); };
+	assert.equal(frames((await call('/v1/messages', { body: readRequest({ stream: true }) })).text).at(-1).event, 'error');
+	const retry = await call('/v1/messages', { body: readRequest({ stream: true }) });
+	assert.equal(retry.status, 429);
+	assert.equal(retry.headers['x-should-retry'], 'false');
+	assert.equal(calls, 1);
+	agentBehavior = async () => ({ content: 'x', toolCalls: [], finishReason: 'stop' });
+	assert.equal((await call('/v1/messages', { body: readRequest() })).status, 200, 'only that one retry is answered from memory');
 });
 
 await test('translated: no tools means a plain chat stream', async () => {
@@ -578,7 +743,7 @@ await test('translated: a failure inside the grace period is still a real HTTP s
 	delete providers.flaky;
 });
 
-await test('reasoning a provider streams inline never reaches the harness, even one containing a markdown rule', async () => {
+await test('reasoning a provider streams inline never reaches the harness as answer text, even one containing a markdown rule', async () => {
 	// Exactly how providers emit it: each mark as a token of its own, reasoning in deltas between them.
 	agentBehavior = async request => {
 		request.onToken(OPEN_MARK);
@@ -591,7 +756,9 @@ await test('reasoning a provider streams inline never reaches the harness, even 
 	const r = await call('/v1/messages', { body: { model: MAIN_ALIAS, stream: true, max_tokens: 100, tools: [readFileTool], messages: [{ role: 'user', content: 'go' }] } });
 	const text = frames(r.text).filter(f => f.event === 'content_block_delta').map(f => f.data.delta.text).join('');
 	assert.equal(text, 'The answer is 42.');
-	assert.ok(!r.text.includes('secret reasoning') && !r.text.includes('Thinking'), 'a rule inside the reasoning did not end it early');
+	const thought = frames(r.text).filter(f => f.data.delta?.type === 'thinking_delta').map(f => f.data.delta.thinking).join('');
+	assert.equal(thought, 'step by step: the secret reasoning\n\n---\n\nand more secret reasoning', 'a rule inside the reasoning did not end it early');
+	assert.ok(!r.text.includes('Thinking…'), 'the marks belong to neither');
 	const plain = await call('/v1/messages', { body: { model: MAIN_ALIAS, stream: false, max_tokens: 100, tools: [readFileTool], messages: [{ role: 'user', content: 'go' }] } });
 	assert.deepEqual(plain.json.content, [{ type: 'text', text: 'The answer is 42.' }]);
 });

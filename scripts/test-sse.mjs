@@ -362,4 +362,94 @@ assert.strictEqual(m.normalizeFinishReason(undefined), undefined);
 	assert.ok(!m.isTransientProviderError('x: authentication failed (HTTP 401). Rate limit reached'));
 }
 
+// [DONE] ends the read although the server keeps the connection open: the reply is complete, and
+// waiting for the close used to turn it into an idle timeout.
+{
+	const { seen, onEvent } = collect();
+	await Promise.race([
+		m.readSSE(sse(['data: {"a":1}\n', 'data: [DONE]\n'], { stallAfter: true }), onEvent, never, { idleMs: 60_000 }),
+		new Promise((_, reject) => setTimeout(() => reject(new Error('still waiting after [DONE]')), 2_000).unref()),
+	]);
+	assert.deepStrictEqual(seen, ['{"a":1}']);
+}
+
+// A web page is not an empty answer, and a server that ignored `stream: true` still answered.
+{
+	const page = new Response('<!doctype html><title>Sign in to the network</title>', { headers: { 'Content-Type': 'text/html' } });
+	await assert.rejects(m.readSSE(page, () => { }, never, { label: 'P' }), /web page|HTML/i);
+	const { seen, onEvent } = collect();
+	await m.readSSE(new Response('{"choices":[{"message":{"content":"hi"}}]}', { headers: { 'Content-Type': 'application/json' } }), onEvent, never, { label: 'P' });
+	assert.deepStrictEqual(seen.map(s => JSON.parse(s).choices[0].message.content), ['hi']);
+}
+
+// Finish reasons, however a provider spells them.
+{
+	assert.deepStrictEqual(['stop', 'end_turn', 'length', 'max_tokens', 'MAX_TOKENS', 'model_context_window_exceeded', 'model_length', 'tool_use', 'content_filter'].map(m.normalizeFinishReason),
+		['stop', 'stop', 'length', 'length', 'length', 'length', 'length', 'tool_calls', 'filtered']);
+	assert.deepStrictEqual(['error', 'network_error', 'stop'].map(m.isFailedFinish), [true, true, false]);
+}
+
+// Typed failures: what kind it is, whether it is worth retrying, and what the user is told.
+{
+	const fail = async (status, body, headers = {}) => m.httpError('P', new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers }));
+	const cases = [
+		[401, { error: { message: 'bad key' } }, 'auth', false],
+		[402, { error: { message: 'Payment required' } }, 'billing', false],
+		[429, { error: { code: 'insufficient_quota', message: 'You exceeded your current quota' } }, 'billing', false],
+		[429, { error: { message: 'slow down' } }, 'rate-limit', true],
+		[429, { error: { message: 'Limit reached for requests per day' } }, 'plan-limit', false],
+		[404, { error: { code: 'model_not_found', message: 'The model `x` does not exist' } }, 'model-missing', false],
+		[413, '', 'too-large', false],
+		[503, 'upstream down', 'server', true],
+		[529, { error: { type: 'overloaded_error', message: 'Overloaded' } }, 'server', true],
+		[400, { error: { message: 'messages.3: bad shape' } }, 'request', false],
+	];
+	for (const [status, body, kind, transient] of cases) {
+		const err = await fail(status, body);
+		assert.deepStrictEqual([err.kind, err.status, err.transient, m.isTransientProviderError(err)], [kind, status, transient, transient], `${status} ${JSON.stringify(body)}`);
+	}
+	assert.strictEqual((await fail(429, {}, { 'Retry-After': '7' })).retryAfterMs, 7_000);
+	assert.match((await fail(429, {}, { 'Retry-After': '7' })).message, /try again in ~7s/);
+	const long = await fail(429, {}, { 'Retry-After': '14000' });
+	assert.deepStrictEqual([long.kind, long.transient], ['plan-limit', false]);
+	assert.match(long.message, /it resets at \d/);
+	// Google states its wait in the body, and words every quota refusal as if it were about billing.
+	const google = await fail(429, [{ error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'You exceeded your current quota, please check your plan and billing details.', details: [{ retryDelay: '12s' }] } }]);
+	assert.deepStrictEqual([google.kind, google.retryAfterMs], ['rate-limit', 12_000]);
+	// The body is quoted as a sentence, whatever its shape; markup never is.
+	assert.match((await fail(400, { detail: [{ loc: ['body', 'model'], msg: 'field required' }] })).message, /body\.model: field required/);
+	assert.match((await fail(400, { error: 'model is loading' })).message, /model is loading$/);
+	assert.ok(!(await fail(502, '<html><title>Bad gateway</title><body><script>x</script></body></html>')).message.includes('<'));
+	assert.ok(!(await fail(401, { error: { message: 'Bad key AIzaSyA1234567890abcdefghijk' } })).message.includes('1234567890'));
+	// A failure reported inside a stream: the code decides.
+	assert.deepStrictEqual([['Internal server error', 'api_error'], ['bad thing', 'server_error'], ['Slow down', 'rate_limit_exceeded'], ['bad request', 'invalid_request_error'], ['no credit', 'insufficient_quota']]
+		.map(([text, code]) => m.streamError('P', text, code).transient), [true, true, true, false, false]);
+}
+
+// The transport waits out a short Retry-After, and gives a long one straight back.
+{
+	const real = globalThis.fetch;
+	let calls = 0;
+	const answer = wait => async () => { calls++; return calls === 1 ? new Response('{}', { status: 429, headers: { 'Retry-After': wait } }) : new Response('ok'); };
+	globalThis.fetch = answer('0');
+	assert.strictEqual((await m.apiFetch('https://x.test/v1', {}, never, { rateLimitRetries: 2 })).status, 200);
+	calls = 0;
+	globalThis.fetch = answer('3600');
+	const started = Date.now();
+	assert.strictEqual((await m.apiFetch('https://x.test/v1', {}, never, { rateLimitRetries: 2 })).status, 429);
+	assert.ok(calls === 1 && Date.now() - started < 1_000);
+	// No credit is not a wait at all.
+	calls = 0;
+	globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ error: { code: 'insufficient_quota', message: 'quota' } }), { status: 429 }); };
+	const spent = await m.apiFetch('https://x.test/v1', {}, never, { rateLimitRetries: 2 });
+	assert.strictEqual(calls, 1);
+	assert.match(await spent.text(), /insufficient_quota/, 'the body is still there for the message');
+	// Where it could not connect, and why, in words; and never the key.
+	globalThis.fetch = async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }); };
+	await assert.rejects(m.apiFetch('https://x.test/v1', {}, never, { retries: 0 }), err => err.kind === 'network' && err.transient && /Could not reach x\.test \(ENOTFOUND\).*fetch failed/.test(err.message));
+	globalThis.fetch = real;
+	await assert.rejects(m.apiFetch('https://x.test/v1', { headers: { Authorization: 'Bearer sk-abc\ndef-secret' } }, never, { retries: 0 }),
+		err => !/secret|sk-abc/.test(err.message));
+}
+
 console.log('test-sse: all assertions passed');

@@ -12,9 +12,14 @@
 .ch-sync { font-size: var(--fs-small); color: var(--muted); padding: 0 0 7px 10px; min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ch-body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); }
 .ch-list { overflow: auto; padding: 6px 0; border-right: 1px solid var(--rule); min-height: 0; }
-.ch-group { display: flex; align-items: center; justify-content: space-between; padding: 10px var(--gutter) 4px; font-size: var(--fs-micro); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.ch-group { display: flex; align-items: center; justify-content: space-between; gap: 2px 10px; flex-wrap: wrap; padding: 10px var(--gutter) 4px; font-size: var(--fs-micro); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
 .ch-link { background: none; border: 0; color: var(--accent); font-size: var(--fs-micro); letter-spacing: 0; text-transform: none; padding: 0; cursor: pointer; }
 .ch-link:hover { text-decoration: underline; }
+/* A link among text, not a pill: it takes no more height than its line. */
+.btn.ch-link { height: auto; border-radius: var(--radius-xs); font-size: var(--fs-small); }
+.btn.ch-link:hover { background: none; color: var(--accent); }
+.btn.ch-link.ch-link-danger, .btn.ch-link.ch-link-danger:hover { color: var(--negative); }
+.btn.ch-link:disabled, .btn.ch-link:disabled:hover { background: none; color: var(--muted); }
 .ch-link:disabled { color: var(--muted); cursor: default; text-decoration: none; }
 .ch-row { display: flex; align-items: center; gap: 8px; padding: 5px var(--gutter); font-size: var(--fs-row); color: var(--text-2); cursor: pointer; }
 .ch-row:hover { background: var(--hover); }
@@ -38,10 +43,11 @@
 .ch-st-A { color: var(--pill-positive-ink); }
 .ch-st-D, .ch-st-C { color: var(--pill-negative-ink); }
 .ch-tag { font-size: var(--fs-tiny); color: var(--accent); border: 1px solid var(--accent-line); border-radius: var(--radius-xs); padding: 0 4px; flex: none; }
+.ch-tag-plain { color: var(--muted); border-color: var(--border); }
 .ch-count { font: var(--fs-micro) var(--mono); /* taste-skill-ignore: line counts */ flex: none; }
 .ch-add { color: var(--pill-positive-ink); }
 .ch-del { color: var(--pill-negative-ink); }
-.ch-commit { display: flex; gap: 8px; padding: 3px var(--gutter); font-size: var(--fs-row); color: var(--text-2); }
+.ch-commit { display: flex; align-items: baseline; gap: 8px; padding: 3px var(--gutter); font-size: var(--fs-row); color: var(--text-2); }
 .ch-commit code { font: var(--fs-micro) var(--mono); /* taste-skill-ignore: a commit hash */ color: var(--accent); }
 .ch-commit span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ch-empty { display: grid; gap: 4px; padding: 18px var(--gutter); color: var(--muted); font-size: var(--fs-ui); }
@@ -50,8 +56,10 @@
 .ch-note { padding: 8px var(--gutter); color: var(--muted); font-size: var(--fs-small); }
 .ch-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .ch-pane-head { display: flex; align-items: center; gap: 10px; padding: 8px var(--gutter); border-bottom: 1px solid var(--rule); min-height: var(--ch-pane-head); }
+.ch-pane-head:empty { display: none; }
 .ch-path { font: var(--fs-code) var(--mono); /* taste-skill-ignore: a file path */ color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ch-seg { display: flex; border: 1px solid var(--border); border-radius: var(--radius-seg); overflow: hidden; flex: none; }
+.ch-scope { margin: 6px var(--gutter) 4px; width: max-content; }
 .ch-seg button { padding: 3px 10px; font-size: var(--fs-small); color: var(--muted); }
 .ch-seg button.on { background: var(--active-bg); color: var(--text); }
 .ch-code { flex: 1; overflow: auto; min-height: 0; padding: 6px 0; font: var(--fs-code)/1.65 var(--mono); /* taste-skill-ignore: code */ }
@@ -61,7 +69,22 @@
 .ch-a { background: var(--pill-positive-bg); }
 .ch-a b { color: var(--pill-positive-ink); }
 .ch-d { background: var(--pill-negative-bg); }
+.ch-a i, .ch-d i { color: var(--muted); }
 .ch-d b { color: var(--pill-negative-ink); }
+.ch-ln { position: relative; }
+.ch-ln[data-n] i { cursor: pointer; }
+.ch-m { background: var(--active-bg); color: var(--muted); }
+.ch-o { background: var(--accent-soft); }
+.ch-t { background: var(--pill-warning-bg); }
+.ch-add-note { position: absolute; left: 2px; top: 50%; width: 18px; height: 18px; margin-top: -9px; padding: 0; border: 0; border-radius: var(--radius-xs); background: var(--accent); color: var(--accent-ink); font: 700 var(--fs-small)/18px var(--font); text-align: center; cursor: pointer; }
+.ch-comment { display: flex; align-items: flex-start; gap: 12px; position: sticky; left: 0; width: min(100%, 640px); margin: 4px 0 6px; padding: 8px 12px; border-left: 2px solid var(--accent); background: var(--raised); color: var(--text); font: var(--fs-ui)/1.5 var(--font); white-space: pre-wrap; box-sizing: border-box; }
+.ch-comment > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ch-comment-edit { display: grid; gap: 8px; }
+.ch-comment .btn:not(.ch-link) { height: 28px; padding: 0 12px; font-size: var(--fs-small); }
+.ch-code > .ch-empty, .ch-code > .ch-note { font-family: var(--font); }
+.ch-notes { flex: none; display: flex; align-items: center; gap: 12px; padding: 8px var(--gutter); border-top: 1px solid var(--border); background: var(--panel); }
+.ch-notes.hidden { display: none; }
+.ch-notes .btn-primary { height: 28px; padding: 0 12px; font-size: var(--fs-small); }
 .ch-hunk { padding: 4px var(--gutter); background: var(--rule); color: var(--muted); font-size: var(--fs-micro); white-space: pre; }
 .ch-git { flex: none; display: grid; gap: 8px; padding: 10px var(--gutter); border-top: 1px solid var(--border); background: var(--panel); }
 .ch-git.hidden { display: none; }
@@ -81,6 +104,8 @@
 .ch-kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; color: var(--text-2); }
 .ch-kv i { font-style: normal; color: var(--muted); }
 .rail-btn .rail-badge { position: absolute; top: 3px; right: 3px; min-width: 15px; height: 15px; padding: 0 3px; border-radius: var(--radius-control); background: var(--accent); color: var(--accent-ink); font-size: var(--fs-tiny); font-weight: 700; line-height: 15px; text-align: center; }
+.rail-btn .rail-badge-ask { background: var(--warning); color: var(--ground); }
+.rail-btn:has(.rail-badge-ask:not(.hidden))::before { display: none; }
 .rail-badge.hidden { display: none; }
 @media (max-width: 760px) {
 	.ch-body { grid-template-columns: 1fr; grid-template-rows: minmax(120px, 40%) minmax(0, 1fr); }
@@ -89,6 +114,8 @@
 .ch-links { display: flex; gap: 12px; }
 .ch-link-danger { color: var(--negative); }
 .ch-dock { margin-right: 12px; padding-bottom: 7px; }
+.ch-fetch { flex: none; margin-left: 10px; padding-bottom: 7px; }
+.ch-fix { padding: 8px 10px; border-radius: var(--radius-sm); background: var(--raised); border: 1px solid var(--border); color: var(--text); font: var(--fs-code) var(--mono); /* taste-skill-ignore: a command to copy */ overflow-wrap: anywhere; user-select: text; }
 .ch-hunk { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .ch-hunk .ch-link { flex: none; position: sticky; right: var(--gutter); }
 /* Docked: the chat keeps the left of the window and the Changes view takes the right. */

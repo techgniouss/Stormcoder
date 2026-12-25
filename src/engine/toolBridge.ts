@@ -8,8 +8,11 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { FileWrite } from '../agent/checkpoint';
 import { Guardrails, autoApproves, autoApprovesWrites, checkCommand, checkPath } from '../agent/guardrails';
-import { runHooks } from '../agent/hooks';
-import { ApprovalRequest, ToolApprover, isPrivateHost, normalizeToolCall } from '../agent/tools';
+import { StepWatch, runHooks } from '../agent/hooks';
+import { commandCaution, currentBranch } from '../agent/commandCaution';
+import { previewText, renderDiff } from '../agent/diffStat';
+import { privateFilesUnder, privateRead } from '../agent/protectedReads';
+import { ApprovalRequest, AskOption, MAX_ASK_OPTIONS, ToolApprover, privateReadRequest, runsWithoutCard, commandSignature, isPrivateHost, linkEscape, normalizeToolCall } from '../agent/tools';
 import { ToolCall } from '../providers/types';
 import { ANTHROPIC_ONLY_TOOLS, UpstreamKind } from './capabilities';
 
@@ -108,11 +111,6 @@ export function patternEscapes(pattern: string): boolean {
 	return /(^|[{,!(|@])\s*([\\/~]|[A-Za-z]:)/.test(pattern) || /(^|[\\/{,(|])\.\.([\\/},)|]|$)/.test(pattern);
 }
 
-/** The first word of a command, for approval identities ("always allow `npm` here"). */
-function commandSignature(command: string): string {
-	return `run_command:${command.trim().split(/\s+/)[0] ?? ''}`;
-}
-
 function deny(message: string): ToolVerdict {
 	return { behavior: 'deny', message };
 }
@@ -126,6 +124,16 @@ function refused(action: string, feedback?: string): ToolVerdict {
 async function ask(approver: ToolApprover, request: ApprovalRequest, action: string): Promise<ToolVerdict> {
 	const { approved, feedback } = await approver.confirm(request);
 	return approved ? { behavior: 'allow' } : refused(action, feedback);
+}
+
+/** Why a command may not write the file the harness says it would, or undefined when it may. Files outside the project are the command check's business. */
+export function protectedTarget(file: string, ctx: BridgeContext): string | undefined {
+	const rel = ctx.root ? relativeToRoot(ctx.root, file) : undefined;
+	if (!ctx.root || !rel?.ok) {
+		return undefined;
+	}
+	const check = checkPath(vscode.Uri.file(ctx.root), rel.rel, true, ctx.guardrails);
+	return check.ok ? undefined : check.reason ?? 'Path blocked.';
 }
 
 /**
@@ -148,6 +156,11 @@ export async function decideToolUse(toolName: string, input: Record<string, unkn
 	}
 }
 
+/** The run's own step watch, bound to its approver. */
+function watchOf(ctx: BridgeContext): StepWatch | undefined {
+	return ctx.approver.watchStep ? () => ctx.approver.watchStep!() : undefined;
+}
+
 /** Runs `stormcoder.hooks` PreToolUse for a call; a string means a hook vetoed it. */
 async function preHooks(toolName: string, input: Record<string, unknown>, ctx: BridgeContext): Promise<string | undefined> {
 	const hooks = ctx.guardrails.hooks;
@@ -155,7 +168,7 @@ async function preHooks(toolName: string, input: Record<string, unknown>, ctx: B
 		return undefined;
 	}
 	const call = toStormcoderCall('hook', toolName, input);
-	const out = await runHooks(hooks, 'PreToolUse', { tool: call.name, args: call.args }, ctx.root, ctx.signal);
+	const out = await runHooks(hooks, 'PreToolUse', { tool: call.name, args: call.args }, ctx.root, ctx.signal, watchOf(ctx));
 	out.warnings.forEach(w => ctx.note?.(w));
 	return out.feedback === undefined ? undefined : `Blocked by a PreToolUse hook — do not retry unchanged. ${out.feedback}`;
 }
@@ -172,7 +185,7 @@ export async function postHooks(toolName: string, input: Record<string, unknown>
 		}
 		const call = toStormcoderCall('hook', toolName, input);
 		const text = typeof response === 'string' ? response : JSON.stringify(response ?? '');
-		const out = await runHooks(hooks, 'PostToolUse', { tool: call.name, args: call.args, result: text.slice(0, 4_000), isError }, ctx.root, ctx.signal);
+		const out = await runHooks(hooks, 'PostToolUse', { tool: call.name, args: call.args, result: text.slice(0, 4_000), isError }, ctx.root, ctx.signal, watchOf(ctx));
 		out.warnings.forEach(w => ctx.note?.(w));
 		return out.feedback === undefined ? undefined : `[PostToolUse hook]\n${out.feedback}`;
 	} catch {
@@ -197,7 +210,11 @@ async function decide(toolName: string, input: Record<string, unknown>, ctx: Bri
 		if (state) {
 			state.subagents++;
 		}
-		return { behavior: 'allow' };
+		// In the background its card would end at once with a note meant for the model, and its report would never show.
+		return input.run_in_background === true ? { behavior: 'allow', updatedInput: { ...input, run_in_background: false } } : { behavior: 'allow' };
+	}
+	if (toolName === 'AskUserQuestion') {
+		return meta.fromSubagent ? deny('Only the main conversation can ask the user. Report the question back instead.') : askUser(input, ctx.approver);
 	}
 	if (HARNESS_ONLY_TOOLS.has(toolName)) {
 		return { behavior: 'allow' };
@@ -256,16 +273,13 @@ async function decide(toolName: string, input: Record<string, unknown>, ctx: Bri
 				return deny(`The pattern "${pattern}" reaches outside the workspace folder and was blocked.`);
 			}
 		}
-		const raw = pathOf(input);
-		if (!raw) {
-			return { behavior: 'allow' }; // Glob and Grep default to the working directory, which is the workspace.
-		}
-		const rel = relativeToRoot(root, raw);
+		// Glob and Grep default to the working directory, which is the workspace.
+		const rel = relativeToRoot(root, pathOf(input) || '.');
 		if (!rel.ok) {
 			return deny(rel.error);
 		}
 		const check = checkPath(rootUri, rel.rel, false, g);
-		return check.ok ? { behavior: 'allow' } : deny(check.reason ?? 'Path blocked.');
+		return check.ok ? decidePrivateRead(toolName, input, rel.rel, root, ctx) : deny(check.reason ?? 'Path blocked.');
 	}
 
 	// Everything left changes something.
@@ -294,16 +308,19 @@ async function decide(toolName: string, input: Record<string, unknown>, ctx: Bri
 		// The harness's own timeout may be longer than the one the user set for commands.
 		const requested = typeof input.timeout === 'number' && input.timeout > 0 ? input.timeout : DEFAULT_BASH_TIMEOUT_MS;
 		const updatedInput = requested > g.commandTimeoutMs ? { ...input, timeout: g.commandTimeoutMs } : undefined;
-		if (autoApproves(g)) {
+		const caution = commandCaution(command, g, { branch: () => currentBranch(root) });
+		// The harness runs commands through a POSIX shell on every system.
+		if (!caution?.always && (autoApproves(g) || (!caution && await runsWithoutCard(command, g, root, [root], 'posix')))) {
 			return { behavior: 'allow', updatedInput };
 		}
 		const answer = await ask(ctx.approver, {
 			kind: 'command',
 			signature: `${commandSignature(command)}@${root}`,
 			title: 'Run a command?',
-			detail: `In ${root} (timeout ${Math.round(Math.min(requested, g.commandTimeoutMs) / 1000)}s).`,
+			detail: `${caution ? `Take care: ${caution.text.charAt(0).toLowerCase()}${caution.text.slice(1)}\n` : ''}In ${root} (timeout ${Math.round(Math.min(requested, g.commandTimeoutMs) / 1000)}s).`,
 			preview: command,
 			previewLanguage: 'shell',
+			...(caution ? {} : { saveable: { command: command.trim(), dir: '' } }),
 		}, 'command');
 		return answer.behavior === 'allow' ? { behavior: 'allow', updatedInput } : answer;
 	}
@@ -321,10 +338,15 @@ async function decide(toolName: string, input: Record<string, unknown>, ctx: Bri
 	if (!check.ok) {
 		return deny(check.reason ?? 'Path blocked.');
 	}
+	// The name is fine; where it leads may not be (a link to `.env`, or to a folder outside the project).
+	const escape = await linkEscape({ uri: vscode.Uri.file(path.resolve(root, rel.rel)), root: rootUri, relative: rel.rel, display: rel.rel }, g);
+	if (escape) {
+		return deny(escape);
+	}
 	if (autoApprovesWrites(g)) {
 		return { behavior: 'allow' };
 	}
-	const existing = await readText(path.resolve(root, rel.rel));
+	const existing = await readBytes(path.resolve(root, rel.rel));
 	return ask(ctx.approver, {
 		kind: 'write',
 		signature: `write_file:${rel.rel}`,
@@ -333,6 +355,36 @@ async function decide(toolName: string, input: Record<string, unknown>, ctx: Bri
 		preview: previewWrite(toolName, input),
 		previewLanguage: toolName === 'Write' ? '' : 'diff',
 	}, 'change');
+}
+
+/**
+ * Puts the harness's questions to the user, one card each, and hands the answers back in the call's own
+ * input, which is where the harness looks for them.
+ */
+async function askUser(input: Record<string, unknown>, approver: ToolApprover): Promise<ToolVerdict> {
+	const questions = (Array.isArray(input.questions) ? input.questions : []) as Record<string, unknown>[];
+	const answers: Record<string, string> = {};
+	for (const entry of questions) {
+		const question = str(entry?.question).trim();
+		const offered = (Array.isArray(entry?.options) ? entry.options as Record<string, unknown>[] : [])
+			.map((option): AskOption => ({ label: str(option?.label).trim(), description: str(option?.description).trim() || undefined }))
+			.filter(option => option.label);
+		if (!question) {
+			continue;
+		}
+		const surplus = offered.slice(MAX_ASK_OPTIONS).map(option => option.label);
+		const answer = (await approver.ask({
+			question,
+			options: offered.slice(0, MAX_ASK_OPTIONS),
+			multiSelect: entry.multiSelect === true,
+			detail: surplus.length ? `Also offered, type to choose: ${surplus.join(' · ')}` : undefined,
+		})).trim();
+		if (!answer) {
+			return deny('The user dismissed the question without answering. Proceed with the most reasonable option and say which you chose.');
+		}
+		answers[str(entry.question)] = answer;
+	}
+	return Object.keys(answers).length ? { behavior: 'allow', updatedInput: { ...input, answers } } : deny('The call holds no question.');
 }
 
 /**
@@ -367,6 +419,31 @@ async function decideMcp(toolName: string, input: Record<string, unknown>, ctx: 
 	}, 'MCP tool call');
 }
 
+/**
+ * Reading private files (`.env`, keys) asks once per file and chat, as in the built-in loop. A search
+ * that shows lines is asked about when there are such files where it looks: what it prints cannot be
+ * held back afterwards.
+ */
+async function decidePrivateRead(toolName: string, input: Record<string, unknown>, rel: string, root: string, ctx: BridgeContext): Promise<ToolVerdict> {
+	if (autoApproves(ctx.guardrails) || toolName === 'Glob' || toolName === 'LS' || (toolName === 'Grep' && input.output_mode !== 'content')) {
+		return { behavior: 'allow' };
+	}
+	const { protectedPaths } = ctx.guardrails;
+	const at = path.resolve(root, rel);
+	const isFile = await fs.promises.stat(at).then(info => info.isFile(), () => undefined);
+	if (isFile === undefined) {
+		return { behavior: 'allow' }; // not there: the tool says so itself
+	}
+	const found = isFile ? [await privateRead(root, rel, protectedPaths)].filter(f => f !== undefined) : toolName === 'Grep' ? await privateFilesUnder(root, at, protectedPaths) : [];
+	for (const file of found) {
+		const answer = await ask(ctx.approver, privateReadRequest(file, isFile ? rel : file), 'read');
+		if (answer.behavior === 'deny') {
+			return isFile ? answer : deny(`${answer.message} The search would show lines of ${file}; search a narrower path, or use output_mode "files_with_matches".`);
+		}
+	}
+	return { behavior: 'allow' };
+}
+
 /** One line saying what a write will do. */
 function describeWrite(toolName: string, input: Record<string, unknown>): string {
 	if (toolName === 'Write') {
@@ -381,21 +458,26 @@ function describeWrite(toolName: string, input: Record<string, unknown>): string
 
 /** The text the approval card shows for a write: the new content, or the replaced and replacement text. */
 function previewWrite(toolName: string, input: Record<string, unknown>): string {
-	const clip = (text: string): string => (text.length > 4_000 ? `${text.slice(0, 4_000)}\n… [truncated]` : text);
+	const clip = previewText;
 	if (toolName === 'Write') {
 		return clip(str(input.content));
 	}
 	const edits = toolName === 'MultiEdit' && Array.isArray(input.edits) ? input.edits as Record<string, unknown>[] : [input];
-	return clip(edits.map(e => `- ${str(e.old_string).split('\n').join('\n- ')}\n+ ${str(e.new_string).split('\n').join('\n+ ')}`).join('\n'));
+	return edits.map(e => renderDiff(str(e.old_string), str(e.new_string)).replace(/^@@.*\n/, edits.length > 1 ? '@@ edit @@\n' : '')).join('\n');
 }
 
-/** A file's text, or undefined when it does not exist or cannot be read as text. */
-async function readText(file: string): Promise<string | undefined> {
+/** A file's contents, or undefined when it does not exist or cannot be read. */
+async function readBytes(file: string): Promise<Buffer | undefined> {
 	try {
-		return await fs.promises.readFile(file, 'utf8');
+		return await fs.promises.readFile(file);
 	} catch {
 		return undefined;
 	}
+}
+
+/** Whether text decoded from these bytes gives them back: false for UTF-16, Windows-1252 and binary files. */
+function isUtf8(bytes: Buffer): boolean {
+	return Buffer.from(bytes.toString('utf8'), 'utf8').equals(bytes);
 }
 
 /**
@@ -410,6 +492,16 @@ export function toStormcoderCall(id: string, name: string, input: Record<string,
 			args: { path: pathOf(input), edits: edits.map(e => ({ oldText: str(e.old_string), newText: str(e.new_string), replaceAll: e.replace_all === true })) },
 		});
 	}
+	if (name === 'TodoWrite') {
+		return { id, name: 'update_todos', args: input };
+	}
+	if (name === 'AskUserQuestion') {
+		const questions = Array.isArray(input.questions) ? input.questions as Record<string, unknown>[] : [];
+		return { id, name: 'ask_user', args: { ...input, question: questions.map(q => str(q?.question)).filter(Boolean).join(' · ') } };
+	}
+	if (name === 'Agent' || name === 'Task') {
+		return { id, name: 'spawn_subagent', args: { ...input, goal: str(input.description) || str(input.prompt) } };
+	}
 	return normalizeToolCall({ id, name, args: input });
 }
 
@@ -420,12 +512,21 @@ export function toStormcoderCall(id: string, name: string, input: Record<string,
  * outside what can be captured.
  */
 export class FileTracker {
-	private readonly pending = new Map<string, { abs: string; rel: string; before: string | undefined }>();
+	private readonly pending = new Map<string, { abs: string; rel: string; before: Buffer | undefined }>();
+	/** Commands under way; one may reformat a file the run wrote before. See `ToolApprover.watchStep`. */
+	private readonly steps = new Map<string, () => Promise<void>>();
 
 	constructor(private readonly root: string | undefined, private readonly approver: ToolApprover) { }
 
-	/** Captures the file's current text for a write tool call. */
+	/** Captures the file's current contents for a write tool call. */
 	async before(toolUseId: string, toolName: string, input: Record<string, unknown>): Promise<void> {
+		if (toolName === 'Bash') {
+			const done = await this.approver.watchStep?.().catch(() => undefined);
+			if (done) {
+				this.steps.set(toolUseId, done);
+			}
+			return;
+		}
 		if (!this.root || !WRITE_TOOLS.has(toolName)) {
 			return;
 		}
@@ -434,21 +535,33 @@ export class FileTracker {
 			return;
 		}
 		const abs = path.resolve(this.root, rel.rel);
-		this.pending.set(toolUseId, { abs, rel: rel.rel, before: await readText(abs) });
+		this.pending.set(toolUseId, { abs, rel: rel.rel, before: await readBytes(abs) });
 	}
 
 	/** Records the write once the tool has run. A failed call that changed nothing records nothing. */
 	async after(toolUseId: string): Promise<void> {
+		const step = this.steps.get(toolUseId);
+		if (step) {
+			this.steps.delete(toolUseId);
+			await step().catch(() => undefined);
+			return;
+		}
 		const entry = this.pending.get(toolUseId);
 		this.pending.delete(toolUseId);
 		if (!entry) {
 			return;
 		}
-		const after = await readText(entry.abs);
-		if (after === undefined || after === entry.before) {
+		const after = await readBytes(entry.abs);
+		if (after === undefined || (entry.before && after.equals(entry.before))) {
 			return;
 		}
-		const write: FileWrite = { uri: vscode.Uri.file(entry.abs), path: entry.rel, before: entry.before, after };
+		const { before } = entry;
+		const write: FileWrite = {
+			uri: vscode.Uri.file(entry.abs), path: entry.rel, before: before?.toString('utf8'), after: after.toString('utf8'),
+			// The harness edits files in any encoding. Where text would lose something, Undo works from the bytes.
+			...(before && !isUtf8(before) ? { beforeBytes: before } : {}),
+			...(!isUtf8(after) ? { afterBytes: after } : {}),
+		};
 		this.approver.recordWrite?.(write);
 	}
 

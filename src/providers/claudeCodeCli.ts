@@ -5,6 +5,8 @@
 
 import { spawn } from 'child_process';
 import * as vscode from 'vscode';
+import { withoutThinkingScaffold } from '../persona/prompts';
+import { missingBehindShell } from './cliLookup';
 import { ChatMessage, ChatProvider, ChatRequest, ModelEntry, ProviderInfo, StreamChatResult } from './types';
 
 /** Binary name resolved from PATH when `stormcoder.claude-code-cli.cliPath` is unset. */
@@ -12,6 +14,9 @@ const DEFAULT_BINARY = 'claude';
 
 /** Grace period after SIGTERM before an aborted child is force-killed with SIGKILL. */
 const KILL_GRACE_MS = 3000;
+
+/** Longest the CLI may say nothing. Print mode answers in one piece at the end, so this bounds the whole answer. */
+const QUIET_MS = 15 * 60_000;
 
 /** How much of the CLI's stdout an error message may quote. */
 const STDOUT_TAIL_CHARS = 500;
@@ -79,6 +84,9 @@ export class ClaudeCodeCliProvider implements ChatProvider {
 		visionModelPatterns: ['^\\x00$'],
 	};
 
+	/** @param quietMs How long the CLI may say nothing before it is stopped (tests shorten it). */
+	constructor(private readonly quietMs = QUIET_MS) { }
+
 	async streamChat(request: ChatRequest): Promise<StreamChatResult> {
 		if (request.signal.aborted) {
 			throw new DOMException('Aborted', 'AbortError');
@@ -117,15 +125,18 @@ export class ClaudeCodeCliProvider implements ChatProvider {
 			}
 
 			let aborted = false;
+			let wentQuiet = false;
 			let settled = false;
 			let killTimer: ReturnType<typeof setTimeout> | undefined;
 			let stderr = '';
 			// The CLI reports some failures on stdout, not stderr — an expired sign-in prints
 			// "Failed to authenticate: …" there and exits 1 — so the error keeps its tail too.
 			let stdoutTail = '';
+			let stdoutChars = 0;
 
 			const cleanup = (): void => {
 				request.signal.removeEventListener('abort', onAbort);
+				clearTimeout(quietTimer);
 				if (killTimer) {
 					clearTimeout(killTimer);
 				}
@@ -152,6 +163,16 @@ export class ClaudeCodeCliProvider implements ChatProvider {
 				killTimer = setTimeout(() => child.kill('SIGKILL'), KILL_GRACE_MS);
 			};
 			request.signal.addEventListener('abort', onAbort, { once: true });
+			// A CLI waiting for something nobody sees would keep the chat busy until Stop.
+			const listen = (): ReturnType<typeof setTimeout> => {
+				const timer = setTimeout(() => {
+					wentQuiet = true;
+					onAbort();
+				}, this.quietMs);
+				timer.unref();
+				return timer;
+			};
+			let quietTimer = listen();
 			// A CLI that exits before reading all of stdin (a bad flag, say) would otherwise raise
 			// EPIPE here; its exit code and stderr already say what went wrong.
 			child.stdin?.on('error', () => { /* reported through 'close' */ });
@@ -163,6 +184,9 @@ export class ClaudeCodeCliProvider implements ChatProvider {
 			child.stdout?.setEncoding('utf8');
 			child.stdout?.on('data', (chunk: string) => {
 				stdoutTail = (stdoutTail + chunk).slice(-STDOUT_TAIL_CHARS);
+				stdoutChars += chunk.length;
+				clearTimeout(quietTimer);
+				quietTimer = listen();
 				request.onToken(chunk);
 			});
 			child.stderr?.setEncoding('utf8');
@@ -177,8 +201,17 @@ export class ClaudeCodeCliProvider implements ChatProvider {
 				});
 			});
 
-			child.on('close', code => {
+			child.on('close', async code => {
+				const missing = viaShell && !aborted && await missingBehindShell(binary, code, stdoutTail.length > 0);
 				settle(() => {
+					if (missing) {
+						reject(new Error(installHint(binary)));
+						return;
+					}
+					if (wentQuiet && !request.signal.aborted) {
+						reject(new Error(`Claude Code CLI was stopped after ${Math.round(this.quietMs / 60_000)} minutes without an answer.`));
+						return;
+					}
 					if (aborted) {
 						reject(new DOMException('Aborted', 'AbortError'));
 						return;
@@ -189,7 +222,10 @@ export class ClaudeCodeCliProvider implements ChatProvider {
 					}
 					// Measured live: with only stderr read, an expired sign-in surfaced as a bare
 					// "exited with code 1", its actual reason sitting unread on stdout.
-					const detail = (stderr.trim() || stdoutTail.trim()).slice(0, 500);
+					// And stderr alone can be the wrong half: warnings about the user's own setup go there,
+					// while the reason is on stdout. Only a long stdout is an answer rather than a reason.
+					const said = stdoutChars > STDOUT_TAIL_CHARS ? '' : stdoutTail.trim();
+					const detail = (said || stderr.trim() || stdoutTail.trim()).slice(0, 500);
 					const hint = AUTH_FAILURE.test(detail) ? ' Run `claude` in a terminal and sign in again (`/login`), then retry.' : '';
 					reject(new Error(`Claude Code CLI exited with code ${code}${detail ? `: ${detail.replace(/[.\s]+$/, '')}.` : '.'}${hint}`));
 				});
@@ -213,10 +249,11 @@ function installHint(binary: string, detail?: string): string {
  * Flattens a conversation into one prompt string for the CLI's single-shot print mode: system
  * message(s) first as plain context, then the remaining turns labelled by role in a delimited,
  * readable transcript — there is no `messages` array on this wire, so this is the only way to
- * give the CLI prior turns at all (see the class doc).
+ * give the CLI prior turns at all (see the class doc). Without the request to think in tags, which
+ * Claude refuses here ({@link withoutThinkingScaffold}).
  */
 export function buildPrompt(messages: ChatMessage[]): string {
-	const system = messages.filter(m => m.role === 'system' && m.content.trim()).map(m => m.content.trim());
+	const system = messages.filter(m => m.role === 'system' && m.content.trim()).map(m => withoutThinkingScaffold(m.content).trim());
 	const turns = messages.filter(m => m.role !== 'system' && m.content.trim());
 	const parts: string[] = [];
 	if (system.length) {

@@ -1,24 +1,24 @@
 {
 	"defaults": {
 		"stormcoder.defaultProvider": "nvidia",
-		"stormcoder.openai.model": "gpt-4o-mini",
+		"stormcoder.openai.model": "gpt-6.2-sol",
 		"stormcoder.openai.baseUrl": "https://api.openai.com/v1",
 		"stormcoder.openai.authUrl": "",
-		"stormcoder.anthropic.model": "claude-sonnet-5",
+		"stormcoder.anthropic.model": "claude-sonnet-5-6",
 		"stormcoder.anthropic.baseUrl": "https://api.anthropic.com/v1",
 		"stormcoder.anthropic.authUrl": "",
 		"stormcoder.anthropic.thinking": "auto",
 		"stormcoder.nvidia.model": "meta/llama-3.3-70b-instruct",
 		"stormcoder.nvidia.baseUrl": "https://integrate.api.nvidia.com/v1",
 		"stormcoder.nvidia.authUrl": "",
-		"stormcoder.gemini.model": "gemini-2.5-flash",
+		"stormcoder.gemini.model": "gemini-3.8-flash",
 		"stormcoder.gemini.baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
 		"stormcoder.gemini.authUrl": "",
 		"stormcoder.antigravity.model": "gemini-2.5-flash",
-		"stormcoder.openrouter.model": "deepseek/deepseek-chat-v3-0324:free",
+		"stormcoder.openrouter.model": "openai/gpt-oss-120b:free",
 		"stormcoder.openrouter.baseUrl": "https://openrouter.ai/api/v1",
 		"stormcoder.openrouter.authUrl": "",
-		"stormcoder.groq.model": "llama-3.3-70b-versatile",
+		"stormcoder.groq.model": "openai/gpt-oss-120b",
 		"stormcoder.groq.baseUrl": "https://api.groq.com/openai/v1",
 		"stormcoder.groq.authUrl": "",
 		"stormcoder.mistral.model": "mistral-medium-latest",
@@ -28,13 +28,13 @@
 		"stormcoder.cloudflare.model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
 		"stormcoder.cloudflare.baseUrl": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
 		"stormcoder.cloudflare.authUrl": "",
-		"stormcoder.kimi.model": "kimi-k2.5",
+		"stormcoder.kimi.model": "kimi-k3.2-flash",
 		"stormcoder.kimi.baseUrl": "https://api.moonshot.ai/v1",
 		"stormcoder.kimi.authUrl": "",
 		"stormcoder.qwen.model": "qwen-plus",
 		"stormcoder.qwen.baseUrl": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
 		"stormcoder.qwen.authUrl": "",
-		"stormcoder.zai.model": "glm-4.6-flash",
+		"stormcoder.zai.model": "glm-4.7-flash",
 		"stormcoder.zai.baseUrl": "https://api.z.ai/api/paas/v4",
 		"stormcoder.zai.authUrl": "",
 		"stormcoder.opencode_zen.model": "laguna-s-2.1-free",
@@ -57,7 +57,6 @@
 		"stormcoder.custom.authUrl": "",
 		"stormcoder.agent.maxSteps": 100,
 		"stormcoder.agent.maxContextTokens": 0,
-		"stormcoder.ask.autoContext": "active",
 		"stormcoder.stream.idleTimeoutMs": 120000,
 		"stormcoder.agent.commandTimeoutMs": 300000,
 		"stormcoder.agent.shell": "",
@@ -66,6 +65,7 @@
 		"stormcoder.agent.maxAgentMessages": 3,
 		"stormcoder.agent.parallelResearch": true,
 		"stormcoder.agent.parallelReads": true,
+		"stormcoder.agent.keepAwake": "whileRunning",
 		"stormcoder.agent.maxRunMinutes": 30,
 		"stormcoder.agent.traceTiming": false,
 		"stormcoder.remote.traceSessions": false,
@@ -127,6 +127,7 @@
 		"stormcoder.guardrails.allowedCommands": [],
 		"stormcoder.agent.sandbox": "off",
 		"stormcoder.agent.sandboxWritablePaths": [],
+		"stormcoder.agent.passProviderKeys": false,
 		"stormcoder.agent.undoCommands": true,
 		"stormcoder.hooks": [],
 		"stormcoder.guardrails.protectedPaths": [
@@ -453,15 +454,6 @@
 			"minimum": 0,
 			"maximum": 10000000
 		},
-		"stormcoder.ask.autoContext": {
-			"type": "string",
-			"enum": [
-				"active",
-				"tabs",
-				"off"
-			],
-			"description": "%config.ask.autoContext%"
-		},
 		"stormcoder.stream.idleTimeoutMs": {
 			"type": "number",
 			"description": "%config.stream.idleTimeoutMs%",
@@ -504,10 +496,22 @@
 			"type": "boolean",
 			"description": "%config.agent.parallelReads%"
 		},
+		"stormcoder.agent.keepAwake": {
+			"type": "string",
+			"enum": [
+				"whileRunning",
+				"off"
+			],
+			"enumDescriptions": [
+				"%config.agent.keepAwake.whileRunning%",
+				"%config.agent.keepAwake.off%"
+			],
+			"description": "%config.agent.keepAwake%"
+		},
 		"stormcoder.agent.maxRunMinutes": {
 			"type": "number",
 			"description": "%config.agent.maxRunMinutes%",
-			"minimum": 1,
+			"minimum": 0,
 			"maximum": 1440
 		},
 		"stormcoder.agent.traceTiming": {
@@ -637,6 +641,10 @@
 		"stormcoder.agent.sandboxWritablePaths": {
 			"type": "array",
 			"description": "%config.agent.sandboxWritablePaths%"
+		},
+		"stormcoder.agent.passProviderKeys": {
+			"type": "boolean",
+			"description": "%config.agent.passProviderKeys%"
 		},
 		"stormcoder.agent.undoCommands": {
 			"type": "boolean",

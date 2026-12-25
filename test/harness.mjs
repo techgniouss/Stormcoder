@@ -8,7 +8,7 @@ import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '..');
 
-/** Starts a mock model. `reply(request)` returns text, or `{ tool: { name, args } }` for a tool call. */
+/** Starts a mock model. `reply(request)` returns text, or `{ reasoning?, text?, tool?: { name, args } }`. */
 export async function startMock(reply, { chunkDelay = 0 } = {}) {
 	const seen = [];
 	/** Every GET's path, so a test can assert that something did not phone home. */
@@ -35,6 +35,11 @@ export async function startMock(reply, { chunkDelay = 0 } = {}) {
 			seen.push(json);
 			const out = await reply(json);
 			const send = (delta, finish) => res.write(`data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason: finish ?? null }] })}\n\n`);
+			// `{ status: 400, error: '…' }` is a provider that refuses the request.
+			if (out && out.status) {
+				res.writeHead(out.status, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: out.error || 'refused' } }));
+				return;
+			}
 			res.writeHead(200, { 'content-type': 'text/event-stream' });
 			if (typeof out === 'string') {
 				// Streamed in small pieces so the UI's incremental rendering is exercised.
@@ -44,7 +49,9 @@ export async function startMock(reply, { chunkDelay = 0 } = {}) {
 				}
 				send({}, 'stop');
 			} else {
+				if (out.reasoning) { send({ role: 'assistant', reasoning_content: out.reasoning }); }
 				if (out.text) { send({ role: 'assistant', content: out.text }); }
+				if (!out.tool) { send({}, 'stop'); res.end('data: [DONE]\n\n'); return; }
 				send({ tool_calls: [{ index: 0, id: 'call_' + seen.length, type: 'function', function: { name: out.tool.name, arguments: JSON.stringify(out.tool.args) } }] });
 				send({}, 'tool_calls');
 			}
@@ -96,5 +103,12 @@ export async function startHost({ mockPort, settings = {}, files = {}, env = {} 
 		fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), ...patch }));
 		return launch();
 	};
-	return { url, project, data, restart, log: () => log, stop: () => { host.kill(); fs.rmSync(work, { recursive: true, force: true }); } };
+	/** Stops the app. It saves its chats on the way out, so the folder is cleared once it is gone, not under it. */
+	const stop = () => new Promise(done => {
+		const clear = () => { try { fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* a temp folder left behind fails no test */ } done(); };
+		if (host.exitCode !== null || host.signalCode !== null) { clear(); return; }
+		host.once('exit', clear);
+		host.kill();
+	});
+	return { url, project, data, restart, log: () => log, stop };
 }

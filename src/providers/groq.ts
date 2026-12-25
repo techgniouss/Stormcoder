@@ -3,8 +3,9 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { groqEfforts } from './effort';
 import { OpenAICompatibleProvider } from './openaiCompatible';
-import { ModelEntry, ProviderInfo } from './types';
+import { ModelEntry, ProviderInfo, ReasoningEffort } from './types';
 
 /**
  * Groq's `/models` catalog mixes chat LLMs with speech (Whisper, Orpheus/PlayAI TTS) and
@@ -27,7 +28,7 @@ const NON_CHAT_MODEL = /(whisper|-tts|tts-|orpheus|playai|guard|embed)/i;
  * fit here; use a bigger-context provider for long agentic runs.
  *
  * That ceiling is also *per request*, and it is unrelated to the model's context window —
- * `qwen/qwen3.6-27b` has a 128k window and an 8k TPM allowance, and a single request over
+ * `qwen/qwen3.8-27b` has a 128k window and an 8k TPM allowance, and a single request over
  * the allowance is refused outright with HTTP 413 ("Request too large … Limit 8000"), not
  * queued. The reservation counts too: the default 8192 `max_tokens` alone exceeds an 8k
  * allowance, so no amount of trimming the conversation can rescue it. Neither number is
@@ -36,33 +37,26 @@ const NON_CHAT_MODEL = /(whisper|-tts|tts-|orpheus|playai|guard|embed)/i;
  * `agentRunner.adoptRequestCeiling`. One request per run pays for the lesson.
  */
 export class GroqProvider extends OpenAICompatibleProvider {
-	/** This API ends a streamed reply with its token counts when asked. */
-	protected override streamsUsage(): boolean {
-		return true;
-	}
-
 	readonly info: ProviderInfo = {
 		id: 'groq',
 		label: 'Groq (free tier)',
 		suggestedModels: [
-			'llama-3.3-70b-versatile',
+			// console.groq.com/docs/models, without what its deprecations page lists as shut down.
 			'openai/gpt-oss-120b',
 			'openai/gpt-oss-20b',
-			'llama-3.1-8b-instant',
-			'qwen/qwen3.6-27b',
+			'qwen/qwen3.8-27b',
 			'minimaxai/minimax-m2.7',
-			'groq/compound',
 		],
 		apiKeyUrl: 'https://console.groq.com/keys',
 		requiresApiKey: true,
 		supportsTools: true,
 		// Groq's tool support is model-specific; allowlist the known function-calling families.
 		toolModelPatterns: [
-			'llama-3\\.[13]', 'llama-4', 'gpt-oss', 'qwen', 'minimax', 'compound', 'kimi', 'deepseek',
+			'llama-3\\.[13]', 'llama-4', 'gpt-oss', 'qwen', 'minimax', 'compound', 'kimi', 'deepseek', 'muse-spark',
 		],
-		// Only the Llama 4 multimodal checkpoints accept images; everything else is text-only
-		// and answers an image attachment with an unhelpful 400.
-		visionModelPatterns: ['scout', 'maverick', 'vision'],
+		// console.groq.com/docs/vision; everything else is text-only and answers an image
+		// attachment with an unhelpful 400.
+		visionModelPatterns: ['qwen3\\.(?:[89]|\\d\\d)', 'muse-spark', 'scout', 'maverick', 'vision'],
 		// Groq caches a repeated prefix automatically, with no code changes and no opt-in.
 		// It matters more here than anywhere else: cached tokens are billed at half price AND
 		// do not count against the rate limits, which is exactly what the free tier's low
@@ -70,6 +64,10 @@ export class GroqProvider extends OpenAICompatibleProvider {
 		// compacting early — compaction rewrites the middle and so throws the cache away.
 		cachesPrompts: true,
 	};
+
+	override effortLevels(model: string): ReasoningEffort[] {
+		return [...groqEfforts(model)];
+	}
 
 	override async listModels(apiKey: string, baseUrl: string, signal: AbortSignal): Promise<ModelEntry[]> {
 		const entries = await super.listModels(apiKey, baseUrl, signal);

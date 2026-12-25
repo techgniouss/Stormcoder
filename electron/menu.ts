@@ -29,7 +29,9 @@ export function buildMenu(a: MenuActions): Menu {
 		{
 			label: 'File',
 			submenu: [
-				{ label: 'New Chat', accelerator: 'CmdOrCtrl+N', click: () => a.command('stormcoder.newChat') },
+				{ label: 'New Chat', accelerator: 'CmdOrCtrl+N', click: () => a.navigate('newChat') },
+				// The app has chat tabs, so this closes one of them, never the window with everything in it.
+				{ label: 'Close Chat', accelerator: 'CmdOrCtrl+W', click: () => a.navigate('closeChat') },
 				{ type: 'separator' },
 				{ label: 'Open Project Folder…', accelerator: 'CmdOrCtrl+O', click: a.openFolder },
 				{
@@ -41,7 +43,7 @@ export function buildMenu(a: MenuActions): Menu {
 				{ type: 'separator' },
 				{ label: 'Settings', accelerator: 'CmdOrCtrl+,', click: () => a.navigate('settings') },
 				{ type: 'separator' },
-				isMac ? { role: 'close' } : { role: 'quit' },
+				isMac ? { role: 'close', label: 'Close Window', accelerator: 'Shift+Cmd+W' } : { role: 'quit' },
 			],
 		},
 		{ role: 'editMenu' },
@@ -54,14 +56,30 @@ export function buildMenu(a: MenuActions): Menu {
 				{ label: 'History', accelerator: 'CmdOrCtrl+2', click: () => a.navigate('history') },
 				{ label: 'Skills', accelerator: 'CmdOrCtrl+3', click: () => a.navigate('skills') },
 				{ label: 'MCP Servers', accelerator: 'CmdOrCtrl+4', click: () => a.navigate('mcp') },
+				{ label: 'Changes', accelerator: 'CmdOrCtrl+5', click: () => a.navigate('changes') },
 				{ type: 'separator' },
-				{ role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
+				{ label: 'Next Chat', accelerator: 'Ctrl+Tab', click: () => a.navigate('nextChat') },
+				{ label: 'Previous Chat', accelerator: 'Ctrl+Shift+Tab', click: () => a.navigate('prevChat') },
+				{ type: 'separator' },
+				// Through the app's own commands, so the header strip of the window follows the zoom.
+				{ label: 'Actual Size', accelerator: 'CmdOrCtrl+0', click: () => a.command('app.zoomReset') },
+				{ label: 'Zoom In', accelerator: 'CmdOrCtrl+Plus', click: () => a.command('app.zoomIn') },
+				{ label: 'Zoom In', accelerator: 'CmdOrCtrl+=', visible: false, click: () => a.command('app.zoomIn') },
+				{ label: 'Zoom Out', accelerator: 'CmdOrCtrl+-', click: () => a.command('app.zoomOut') },
 				{ type: 'separator' },
 				{ role: 'togglefullscreen' },
 				{ role: 'toggleDevTools' },
 			],
 		},
-		{ role: 'windowMenu' },
+		// Written out instead of `role: 'windowMenu'`: on Windows and Linux that role adds a Close item bound
+		// to Ctrl+W, which quit the app (and every running chat) when a tab was meant.
+		{
+			label: 'Window',
+			submenu: [
+				{ role: 'minimize' }, { role: 'zoom' },
+				...(isMac ? [{ type: 'separator' }, { role: 'front' }] as MenuItemConstructorOptions[] : []),
+			],
+		},
 		{
 			role: 'help',
 			submenu: [

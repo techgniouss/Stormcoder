@@ -24,5 +24,5 @@
 	//   VAPID_PUBLIC    - Web Push VAPID public key, base64url (push.ts)
 	//   VAPID_PRIVATE   - Web Push VAPID private key, JWK (push.ts)
 	//   VAPID_SUBJECT   - Web Push VAPID JWT `sub` claim, e.g. "mailto:you@example.com"
-	//   RELAY_SIGNUP_KEY (optional) - shared key gating who may claim a pairing code
+	//   RELAY_SIGNUP_KEY - leave unset: the phone app does not send it, so with it set no phone can pair
 }

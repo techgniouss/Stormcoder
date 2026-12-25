@@ -11,6 +11,7 @@ import { RoleRouter } from './auto/router';
 import { ChatViewProvider, InlineKind } from './chatViewProvider';
 import { engineSelectedAtStart, readEngineSetting } from './engine/engineHost';
 import { cancelDraftCommitMessage, draftCommitMessage, generateCommitMessage } from './git/commitMessage';
+import { splitCommandLine } from './mcp/client';
 import { McpManager, isMissingFile, promptingConsent, rememberProjectConsent } from './mcp/manager';
 import { loadEnvFile } from './oauth';
 import { ProviderRegistry } from './providers/registry';
@@ -106,6 +107,8 @@ export function activate(context: vscode.ExtensionContext): void {
 		vscode.commands.registerCommand('stormcoder.pageHtml', (id: unknown) => viewProvider.pageHtml(id)),
 		// Internal: the folder the Changes view should show (the active chat's worktree, if any).
 		vscode.commands.registerCommand('stormcoder.activeFolder', () => viewProvider.activeWorktreeFolder()),
+		// Internal: how many chats have a run going, so the host can ask before it ends them.
+		vscode.commands.registerCommand('stormcoder.runningChats', () => viewProvider.runningChats()),
 		vscode.commands.registerCommand('stormcoder.openSettings', () => viewProvider.openSettingsWindow()),
 		vscode.commands.registerCommand('stormcoder.selectProvider', () => selectProvider(registry, viewProvider)),
 		vscode.commands.registerCommand('stormcoder.engine.choose', () => chooseEngine(viewProvider).catch(reportEngineCommandFailure)),
@@ -122,7 +125,7 @@ export function activate(context: vscode.ExtensionContext): void {
 				return;
 			}
 			mcp.reconnect();
-			await mcp.ensureStarted();
+			await mcp.prepare({ waitMs: 10_000 });
 			vscode.window.showInformationMessage(`MCP: ${mcp.getStatus().join('  ·  ')}`);
 		}),
 		vscode.commands.registerCommand('stormcoder.mcpStatus', async () => {
@@ -130,7 +133,7 @@ export function activate(context: vscode.ExtensionContext): void {
 				vscode.window.showInformationMessage(await engineMcpSummary(mcp));
 				return;
 			}
-			await mcp.ensureStarted();
+			await mcp.prepare({ waitMs: 10_000 });
 			vscode.window.showInformationMessage(`MCP: ${mcp.getStatus().join('  ·  ')}`);
 		}),
 		vscode.commands.registerCommand('stormcoder.selectSkill', () => selectSkill(viewProvider, context.extensionUri)),
@@ -138,7 +141,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		vscode.commands.registerCommand('stormcoder.mcpAdd', () => mcpAdd(mcp, context.workspaceState, viewProvider.engineActive)),
 		vscode.commands.registerCommand('stormcoder.mcpOpenConfig', () => mcpOpenConfig()),
 		vscode.commands.registerCommand('stormcoder.remoteEnable', (options?: { quiet?: boolean }) => remoteEnable(remoteService, options?.quiet === true)),
-		vscode.commands.registerCommand('stormcoder.remoteInstallCloudflared', () => remoteInstallCloudflared(context)),
+		vscode.commands.registerCommand('stormcoder.remoteInstallCloudflared', () => remoteInstallCloudflared(context, remoteService)),
 		vscode.commands.registerCommand('stormcoder.remoteSetTunnel', () => remoteSetTunnel(context)),
 		vscode.commands.registerCommand('stormcoder.remoteStatus', () => remoteStatus(remoteService)),
 		vscode.commands.registerCommand('stormcoder.remoteDeployRelay', () => remoteDeployRelay(context, registry)),
@@ -532,14 +535,17 @@ async function mcpAdd(mcp: McpManager, workspaceState: vscode.Memento, engineAct
 	} else {
 		const commandLine = await vscode.window.showInputBox({
 			title: 'MCP server (2/2): launch command',
-			prompt: 'The stdio command to start the server (arguments separated by spaces)',
+			prompt: 'The stdio command to start the server (arguments separated by spaces; put quotes around one that contains spaces)',
 			placeHolder: 'e.g. npx -y @modelcontextprotocol/server-github',
 			ignoreFocusOut: true,
 		});
 		if (!commandLine?.trim()) {
 			return;
 		}
-		const [command, ...args] = commandLine.trim().split(/\s+/);
+		const [command, ...args] = splitCommandLine(commandLine);
+		if (!command) {
+			return;
+		}
 		entry = { command, ...(args.length ? { args } : {}) };
 	}
 
@@ -592,7 +598,7 @@ async function mcpAdd(mcp: McpManager, workspaceState: vscode.Memento, engineAct
 		return;
 	}
 	mcp.reconnect();
-	await mcp.ensureStarted();
+	await mcp.prepare({ waitMs: 10_000 });
 	vscode.window.showInformationMessage(`MCP: ${mcp.getStatus().join('  ·  ')}`);
 }
 
@@ -655,7 +661,7 @@ async function remoteEnable(remoteService: RemoteService, quiet = false): Promis
 	}
 	await vscode.workspace.getConfiguration('stormcoder').update('remote.enabled', true, vscode.ConfigurationTarget.Global);
 	vscode.window.showInformationMessage(
-		'Stormcoder remote control is enabled. Open ⚙ Providers & settings → Remote control to pair a device.');
+		'Stormcoder remote control is enabled. Open Settings, Remote control to pair a device.');
 }
 
 /**
@@ -663,9 +669,11 @@ async function remoteEnable(remoteService: RemoteService, quiet = false): Promis
  * extension's storage (or reports the one already on the machine) — the manual path to what
  * local hosting otherwise does on its own the first time remote is turned on.
  */
-async function remoteInstallCloudflared(context: vscode.ExtensionContext): Promise<void> {
+async function remoteInstallCloudflared(context: vscode.ExtensionContext, remoteService: RemoteService): Promise<void> {
 	const binary = await ensureCloudflared(context, false);
 	if (binary) {
+		// Remote may be on and waiting for exactly this.
+		remoteService.retryTunnel();
 		vscode.window.showInformationMessage(`Cloudflare Tunnel is ready: ${binary}`);
 	}
 }
@@ -791,7 +799,7 @@ async function remoteDeployRelay(context: vscode.ExtensionContext, registry: Pro
 			: !cloudflareToken ? 'API token' : 'Account ID';
 		const action = await vscode.window.showWarningMessage(
 			`Deploying your own relay needs a Cloudflare ${missing} first — add ${missing === 'API token and Account ID' ? 'both' : 'it'} `
-			+ 'under ⚙ Providers & settings → Providers → Cloudflare, then retry this command.',
+			+ 'under Settings, Providers, Cloudflare, then retry this command.',
 			'Open Settings');
 		if (action) {
 			await vscode.commands.executeCommand('stormcoder.openSettings');
@@ -832,7 +840,7 @@ async function remoteDeployRelay(context: vscode.ExtensionContext, registry: Pro
 		}
 		channel.appendLine(`\n[FAILED at step: ${result.step ?? 'unknown'}]`);
 		const stepHint = result.step === 'install' ? 'npm install failed — check your network connection and retry.'
-			: result.step === 'secret' ? 'Check that the Cloudflare API token under ⚙ Providers & settings → Providers → Cloudflare has "Edit Cloudflare Workers" permission, then retry.'
+			: result.step === 'secret' ? 'Check that the Cloudflare API token under Settings, Providers, Cloudflare has "Edit Cloudflare Workers" permission, then retry.'
 			: 'wrangler deploy failed, or its output did not contain a *.workers.dev URL — see the output for the real reason.';
 		const action = await vscode.window.showErrorMessage(`Relay deploy failed. ${stepHint}`, 'Show Output');
 		if (action) {
@@ -854,7 +862,6 @@ async function remoteDeployRelay(context: vscode.ExtensionContext, registry: Pro
 
 	await vscode.workspace.getConfiguration('stormcoder').update('remote.relayUrl', result.url, vscode.ConfigurationTarget.Global);
 	channel.appendLine(`\nRelay deployed: ${result.url}`);
-	channel.appendLine('Note: push notifications need VAPID_PUBLIC/VAPID_PRIVATE/VAPID_SUBJECT secrets set separately (see openvs-relay/wrangler.jsonc) — remote control itself works without them.');
 
 	const choice = await vscode.window.showInformationMessage(
 		`Stormcoder relay deployed at ${result.url}. Enable remote control now?`, 'Enable Remote Control');

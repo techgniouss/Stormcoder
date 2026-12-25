@@ -382,7 +382,7 @@
         },
         "stormcoder.openai.model": {
           "type": "string",
-          "default": "gpt-4o-mini",
+          "default": "gpt-6.2-sol",
           "description": "%config.openai.model%"
         },
         "stormcoder.openai.baseUrl": {
@@ -397,7 +397,7 @@
         },
         "stormcoder.anthropic.model": {
           "type": "string",
-          "default": "claude-sonnet-5",
+          "default": "claude-sonnet-5-6",
           "description": "%config.anthropic.model%"
         },
         "stormcoder.anthropic.baseUrl": {
@@ -440,7 +440,7 @@
         },
         "stormcoder.gemini.model": {
           "type": "string",
-          "default": "gemini-2.5-flash",
+          "default": "gemini-3.8-flash",
           "description": "%config.gemini.model%"
         },
         "stormcoder.gemini.baseUrl": {
@@ -460,7 +460,7 @@
         },
         "stormcoder.openrouter.model": {
           "type": "string",
-          "default": "deepseek/deepseek-chat-v3-0324:free",
+          "default": "openai/gpt-oss-120b:free",
           "description": "%config.openrouter.model%"
         },
         "stormcoder.openrouter.baseUrl": {
@@ -475,7 +475,7 @@
         },
         "stormcoder.groq.model": {
           "type": "string",
-          "default": "llama-3.3-70b-versatile",
+          "default": "openai/gpt-oss-120b",
           "description": "%config.groq.model%"
         },
         "stormcoder.groq.baseUrl": {
@@ -525,7 +525,7 @@
         },
         "stormcoder.kimi.model": {
           "type": "string",
-          "default": "kimi-k2.5",
+          "default": "kimi-k3.2-flash",
           "description": "%config.kimi.model%"
         },
         "stormcoder.kimi.baseUrl": {
@@ -555,7 +555,7 @@
         },
         "stormcoder.zai.model": {
           "type": "string",
-          "default": "glm-4.6-flash",
+          "default": "glm-4.7-flash",
           "description": "%config.zai.model%"
         },
         "stormcoder.zai.baseUrl": {
@@ -672,16 +672,6 @@
           "maximum": 10000000,
           "description": "%config.agent.maxContextTokens%"
         },
-        "stormcoder.ask.autoContext": {
-          "type": "string",
-          "enum": [
-            "active",
-            "tabs",
-            "off"
-          ],
-          "default": "active",
-          "description": "%config.ask.autoContext%"
-        },
         "stormcoder.stream.idleTimeoutMs": {
           "type": "number",
           "default": 120000,
@@ -732,10 +722,23 @@
           "default": true,
           "description": "%config.agent.parallelReads%"
         },
+        "stormcoder.agent.keepAwake": {
+          "type": "string",
+          "default": "whileRunning",
+          "enum": [
+            "whileRunning",
+            "off"
+          ],
+          "enumDescriptions": [
+            "%config.agent.keepAwake.whileRunning%",
+            "%config.agent.keepAwake.off%"
+          ],
+          "description": "%config.agent.keepAwake%"
+        },
         "stormcoder.agent.maxRunMinutes": {
           "type": "number",
           "default": 30,
-          "minimum": 1,
+          "minimum": 0,
           "maximum": 1440,
           "description": "%config.agent.maxRunMinutes%"
         },
@@ -931,6 +934,11 @@
           "default": [],
           "description": "%config.agent.sandboxWritablePaths%"
         },
+        "stormcoder.agent.passProviderKeys": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.agent.passProviderKeys%"
+        },
         "stormcoder.agent.undoCommands": {
           "type": "boolean",
           "default": true,
@@ -1003,6 +1011,11 @@
                   "type": "string"
                 },
                 "markdownDescription": "Extra request headers for a remote server, e.g. `{\"Authorization\": \"Bearer ${env:MY_TOKEN}\"}`. `${env:NAME}` is replaced with that environment variable, so a token need not be written into settings."
+              },
+              "timeout": {
+                "type": "number",
+                "minimum": 1000,
+                "description": "How long one tool call may take without reporting progress, in milliseconds (default 120000). A server that is slow to start gets this long, too."
               },
               "disabled": {
                 "type": "boolean"

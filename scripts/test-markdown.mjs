@@ -140,4 +140,71 @@ assert.equal((render('- a\n\ntext\n\n- b').match(/<ul/g) || []).length, 2, 'pros
 	assert.ok(!render('[docs](https://evil.example.com)').includes('(evil'), 'plain words add nothing');
 }
 
+// Emphasis nests, `__init__` keeps its underscores, and an escaped star is a star, except in a
+// Windows glob where the backslash is the point.
+assert.equal(render('**bold with *italic* inside**'), '<strong>bold with <em>italic</em> inside</strong><br />');
+assert.equal(render('***both***'), '<strong><em>both</em></strong><br />');
+assert.equal(render('2 ** a and 3 ** b'), '2 ** a and 3 ** b<br />');
+assert.equal(render('call __init__ first, __then this__'), 'call __init__ first, <strong>then this</strong><br />');
+assert.equal(render('a \\*b\\* c'), 'a *b* c<br />');
+assert.equal(render('src\\*.ts and C:\\Users\\_x'), 'src\\*.ts and C:\\Users\\_x<br />');
+
+// A line break inside a table cell, but not one shown as code.
+assert.match(render('| a |\n|---|\n| x<br>y `<br>` |'), /<td>x<br \/>y <code>&lt;br&gt;<\/code><\/td>/);
+
+// Lists and code inside a quote.
+assert.equal(render('> - one\n> - two\n>\n> ```js\n> x\n> ```\nafter'),
+	'<blockquote><ul><li>one</li><li>two</li></ul><pre><code class="language-js" data-language="js">x</code></pre></blockquote>after<br />');
+
+// File links: a hint for the chat, never an href, and nothing for addresses or versions.
+assert.equal(render('[client.ts](src/client.ts:42)'), '<span class="file-ref" data-path="src/client.ts" data-line="42">client.ts</span><br />');
+assert.ok(!render('[x](src/"onclick=1.ts)').includes('"onclick'), 'a path cannot break out of its attribute');
+{
+	const target = text => JSON.parse(JSON.stringify(sandbox.StormMarkdown.fileTarget(text) ?? null));
+	assert.deepEqual(target('src/client.ts:42'), { path: 'src/client.ts', line: 42 });
+	assert.deepEqual(target('src/client.ts:42-50'), { path: 'src/client.ts', line: 42 });
+	assert.deepEqual(target('a.ts#L4'), { path: 'a.ts', line: 4 });
+	assert.deepEqual(target('C:\\proj\\a.ts:3'), { path: 'C:\\proj\\a.ts', line: 3 });
+	assert.deepEqual(target('package.json'), { path: 'package.json' });
+	for (const no of ['1.4.6', 'v1.2', 'localhost:3000', 'node:fs', 'foo.bar()', 'https://a.b/c.html', 'npm run build', '']) { assert.equal(target(no), null, no); }
+}
+
+// What the user typed is shown as typed: only a closed fence is code.
+{
+	const { renderPlain } = sandbox.StormMarkdown;
+	assert.equal(renderPlain('def __init__(self):\n    x = 1\n# top <b>'), '<div class="plain">def __init__(self):\n    x = 1\n# top &lt;b&gt;</div>');
+	assert.equal(renderPlain('see\n```js\nlet a\n```\nok'),
+		'<div class="plain">see</div><pre><code class="language-js" data-language="js">let a</code></pre><div class="plain">ok</div>');
+	assert.equal(renderPlain('```\nnot closed'), '<div class="plain">```\nnot closed</div>');
+}
+
+// Streaming: whatever prefix is on screen is what rendering that prefix gives, a finished piece
+// is never drawn again once the next one has begun, and a blank line between paragraphs is
+// there from the start instead of appearing when the reply ends.
+{
+	const { pieces } = sandbox.StormMarkdown;
+	const samples = [
+		'First para.\n\nSecond para.\n\n\nThird.\n\n```js\nconst a = 1;\n\nconst b = 2;\n```\n\nEnd.',
+		'intro\n\n- a\n- b\n\n  more\n\n1. x\n\n2. y\n\ntext\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n> q\n\n# H\n\nlast',
+		'````md\n```js\nx\n```\n\ninside\n````\n\nafter the four-backtick block',
+		'🤔 *Thinking…*\n\nhmm\n\n```\nx\n```\n[thought for 3s]\n\n---\n\nAnswer.\n\nMore.',
+	];
+	for (const text of samples) {
+		/** @type {string[]} */
+		let shown = [];
+		for (let end = 1; end <= text.length; end++) {
+			const now = pieces(text.slice(0, end));
+			assert.equal(now.map(p => p.html()).join(''), render(text.slice(0, end)));
+			const keys = now.map(p => p.key);
+			// All but the last two pieces are settled: the last is growing, and the one before it
+			// may still learn whether a gap follows.
+			for (let i = 0; i < Math.min(shown.length, keys.length) - 2; i++) { assert.equal(keys[i], shown[i], `piece ${i} was redrawn at ${end} of ${JSON.stringify(text.slice(0, 30))}`); }
+			shown = keys;
+		}
+	}
+	assert.equal(render('a\n\nb'), pieces('a\n\nb').map(p => p.html()).join(''));
+	assert.equal(pieces('a\n\nb').length, 2, 'two paragraphs are two pieces');
+	assert.ok(render(samples[2]).endsWith('after the four-backtick block<br />') && pieces(samples[2]).length === 2, 'a fence inside a longer fence does not end it');
+}
+
 console.log('PASS test-markdown.mjs');

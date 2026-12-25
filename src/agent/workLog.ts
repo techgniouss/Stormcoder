@@ -4,12 +4,22 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { ToolCall } from '../providers/types';
-import { STILL_RUNNING_PREFIX, asBoolean, commandTextOf, isVerificationCommand, normalizeToolCall } from './tools';
+import { TodoItem, parseTodoUpdate } from '../persona/todos';
+import { PIPED_CHECK_PREFIX, STILL_RUNNING_PREFIX, asBoolean, commandTextOf, isDocument, isVerificationCommand, normalizeToolCall } from './tools';
 
 /** Most characters the digest keeps; the oldest lines are dropped first. */
 const MAX_DIGEST_CHARS = 3_000;
 /** Characters of a command's output (its tail, where errors land) kept per line. */
 const OUTPUT_TAIL_CHARS = 200;
+/** Characters kept of a question, of its answer, and of what the user said when refusing a step. */
+const SAID_CHARS = 300;
+/** How a tool result starts when the user refused the step: the built-in tools, MCP calls and the harness bridge. */
+const REFUSED = /^The user (?:denied|declined) /;
+
+/** One line of at most {@link SAID_CHARS} characters. */
+function said(text: string): string {
+	return text.replace(/\s+/g, ' ').trim().slice(0, SAID_CHARS);
+}
 
 /**
  * Condenses one run's tool calls into a short digest of what was read, changed and run.
@@ -27,14 +37,22 @@ export class WorkLog {
 	private lastVerify = '';
 	private lastVerifyFailed = false;
 
+	/** The run's checklist as it last was. */
+	private todos: readonly TodoItem[] = [];
+
 	/** Records one finished top-level tool call. */
 	record(raw: ToolCall, result: string, isError: boolean): void {
 		const call = normalizeToolCall(raw);
+		if (call.name === 'update_todos' && !isError) {
+			this.todos = parseTodoUpdate(call.args).items ?? this.todos;
+		}
 		const path = typeof call.args.path === 'string' ? call.args.path : '';
-		const flag = isError ? ' (failed)' : '';
+		// What the user decided is a constraint on the work to come, so it is kept in their words.
+		const refused = isError && REFUSED.test(result);
+		const flag = refused ? ' (refused by the user)' : isError ? ' (failed)' : '';
 		let line: string | undefined;
-		// A check that went on in the background has not passed or failed yet.
-		const check = call.name === 'run_command' && !asBoolean(call.args.background) && !result.startsWith(STILL_RUNNING_PREFIX)
+		// A check that went on in the background has not passed or failed yet, and one whose exit code was lost in a pipe never says.
+		const check = call.name === 'run_command' && !asBoolean(call.args.background) && !result.startsWith(STILL_RUNNING_PREFIX) && !result.includes(PIPED_CHECK_PREFIX)
 			&& isVerificationCommand(commandTextOf(call.args));
 		if (check) {
 			this.lastVerify = commandTextOf(call.args).replace(/\s+/g, ' ').trim().slice(0, 60);
@@ -43,8 +61,10 @@ export class WorkLog {
 		if (!isError) {
 			if ((call.name === 'write_file' || call.name === 'edit_file' || call.name === 'edit_notebook') && path) {
 				this.changed.add(path);
-				this.verifiedSinceWrite = false;
-				this.lastVerifyFailed = false;
+				if (!isDocument(path)) {
+					this.verifiedSinceWrite = false;
+					this.lastVerifyFailed = false;
+				}
 			} else if (check) {
 				this.verifiedSinceWrite = true;
 			}
@@ -72,18 +92,36 @@ export class WorkLog {
 				line = `globbed ${String(call.args.pattern ?? '').slice(0, 60)}${flag}`;
 				break;
 			case 'run_command': {
-				const out = result.trim().slice(-OUTPUT_TAIL_CHARS).replace(/\s+/g, ' ');
+				const out = refused ? '' : result.trim().slice(-OUTPUT_TAIL_CHARS).replace(/\s+/g, ' ');
 				line = `ran \`${commandTextOf(call.args).slice(0, 120)}\`${flag}${out ? ` → …${out}` : ''}`;
 				break;
 			}
 			case 'fetch_url':
 				line = `fetched ${String(call.args.url ?? '').slice(0, 100)}${flag}`;
 				break;
+			case 'ask_user':
+				if (!isError) {
+					line = `asked "${said(String(call.args.question ?? call.args.prompt ?? call.args.text ?? ''))}" → ${said(result.replace(/^The user answered: /, 'the user answered: '))}`;
+				}
+				break;
 			default:
+				if (refused) {
+					line = `tried ${call.name}${flag}`;
+				}
 				break;
 		}
 		if (line) {
-			this.lines.push(`- ${line}`);
+			const reason = refused ? /\bsaid: ("[\s\S]*"|[\s\S]*)/.exec(result)?.[1] : undefined;
+			this.lines.push(`- ${line}${reason ? `, who said: ${said(reason)}` : ''}`);
+		}
+	}
+
+	/** Takes in a call of a sub-agent: its report tells what it did, but the files it changed are this run's. */
+	recordDelegate(raw: ToolCall, isError: boolean): void {
+		const call = normalizeToolCall(raw);
+		if (!isError && ['write_file', 'edit_file', 'edit_notebook'].includes(call.name) && typeof call.args.path === 'string' && call.args.path) {
+			this.changed.add(call.args.path);
+			this.verifiedSinceWrite = false;
 		}
 	}
 
@@ -113,6 +151,9 @@ export class WorkLog {
 		if (text.length > MAX_DIGEST_CHARS) {
 			text = `- … earlier activity omitted\n${text.slice(text.length - MAX_DIGEST_CHARS).replace(/^[^\n]*\n/, '')}`;
 		}
-		return text;
+		// Items left open are what "continue" has to go on with.
+		return this.todos.some(t => t.status !== 'completed')
+			? `${text}${text ? '\n' : ''}- checklist when the run ended:\n${this.todos.map(t => `  - [${t.status}] ${t.content}`).join('\n')}`
+			: text;
 	}
 }

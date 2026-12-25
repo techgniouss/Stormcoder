@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { ChatMessage, MAX_REPLAYED_REASONING, ToolCall, ToolSpec } from '../providers/types';
+import { ChatMessage, ToolCall, ToolSpec } from '../providers/types';
 import { sliceText } from '../textSlice';
 
 /**
@@ -22,7 +22,7 @@ export const TRIM_MARKER = '[earlier tool output trimmed to fit the context wind
  * a little every step, and a note whose text changed each time rewrote the request prefix and
  * defeated prompt caching for nothing.
  */
-const REMOVED_NOTE = '[earlier messages removed to fit the context window — ask again if you need details from them]';
+export const REMOVED_NOTE = '[earlier messages removed to fit the context window — ask again if you need details from them]';
 
 /** Leads the synthetic turn that replaces compacted history (see `compaction.ts`). */
 export const COMPACT_MARKER = '[Conversation summary — earlier turns were compacted]';
@@ -57,12 +57,24 @@ export function stepStart(messages: readonly ChatMessage[], index: number): numb
  * `outputId` names where the whole text is kept. Without it a trimmed build log can only be had
  * back by running the build again.
  */
-function shortenToolContent(content: string, outputId?: string): string {
+function shortenToolContent(content: string, outputId?: string, keepChars = 200): string {
 	if (content.endsWith(TRIM_MARKER)) {
 		return content;
 	}
 	const where = outputId ? `[read_output {id:"${outputId}"} has all of it]\n` : '';
-	return `${sliceText(content, 0, 200)}\n\n${where}${TRIM_MARKER}`;
+	return `${sliceText(content, 0, Math.max(200, keepChars))}\n\n${where}${TRIM_MARKER}`;
+}
+
+/** Applies `shorten` to a tool result, leaving {@link ChatMessage.keepTail} standing behind it. */
+function shortenBody(m: ChatMessage, shorten: (body: string) => string): string {
+	const tail = m.keepTail;
+	return tail && m.content.endsWith(tail) ? shorten(m.content.slice(0, m.content.length - tail.length)) + tail : shorten(m.content);
+}
+
+/** Whether a tool result is long enough to shorten and has not been shortened yet. */
+function shortenable(m: ChatMessage): boolean {
+	const body = m.keepTail && m.content.endsWith(m.keepTail) ? m.content.slice(0, m.content.length - m.keepTail.length) : m.content;
+	return m.role === 'tool' && body.length >= MIN_TRIMMABLE && !body.endsWith(TRIM_MARKER);
 }
 
 /** Leads the turn that carries attached files/selection ahead of the conversation. */
@@ -81,12 +93,22 @@ export function contextTurn(content: string): ChatMessage {
 }
 
 /**
+ * The most of a request that attached text may take once something has to give. Attached files come
+ * first in the conversation and never go away, so an unbounded one left every file the agent read
+ * afterwards cut to its first lines, for the whole run.
+ */
+export const ATTACHED_SHARE = 0.4;
+
+/**
  * How many trailing messages are protected from each pass. Shortening an old file dump
  * is cheap, so only the last couple of turns are off-limits; dropping whole turns loses
  * the model's reasoning trail, so that pass protects a much longer tail.
  */
 const KEEP_RECENT_TOOL_OUTPUT = 2;
 const KEEP_RECENT_TURNS = 6;
+
+/** Tokens the marker of a shortened result takes, with room for the line that says where the rest is. */
+const SHORTEN_COST = 40;
 
 /** Tool results shorter than this aren't worth trimming — the marker costs nearly as much. */
 const MIN_TRIMMABLE = 400;
@@ -281,7 +303,10 @@ export function replayedReasoningTokens(messages: ChatMessage[]): number {
 	let total = 0;
 	for (const m of messages) {
 		if (m.toolCalls?.length) {
-			total += Math.ceil(Math.min(m.reasoning?.length ?? 0, MAX_REPLAYED_REASONING) / 4);
+			const { text, details, items } = m.reasoning ?? {};
+			for (const part of [text, details, items, m.thinkingBlocks]) {
+				total += part ? estimateTokens(typeof part === 'string' ? part : JSON.stringify(part)) : 0;
+			}
 		}
 	}
 	return total;
@@ -319,9 +344,12 @@ export function trimMessages(messages: ChatMessage[], budget: number, pin?: Chat
 	}
 	const trimmed = [...messages];
 	const shorten = outputShortener(messages, keepOutput);
-	// Never touch the system prompt or the first user turn: they carry the task itself.
+	// Never touch the system prompt or the first user turn: they carry the task itself. A caller that
+	// names the task has said which turn that is, so the chat's opening message is history like the
+	// rest; only the attached files keep their place.
 	const firstUser = trimmed.findIndex(m => m.role === 'user');
-	const start = Math.max(firstUser + 1, trimmed.findIndex(m => m.role !== 'system'));
+	const opening = firstUser >= 0 && (!pin || trimmed[firstUser] === pin || trimmed[firstUser].content.startsWith(CONTEXT_PREFIX)) ? firstUser + 1 : 0;
+	const start = Math.max(opening, trimmed.findIndex(m => m.role !== 'system'));
 
 	// Running total, adjusted by each edit rather than recomputed from scratch.
 	//
@@ -333,11 +361,26 @@ export function trimMessages(messages: ChatMessage[], budget: number, pin?: Chat
 	// measures the message before and after — and turns both passes linear.
 	let total = estimateMessagesTokens(trimmed);
 
+	// Attached text over its share goes first, in one cut to that share, so it is the same text on
+	// every later step. With no tool output to protect it is only cut by what is missing (pass 4).
+	if (trimmed.some(m => m.role === 'tool')) {
+		const share = Math.floor(budget * ATTACHED_SHARE);
+		for (let i = 0; i < trimmed.length && total > budget; i++) {
+			const m = trimmed[i];
+			if (m.role !== 'user' || m === pin || isSummaryTurn(m) || !(pin || m.content.startsWith(CONTEXT_PREFIX)) || estimateTokens(m.content) <= share) {
+				continue;
+			}
+			const before = estimateMessageTokens(m);
+			trimmed[i] = { ...m, content: `${sliceText(m.content, 0, share * 4)}\n\n${CONTEXT_CUT_MARKER}` };
+			total += estimateMessageTokens(trimmed[i]) - before;
+		}
+	}
+
 	// Pass 1: shorten the biggest tool results, newest couple excluded — the model is
 	// usually still working with those.
 	const candidates = [];
 	for (let i = start; i < trimmed.length - KEEP_RECENT_TOOL_OUTPUT; i++) {
-		if (trimmed[i].role === 'tool' && trimmed[i].content.length >= MIN_TRIMMABLE && !trimmed[i].content.endsWith(TRIM_MARKER)) {
+		if (shortenable(trimmed[i])) {
 			candidates.push(i);
 		}
 	}
@@ -358,7 +401,10 @@ export function trimMessages(messages: ChatMessage[], budget: number, pin?: Chat
 	if (total > budget) {
 		const floor = Math.max(start, stepStart(trimmed, trimmed.length - KEEP_RECENT_TURNS));
 		const cut = new Set<number>();
-		let dropped = 0;
+		// What the note costs is part of the sum: left out, the drop stopped a few tokens short and the
+		// next pass blanked the newest file to make up for them.
+		const note = estimateTokens(REMOVED_NOTE) + 4;
+		let dropped = -note;
 		for (let i = start; i < floor && total - dropped > budget;) {
 			// A step: the turn and any tool results that answer it.
 			let end = i + 1;
@@ -411,11 +457,12 @@ export function trimMessages(messages: ChatMessage[], budget: number, pin?: Chat
 			if (total <= budget) {
 				break;
 			}
-			if (trimmed[i].role !== 'tool' || trimmed[i].content.length < MIN_TRIMMABLE || trimmed[i].content.endsWith(TRIM_MARKER)) {
+			if (!shortenable(trimmed[i])) {
 				continue;
 			}
 			const before = estimateMessageTokens(trimmed[i]);
-			trimmed[i] = { ...trimmed[i], content: shorten(trimmed[i]) };
+			// Only by what is missing: this is output the model has just asked for.
+			trimmed[i] = { ...trimmed[i], content: shorten(trimmed[i], trimmed[i].content.length - (total - budget + SHORTEN_COST) * 4) };
 			total += estimateMessageTokens(trimmed[i]) - before;
 		}
 	}
@@ -449,9 +496,9 @@ export function trimMessages(messages: ChatMessage[], budget: number, pin?: Chat
 export type KeepOutput = (call: ToolCall, text: string) => string | undefined;
 
 /** {@link shortenToolContent} for a turn of `messages`, naming where the whole text is kept. */
-function outputShortener(messages: ChatMessage[], keepOutput?: KeepOutput): (m: ChatMessage) => string {
+function outputShortener(messages: ChatMessage[], keepOutput?: KeepOutput): (m: ChatMessage, keepChars?: number) => string {
 	if (!keepOutput) {
-		return m => shortenToolContent(m.content);
+		return (m, keepChars) => shortenBody(m, body => shortenToolContent(body, undefined, keepChars));
 	}
 	const callOf = new Map<string, ToolCall>();
 	for (const m of messages) {
@@ -459,9 +506,10 @@ function outputShortener(messages: ChatMessage[], keepOutput?: KeepOutput): (m: 
 			callOf.set(call.id, call);
 		}
 	}
-	return m => {
+	return (m, keepChars) => {
 		const call = toolCallFor(m, callOf);
-		return shortenToolContent(m.content, call && keepOutput(call, m.content));
+		const id = call && keepOutput(call, m.content);
+		return shortenBody(m, body => shortenToolContent(body, id, keepChars));
 	};
 }
 
@@ -512,6 +560,8 @@ const DECAY_TAIL_CHARS = 600;
  *
  * 1. A read whose *identical* call appears again later — the earlier copy is dominated by
  *    the later one, which is still in the transcript verbatim.
+ *    Only a call that succeeded: a refused repeat or a write the user denied replaced nothing, and
+ *    counting it took away the one good copy and left "it is still above" in its place.
  * 2. A read of a path that a later `write_file` replaced wholesale. The new content is in
  *    that call's own arguments, so nothing is lost. `edit_file` deliberately does **not**
  *    count: a targeted replacement leaves the old dump mostly accurate, and eliding it
@@ -546,7 +596,7 @@ export function pruneToolOutput(messages: ChatMessage[], options: PruneOptions):
 	const lastWrite = new Map<string, number>();
 	for (let i = 0; i < messages.length; i++) {
 		const call = toolCallFor(messages[i], callOf);
-		if (!call) {
+		if (!call || messages[i].failed) {
 			continue;
 		}
 		if (reads.has(call.name)) {
@@ -580,13 +630,13 @@ export function pruneToolOutput(messages: ChatMessage[], options: PruneOptions):
 			}
 			changed = true;
 			const id = options.keepOutput?.(call.id, m.content);
-			return { ...m, content: `${sliceText(m.content, 0, DECAY_HEAD_CHARS)}\n\n${agedMarker(id)}\n\n${sliceText(m.content, -DECAY_TAIL_CHARS)}` };
+			return { ...m, content: shortenBody(m, body => `${sliceText(body, 0, DECAY_HEAD_CHARS)}\n\n${agedMarker(id)}\n\n${sliceText(body, -DECAY_TAIL_CHARS)}`) };
 		}
 		changed = true;
 		// The head is kept for the same reason trimming keeps it: the first line of a file
 		// dump or a command's output is usually what identifies it, and a model that can see
 		// *what* was elided asks for the right thing back.
-		return { ...m, content: `${sliceText(m.content, 0, 200)}\n\n${marker}` };
+		return { ...m, content: shortenBody(m, body => `${sliceText(body, 0, 200)}\n\n${marker}`) };
 	});
 	return changed ? out : messages;
 }
@@ -718,6 +768,14 @@ export function isContextLengthError(message: string): boolean {
 		|| m.includes('too many tokens')
 		|| m.includes('request too large')
 		|| m.includes('reduce your message size')
+		// Anthropic; xAI; Groq; llama.cpp; Z.ai; Qwen; Bedrock, in the words each of them uses.
+		|| m.includes('prompt is too long')
+		|| m.includes('maximum prompt length')
+		|| m.includes('reduce the length of the messages')
+		|| m.includes('available context size')
+		|| m.includes('prompt exceeds max length')
+		|| m.includes('range of input length should be')
+		|| m.includes('input is too long')
 		|| (m.includes('token') && m.includes('exceed') && !RATE_LIMIT_WORDING.test(m));
 }
 
@@ -730,6 +788,12 @@ const MIN_STATED_LIMIT = 1_000;
  * over the model's own window when a message happens to quote both.
  */
 const STATED_LIMITS: RegExp[] = [
+	// "208310 tokens > 200000 maximum", "190000 + 16384 > 200000": the limit is the right-hand side.
+	/\d(?:\s*tokens)?\s*>\s*([\d,]{3,9})\b/i,
+	/maximum prompt length is\s+([\d,]{3,9})\b/i,
+	/input length should be\s*\[\s*\d+\s*,\s*([\d,]{3,9})\s*\]/i,
+	/context size\s*\(?\s*([\d,]{3,9})\b/i,
+	/maximum number of tokens allowed\s*\(?\s*([\d,]{3,9})\b/i,
 	/\blimit(?:\s+(?:of|is))?[\s:]+([\d,]{3,9})\b/i,
 	/maximum context length is\s+([\d,]{3,9})\b/i,
 ];

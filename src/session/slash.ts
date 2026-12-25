@@ -5,37 +5,74 @@
 
 import { ChatMode } from './types';
 
+/** One command, as the menu shows it. */
+export interface SlashCommand {
+	readonly cmd: string;
+	readonly desc: string;
+	/** It starts a run: always, or when a message follows it. Such a command typed during a run has to wait for that run. */
+	readonly run?: 'always' | 'text';
+}
+
 /**
  * The slash-command catalog the composer's autocomplete menu filters and shows, ported
  * verbatim from `SLASH_COMMANDS` at `media/main.js`.
  */
-export const SLASH_COMMANDS: readonly { cmd: string; desc: string }[] = [
-	{ cmd: 'ask', desc: 'Switch to Ask mode (optionally with a message)' },
-	{ cmd: 'plan', desc: 'Switch to Plan mode' },
-	{ cmd: 'agent', desc: 'Switch to Agent mode' },
-	{ cmd: 'auto', desc: 'Use Auto — role-routed plan → implement → review' },
-	{ cmd: 'explain', desc: 'Explain the current editor selection' },
-	{ cmd: 'fix', desc: 'Fix the current editor selection' },
-	{ cmd: 'doc', desc: 'Document the current editor selection' },
-	{ cmd: 'optimize', desc: 'Optimize the current editor selection' },
-	{ cmd: 'tests', desc: 'Write tests for the current editor selection' },
+export const SLASH_COMMANDS: readonly SlashCommand[] = [
+	{ cmd: 'ask', desc: 'Switch to Ask mode (optionally with a message)', run: 'text' },
+	{ cmd: 'plan', desc: 'Switch to Plan mode', run: 'text' },
+	{ cmd: 'agent', desc: 'Switch to Agent mode', run: 'text' },
+	{ cmd: 'effort', desc: 'How hard the model thinks in this chat: auto, low, medium, high, xhigh or max' },
+	{ cmd: 'auto', desc: 'Use Auto — role-routed plan → implement → review', run: 'text' },
+	{ cmd: 'explain', desc: 'Explain a file or pasted code, for example /explain @src/app.ts', run: 'always' },
+	{ cmd: 'fix', desc: 'Find and fix bugs in a file or pasted code', run: 'always' },
+	{ cmd: 'doc', desc: 'Write doc comments for a file or pasted code', run: 'always' },
+	{ cmd: 'optimize', desc: 'Make a file or pasted code clearer and faster', run: 'always' },
+	{ cmd: 'tests', desc: 'Write tests for a file or pasted code', run: 'always' },
 	{ cmd: 'enhance', desc: 'Rewrite your draft into a sharper prompt' },
 	{ cmd: 'skills', desc: 'List available skills' },
 	{ cmd: 'skill', desc: 'Activate a skill — "off" clears all, "new" creates one' },
 	{ cmd: 'mcp', desc: 'MCP server status — "add" registers, "reconnect" retries' },
 	{ cmd: 'history', desc: 'Reopen a previous conversation' },
 	{ cmd: 'undo', desc: 'Restore the files the last run in this tab changed' },
-	{ cmd: 'init', desc: 'Have the agent write an AGENTS.md describing this project' },
-	{ cmd: 'review', desc: 'Review the uncommitted changes (read-only)' },
-	{ cmd: 'compact', desc: 'Summarize older turns of this chat to free context' },
+	{ cmd: 'init', desc: 'Have the agent write an AGENTS.md describing this project', run: 'always' },
+	{ cmd: 'review', desc: 'Review the uncommitted changes (read-only)', run: 'always' },
+	{ cmd: 'context', desc: 'What fills the model\'s context in this chat, and how much is left' },
+	{ cmd: 'compact', desc: 'Summarize older turns to free context, optionally saying what to keep' },
 	{ cmd: 'compare', desc: 'Send one prompt to several models, each in its own worktree chat' },
 	{ cmd: 'memory', desc: 'Show project memory — "add <text>" saves a note, "on"/"off" switches it' },
 	{ cmd: 'clear', desc: 'Clear this chat tab (saved to History)' },
 	{ cmd: 'help', desc: 'Show all slash commands' },
 ];
 
-/** The five inline-editor-action commands, ported verbatim from `SLASH_INLINE` in `media/main.js`. */
-export const SLASH_INLINE: readonly string[] = ['explain', 'fix', 'doc', 'optimize', 'tests'];
+/**
+ * What each code command asks for, ahead of the code: an `@file`, or text pasted after the
+ * command. They used to act on the editor's selection, and this app has no editor to select in,
+ * so none of them could ever do anything.
+ */
+const CODE_PROMPTS: Readonly<Record<string, string>> = {
+	explain: 'Explain what this code does, concisely: its purpose, how it works, and anything surprising in it.',
+	fix: 'Find the bugs in this code and fix them in the project. Then say briefly what was wrong.',
+	doc: 'Add clear doc comments to this code in the project, in the style it already uses. Change nothing else.',
+	optimize: 'Make this code clearer and faster in the project without changing what it does. Then say briefly what you changed.',
+	tests: 'Write unit tests for this code, with the project\'s own test framework and layout, and run them.',
+};
+
+/** The five commands of {@link CODE_PROMPTS}. */
+export const SLASH_INLINE: readonly string[] = Object.keys(CODE_PROMPTS);
+
+/**
+ * Whether sending this line starts a run (as a line that is no command at all does). Typed while
+ * a run is going, such a line has to wait: starting it would end the run under the user.
+ */
+export function startsRun(text: string): boolean {
+	const parsed = parseSlash(text);
+	const run = parsed && (parsed.cmd === 'edit' ? 'text' : SLASH_COMMANDS.find(c => c.cmd === parsed.cmd));
+	if (!parsed || !run) {
+		return true;
+	}
+	const starts = typeof run === 'string' ? run : run.run;
+	return starts === 'always' || (starts === 'text' && !!parsed.rest);
+}
 
 /**
  * Splits a composer line into its leading slash command and the rest, ported verbatim from
@@ -61,6 +98,10 @@ export interface SlashResult {
 	 * — the caller sends this as a normal message after acting on the mode/provider change.
 	 */
 	readonly sendRest?: string;
+	/** With `sendRest`: the mode to run it in, this once. The chat stays in the mode it is in. */
+	readonly once?: ChatMode;
+	/** With `sendRest`: attach the uncommitted changes, which a read-only run cannot ask git for itself. */
+	readonly withChanges?: boolean;
 	/**
 	 * True if `text` was recognized but refused because {@link runSlash}'s `remote` argument was
 	 * set — the command's *effect* is not in this instance itself (no `slashInline`,
@@ -101,8 +142,6 @@ export interface SlashEffects {
 	setAutoProvider(): void;
 	/** Clears the session (archiving it to History) — the same effect `case 'clearSession':` has. */
 	clearSession(): void;
-	/** Runs one of the five inline editor actions — the same effect `case 'slashInline':` has. */
-	slashInline(command: string, text: string): void;
 	/** Activates a skill by id (empty id deactivates all) — the same effect `case 'setSkill':` has. */
 	setSkill(id: string): void;
 	/** Scaffolds a new workspace skill — the same effect `case 'createSkill':` has. */
@@ -113,12 +152,16 @@ export interface SlashEffects {
 	mcpReconnect(): void;
 	/** Opens the detached Settings window, scrolled to the MCP section — bare `/mcp`'s effect. */
 	openMcpSettings(): void;
-	/** Summarizes this tab's older turns now instead of waiting for the context to fill (`/compact`). */
-	compact(): void;
+	/** Summarizes this tab's older turns now instead of waiting for the context to fill (`/compact`); `focus` says what to keep. */
+	compact(focus: string): void;
 	/** `/compare <prompt>`: asks which models, then runs the prompt in one worktree chat per model. */
 	compare(prompt: string): void;
 	/** Handles `/memory` and its arguments (list, add, on, off) — the host answers the requesting sink. */
 	memory(args: string): void;
+	/** Shows or sets this chat's reasoning effort (`/effort high`), and answers the requesting sink. */
+	effort(args: string): void;
+	/** Answers with what fills this chat's context (`/context`). */
+	context(): void;
 	/** Restores the files this tab's latest run changed (`/undo`). */
 	undoRun(): void;
 	/** Renders help/skills-list text back to whichever sink asked, via `bus.postTo`. */
@@ -136,13 +179,14 @@ export const SLASH_HELP_TEXT = [
 	'**Slash commands**',
 	'`/ask` `/plan` `/agent` — switch mode (optionally with a message)',
 	'`/auto` — use Auto (role-routed plan → implement → review)',
-	'`/explain` `/fix` `/doc` `/optimize` `/tests` — act on the current editor selection',
+	'`/effort` — how hard the model thinks in this chat (`/effort auto|low|medium|high|xhigh|max`)',
+	'`/explain` `/fix` `/doc` `/optimize` `/tests` — act on a file (`/tests @src/app.ts`) or on code pasted after the command',
 	'`/enhance` — rewrite your draft into a sharper prompt',
-	'`/skills` — list skills   ·   `/skill <id>` — activate (stackable; `/skill off` clears all, `/skill new` creates)',
+	'`/skills` — list skills   ·   `/<skill id> your request` — use one for that message   ·   `/skill <id>` — keep it on (stackable; `/skill off` clears all, `/skill new` creates)',
 	'`/mcp` — MCP server status   ·   `/mcp add` — register a server   ·   `/mcp reconnect`',
 	'`/history` — reopen a previous conversation (also the 🕘 button; closed tabs are saved there)',
 	'`/undo` — restore the files the last run in this tab changed',
-	'`/init` — have the agent write an `AGENTS.md` for this project   ·   `/review` — review the uncommitted changes   ·   `/compact` — summarize older turns now',
+	'`/init` — have the agent write an `AGENTS.md` for this project   ·   `/review` — review the uncommitted changes   ·   `/context` — what fills the model\'s context   ·   `/compact [what to keep]` — summarize older turns now',
 	'`/memory` — what the project remembers   ·   `/memory add [user] <text>` — save a note (`user` = every project)   ·   `/memory on|off`',
 	'`/clear` — clear this chat tab (saved to History)   ·   `/help` — show this help',
 	'',
@@ -151,7 +195,7 @@ export const SLASH_HELP_TEXT = [
 
 /** Renders `/skills`' listing, ported verbatim from `showSkills()` at `media/main.js`. */
 export function buildSkillsText(snapshot: SlashSkillsSnapshot): string {
-	const lines = ['**Skills** — activate with `/skill <id>`; several can be active at once (`/skill off` clears all)'];
+	const lines = ['**Skills** — `/<id> your request` uses one for that message; `/skill <id>` keeps it on for every message (`/skill off` clears all). The agent opens your own skills by itself when one fits.'];
 	for (const s of snapshot.skills) {
 		const mark = snapshot.active.includes(s.id) ? ' ✓ active' : '';
 		lines.push(`\`${s.id}\` — ${s.name}${s.description ? ': ' + s.description : ''}${mark}`);
@@ -166,7 +210,7 @@ export const INIT_PROMPT = 'Analyze this repository and write an AGENTS.md at it
 	+ 'and any gotchas. Do not invent anything you did not see. If an AGENTS.md or CLAUDE.md already exists, improve it instead of replacing it.';
 
 /** The task `/review` hands the agent. */
-export const REVIEW_PROMPT = 'Review my uncommitted changes. Run `git status` and `git diff` (and `git diff --staged`), read the changed files where the diff lacks context, '
+export const REVIEW_PROMPT = 'Review my uncommitted changes. The full `git diff` is attached; read the changed files where it lacks context, '
 	+ 'then report concrete problems: correctness bugs, missed edge cases, broken callers, missing tests, security issues. Cite `path:line`. '
 	+ 'Do not edit any files. If everything looks right, say so briefly.';
 
@@ -192,23 +236,21 @@ export const REVIEW_PROMPT = 'Review my uncommitted changes. Run `git status` an
  * type, is *one* `REMOTE_ALLOWED` type whose dispatch fans out into several different effects —
  * `isRemoteAllowed` only ever sees `'slash'` itself, never which command it carries, so nothing
  * upstream of this function re-checks a specific command against `src/remote/policy.ts`'s
- * `REMOTE_DENIED`. Three of those effects are exactly the things that list exists to keep a
- * remote client away from, reachable anyway before this parameter existed:
- *  - `slashInline` (the five `SLASH_INLINE` commands) reads whatever is in the *desktop's own*
- *    active editor selection right now — code the remote user cannot see and did not choose —
- *    and for `fix`/`doc`/`optimize`/`edit` arms `inlineEditActive` to apply the model's reply
- *    directly to that file. This is precisely what `applyEdit`/`insertAtCursor` being
- *    `REMOTE_DENIED` was for; `slash` routing around it made that denial a no-op.
+ * `REMOTE_DENIED`. Two of those effects are exactly the things that list exists to keep a
+ * remote client away from:
  *  - `createSkill` (`/skill new`/`/skill create`) scaffolds a new workspace file.
  *  - `mcpAdd`/`mcpReconnect`/`openMcpSettings` (any `/mcp` form) reach local MCP server
  *    configuration — `mcpAdd` in particular can register a server whose command the extension
  *    will later spawn as a local process.
- * When `remote` is true, each of those three branches below reports `{ handled: true, denied:
+ * When `remote` is true, each of those branches below reports `{ handled: true, denied:
  * true }` and calls no effect at all, instead of its ordinary behavior — deny-by-default for the
  * *reachable-through-`slash`* surface, matching how `REMOTE_DENIED` already treats each of these
  * as a standalone message type.
+ *
+ * `attached` says whether text or a file is attached to the message, which is code enough for a
+ * code command typed on its own.
  */
-export function runSlash(text: string, effects: SlashEffects, remote = false): SlashResult {
+export function runSlash(text: string, effects: SlashEffects, remote = false, attached = false): SlashResult {
 	const parsed = parseSlash(text);
 	if (!parsed) {
 		return { handled: false };
@@ -224,18 +266,17 @@ export function runSlash(text: string, effects: SlashEffects, remote = false): S
 		return { handled: true };
 	}
 	if (cmd === 'compact') {
-		effects.compact();
+		effects.compact(rest);
 		return { handled: true };
 	}
 	if (cmd === 'init') {
 		// An ordinary Agent run with a canned task: it can read the repo and write the file,
 		// under whatever approval policy is in force.
-		effects.setMode('agent');
-		return { handled: true, sendRest: INIT_PROMPT };
+		return { handled: true, sendRest: INIT_PROMPT, once: 'agent' };
 	}
 	if (cmd === 'review') {
-		effects.setMode('agent');
-		return { handled: true, sendRest: rest ? `${REVIEW_PROMPT}\n\nFocus: ${rest}` : REVIEW_PROMPT };
+		// Read-only because it is given no tool that writes, not because the prompt asks it nicely.
+		return { handled: true, sendRest: rest ? `${REVIEW_PROMPT}\n\nFocus: ${rest}` : REVIEW_PROMPT, once: 'ask', withChanges: true };
 	}
 	if (cmd === 'compare') {
 		// Creates git worktrees and chats on this machine: desktop only.
@@ -251,6 +292,14 @@ export function runSlash(text: string, effects: SlashEffects, remote = false): S
 			return { handled: true, denied: true };
 		}
 		effects.memory(rest);
+		return { handled: true };
+	}
+	if (cmd === 'context') {
+		effects.context();
+		return { handled: true };
+	}
+	if (cmd === 'effort') {
+		effects.effort(rest);
 		return { handled: true };
 	}
 	if (cmd === 'undo') {
@@ -271,11 +320,11 @@ export function runSlash(text: string, effects: SlashEffects, remote = false): S
 		return rest ? { handled: true, sendRest: rest } : { handled: true };
 	}
 	if (SLASH_INLINE.includes(cmd)) {
-		if (remote) {
-			return { handled: true, denied: true };
+		if (!rest && !attached) {
+			effects.reply(`Name a file or paste the code after the command, for example \`/${cmd} @src/app.ts\`.`);
+			return { handled: true };
 		}
-		effects.slashInline(cmd, rest);
-		return { handled: true };
+		return { handled: true, sendRest: rest ? `${CODE_PROMPTS[cmd]}\n\n${rest}` : CODE_PROMPTS[cmd], once: cmd === 'explain' ? 'ask' : 'agent' };
 	}
 	if (cmd === 'skills') {
 		effects.reply(buildSkillsText(effects.listSkills()));

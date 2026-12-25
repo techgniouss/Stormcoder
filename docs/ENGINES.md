@@ -1,7 +1,8 @@
 # Engines: the Claude Code harness over any model, and Codex as reviewer
 
-Status: implemented and tested against fakes and a stand-in harness. Section 11 says exactly what
-is built, what is verified how, and what still needs the real binary and real provider keys.
+Status: implemented, tested against fakes and a stand-in harness, and checked against a real `claude`
+binary with a scripted model. Section 11 says exactly what is built, what is verified how, and what
+still needs the real SDK package and real provider keys.
 
 ## 1. Goal
 
@@ -66,9 +67,11 @@ Read from `@anthropic-ai/claude-agent-sdk@0.3.319` type definitions and bundle, 
 1. `settingSources` omitted loads **user, project and local** settings. (An earlier source said the
    opposite.) We always pass it explicitly.
 2. A session may start in `permissionMode: 'auto'`, a model classifier. That is extra, hidden model
-   spend. We always pass an explicit mode and `permissionPrompts: 'host'`.
+   spend. We always pass an explicit mode.
 3. `canUseTool` is not a safe enforcement point (it is skipped when rules or the mode decide). The
-   enforcement point is a `PreToolUse` hook.
+   enforcement point is a `PreToolUse` hook. `canUseTool` is passed as well, because the harness asks its
+   host about a few files (`.vscode`, `.husky`, `.npmrc`, ...) even after a hook allowed the call; it
+   confirms exactly what the hook allowed and refuses the rest.
 4. The SDK has built-in file checkpointing, but it only covers the harness's file tools. We use our
    own `RunCheckpoint` so Undo behaves identically in both engines.
 
@@ -110,12 +113,12 @@ The requirement: using Claude through Stormcoder must never cost more than using
 | # | Rule | Mechanism |
 |---|---|---|
 | C1 | One model path per turn. | In engine mode `AgentRunner` and `AutoOrchestrator` are never constructed. Test: a fake provider whose `streamChat`/`runAgentStep` fail the test if called. |
-| C2 | Anthropic upstream is a byte-faithful pass-through. | The request body is forwarded unparsed (only the auth headers change), so `cache_control`, thinking, betas, server tools, citations and every future field reach Anthropic exactly as the harness built them. Same tokens, same cache hits, same cost as direct. Test: forwarded body is byte-identical. |
+| C2 | Anthropic upstream is a byte-faithful pass-through. | The request body is forwarded unparsed (only the auth headers change), so `cache_control`, thinking, betas, server tools, citations and every future field reach Anthropic exactly as the harness built them. Same tokens, same cache hits, same cost as direct. Test: forwarded body is byte-identical. One exception: a chat that began on another provider's model holds that model's reasoning as unsigned `thinking` blocks, which Anthropic would refuse, so those blocks are left out. |
 | C3 | No Stormcoder text is added to the harness prompt by default. | `engine.appendProjectMemory` is off. The harness's own prompt, tool list and CLAUDE.md handling are untouched, so its cache prefix is stable. |
 | C4 | No hidden classifier or extra permission calls. | Explicit `permissionMode`, never `auto`. |
 | C5 | Auxiliary calls are mapped, never improvised. | `haiku`/`sonnet`/`opus` aliases map to the user's main and fast model. An unmapped alias is a loud 404, never a silent fall-through to a pricier model. |
 | C6 | Stormcoder's own side calls cannot double bill. | In engine mode Stormcoder compaction and memory auto-propose are off. User-initiated actions (commit message) use the selected model. |
-| C7 | Translated requests keep a stable prefix. | The translation is deterministic and never reorders system, tools or history, so providers with automatic prompt caching still hit. |
+| C7 | Translated requests keep a stable prefix. | The translation is deterministic and never reorders system, tools or history, so providers with automatic prompt caching still hit. The harness's `system` entries between turns are folded into the user turn next to them the same way in every request, and its billing line, which differs per chat, is dropped. |
 | C8 | Spend is visible. | The gateway meters input, output and cache tokens per session; the result message carries `total_cost_usd`. |
 | C9 | Claude subscription users pay nothing extra. | `engine.claudeCode.auth = own-login` runs the user's installed Claude Code login directly, with no gateway and Claude models only. Hooks and guardrails still apply. Off by default pending a terms check (7.2). |
 
@@ -130,10 +133,12 @@ Features are decided per **upstream**, per request, in `src/engine/capabilities.
 | Feature in the request | Anthropic upstream | Translated upstream |
 |---|---|---|
 | `cache_control` markers | kept (pass-through) | dropped |
-| `thinking` / signed thinking blocks | kept | dropped, reasoning disabled |
+| `thinking` / signed thinking blocks | kept | the harness's thinking option is off; a model that reasons on its own has its reasoning passed on as a `thinking` block for the chat to show, and never sent back to it |
+| Output limit | the harness's own | what the harness asks for, up to 32,000 tokens while the model's limit is unknown (a refusal teaches it), or `stormcoder.maxTokens` when the user set one |
+| Reply cut off at the limit | kept | its tool calls are dropped and the harness is told `max_tokens`, so half a file is never written |
 | `anthropic-beta` headers | kept | dropped |
 | Anthropic-hosted tools (`web_search`, `web_fetch`, code execution) | kept | removed from the tool list; the harness's `WebSearch`/`WebFetch` are denied for these sessions unless a local replacement is configured |
-| Citations, document blocks, other unknown blocks | kept | dropped, with a one-time notice |
+| Citations, document blocks, other unknown blocks | kept | dropped, with a one-time notice; in a tool result (a PDF) the model is told what is missing |
 | Images | kept | sent when the model has vision; otherwise left out, with a one-time notice |
 | Parallel tool calls | kept | kept where the provider returns several |
 | Tool-call argument streaming | kept | tool calls are emitted when the provider step completes |
@@ -160,6 +165,13 @@ Features are decided per **upstream**, per request, in `src/engine/capabilities.
   input); `agent.sandbox` becomes the harness's own fail-closed OS sandbox, and a request to leave
   it is refused; `Glob`/`Grep` are judged by their patterns as well as their paths.
 - **The panel's messages are desktop-only:** `setEngine`, `installEngine`, `setEngineFast` and `restartApp` are in `REMOTE_DENIED`, and the engine block is stripped from the config a paired phone receives, so a phone can neither switch the engine, start a download, nor restart the app.
+- **No `@file` reads:** the harness replaces `@path` in a prompt with the file by itself, with no hook and
+  no card. `engine/promptText.ts` takes every such mention apart before the prompt leaves (attached files,
+  reviewer findings and a phone's messages included) and puts it together again in what the model writes.
+  Read rules for keys in the home folder (`~/.ssh`, `~/.aws`, ...) are a second layer.
+- **Environment:** besides the allow-list, commands get the variables that locate build tools (`JAVA_HOME`,
+  `ANDROID_HOME`, `VIRTUAL_ENV`, ...; the list is in `providers/childEnv.ts`), never one that names or holds
+  a secret. The gateway's address is added to `NO_PROXY`, so prompts never go through a proxy.
 - **Never set:** `allowDangerouslySkipPermissions`, `bypassPermissions`, `user` settings, or any plugin other than the one Stormcoder writes itself (below).
 - **MCP:** `strictMcpConfig: true`, so the harness may use only the servers Stormcoder passes in `mcpServers` and never discovers its own. See section 6a.
 
@@ -167,7 +179,7 @@ Features are decided per **upstream**, per request, in `src/engine/capabilities.
 
 Each is loaded **by the harness alone**: the engine path never starts Stormcoder's own MCP clients and never pastes skill text into a prompt, so nothing runs or costs twice. (When the engine cannot start and the built-in agent serves the message, the built-in agent loads them itself, and the harness never ran.)
 
-- **MCP.** `McpManager.resolveForEngine()` reads the same sources as the built-in agent (the `stormcoder.mcp.servers` setting, then `.stormcoder/mcp.json`, `.openvs/mcp.json`, `.vscode/mcp.json`) and applies the same vetting: well-formed config, trusted folder, the user's consent for a server a *project* defines (remembered against a hash of its config), `${env:NAME}` expanded only in the user's own settings. It starts nothing. The result goes to the SDK as `mcpServers` (`stdio` or `http`). Only an Agent chat in a trusted folder is given servers: that is the only place their tools may run. A server with a `cwd` is skipped with a note, because the harness cannot set a server's working directory.
+- **MCP.** `McpManager.resolveForEngine()` reads the same sources as the built-in agent (the `stormcoder.mcp.servers` setting, then `.mcp.json`, `.stormcoder/mcp.json`, `.openvs/mcp.json`, `.vscode/mcp.json`) and applies the same vetting: well-formed config, trusted folder, the user's consent for a server a *project* defines (remembered against a hash of its config), `${env:NAME}` expanded only in the user's own settings. It starts nothing. The result goes to the SDK as `mcpServers` (`stdio` or `http`). Only an Agent chat in a trusted folder is given servers: that is the only place their tools may run. A server with a `cwd` is skipped with a note, because the harness cannot set a server's working directory.
 - **MCP policy.** A tool named `mcp__*` passes the same bridge as every other tool: the user's `stormcoder.hooks` first, then denied in a read-only or untrusted chat, then an approval card (kind `mcp`, signature = the tool name, so "always allow" works) unless the approval policy is `yolo`. This matches the built-in loop. The harness does not tell the hook whether a tool is read-only, so there is no read-only fast path.
 - **One place only, everywhere.** In engine mode the **Reconnect MCP servers**, **MCP status** and **Add MCP server** commands and the Settings list do not start servers either: they list what the engine will load. Listing never raises the consent dialog for a project's server (it says "waiting for your approval"); the question is asked when an Agent chat starts, and concurrent starts share one question.
 - **Slow servers.** The harness does not wait for MCP servers at start, so with servers configured the model is also given the harness's `ToolSearch` (to load tools it defers) and `WaitForMcpServers` (to wait for one still connecting).
@@ -191,7 +203,10 @@ Each is loaded **by the harness alone**: the engine path never starts Stormcoder
    gateway path needs no Claude login at all. `own-login` stays off until reviewed.
 3. **Gateway wire support is a moving target.** Anthropic adds request fields and block types. The
    pass-through path is immune; the translated path ignores unknown fields and is covered by
-   fixtures. Engine updates are applied only after the fixture suite passes.
+   fixtures. The installer never takes a release newer than `TESTED_SDK_VERSION`
+   (`src/engine/sdkVersion.ts`). To raise it: run `node scripts/build-tests.mjs && node
+   scripts/check-engine-harness.mjs <claude binary>` against the binary of the new release, which drives
+   the real harness with a scripted model (no key, no network), then the engine tests.
 
 ## 8. Settings
 
@@ -211,13 +226,14 @@ Each is loaded **by the harness alone**: the engine path never starts Stormcoder
 Boot reads `stormcoder.engine` once. If the user changes it, an info message offers "Restart now"
 (`app.relaunch`). Nothing switches mid-run. Chats created under the other engine keep their
 history; the first engine turn on such a chat starts a fresh engine session and sends a short excerpt
-of the earlier messages (the last few, clipped; built without a model call, so it costs no extra
-request). Switching engines mid-conversation therefore keeps the gist, not the full history.
+of the earlier messages (the most recent, up to about a twentieth of the model's window; built without a
+model call, so it costs no extra request). Switching engines mid-conversation therefore keeps the gist, not the full history.
 
 A message that the built-in agent handles (the engine is off, or it declined and the built-in agent
 served it) makes the chat's saved engine session stale, because the harness never saw that turn or its
 file changes. The saved session is forgotten, so the next engine turn starts afresh from the chat's
-history instead of resuming a conversation with a hole in it. Clearing or deleting a chat forgets its
+history instead of resuming a conversation with a hole in it. The session is saved as soon as the
+harness names it, so a turn that was stopped, or cut short by a restart, is continued. Clearing or deleting a chat forgets its
 engine session too. The harness keeps its own session files in `<userData>/engines/claude-home`
 (`CLAUDE_CONFIG_DIR`, gateway mode only), not in the user's `~/.claude`, so they never mix with their own
 Claude Code history. Stop, Close and Clear work from the moment a message is sent, including while the
@@ -228,7 +244,7 @@ engine is still getting ready, and closing the app or changing folder stops any 
 | Gap | Fix |
 |---|---|
 | Translating Anthropic traffic would lose `cache_control` and thinking, making Claude cost more than direct. | Pass-through for Anthropic upstreams (C2). Translation only for others. |
-| "Auto-update the engine" could silently break the gateway. | Pin and fixture-gate updates (7.3). |
+| "Auto-update the engine" could silently break the gateway. | The newest release allowed is pinned, and a check against the real binary gates raising it (7.3). |
 | Default `settingSources` loads user settings. | Always explicit (2.2). |
 | Default permission mode may be a classifier. | Always explicit (C4). |
 | `canUseTool` is not authoritative. | `PreToolUse` hook is the enforcement point (6). |
@@ -251,12 +267,12 @@ engine is still getting ready, and closing the app or changing folder stops any 
 | Piece | Where | Verified by |
 |---|---|---|
 | Messages API translators, SSE writer, thinking filter, error shapes | `src/engine/anthropicWire.ts` | `scripts/test-engine-gateway.mjs` |
-| Local gateway: pass-through (byte-identical, key rotation, usage tap) and translation | `src/engine/gateway.ts` | same, 51 tests against a fake Anthropic server and fake providers |
+| Local gateway: pass-through (byte-identical, key rotation, usage tap) and translation | `src/engine/gateway.ts` | same, against a fake Anthropic server and fake providers |
 | Model aliasing, per-target capability checks | `src/engine/modelMap.ts`, `capabilities.ts` | same |
-| Tool bridge: guardrails, trust, allow-list, user hooks, sub-agent caps, timeout clamp, Undo tracking | `src/engine/toolBridge.ts` | `scripts/test-engine-bridge.mjs`, 25 tests, including the same verdict as `checkCommand` under every policy |
-| SDK adapter: options, scrubbed env, sandbox mapping, message mapping, wall-clock limit, SDK discovery | `src/engine/claudeEngine.ts` | `scripts/test-engine-claude.mjs`, 38 tests against a scripted fake SDK |
+| Tool bridge: guardrails, trust, allow-list, user hooks, sub-agent caps, timeout clamp, Undo tracking | `src/engine/toolBridge.ts` | `scripts/test-engine-bridge.mjs`, including the same verdict as `checkCommand` under every policy |
+| SDK adapter: options, scrubbed env, sandbox mapping, message mapping, wall-clock limit, SDK discovery | `src/engine/claudeEngine.ts` | `scripts/test-engine-claude.mjs`, against a scripted fake SDK; `scripts/check-engine-harness.mjs`, against a real `claude` binary (opt-in) |
 | Engine host: boot-once selection, routes, gateway lifecycle, preflight, start-failure circuit breaker | `src/engine/engineHost.ts` | `scripts/test-engine-host.mjs` |
-| SDK installer: verified download, streaming tar extraction, atomic swap | `src/engine/installer.ts` | `scripts/test-engine-installer.mjs` (22 tests, every failure leaves the old install intact); the extractor was also compared byte for byte with system `tar` on two real npm packages |
+| SDK installer: verified download, streaming tar extraction, atomic swap | `src/engine/installer.ts` | `scripts/test-engine-installer.mjs` (every failure leaves the old install intact); the extractor was also compared byte for byte with system `tar` on two real npm packages |
 | Routing seam, fallback, restart prompt, post-run review, `/review` | `src/chatViewProvider.ts`, `src/extension.ts`, `host/controller.ts`, `electron/main.ts` | `test/engine-e2e.mjs` |
 | Settings > Agent engine panel (option cards, SDK status, install, restart, fast model) | `src/webviewHtml.ts`, `media/main.js`, `shell/frame.js`, `src/chatViewProvider.ts` | `test/engine-panel-e2e.mjs`, through the real UI; the desktop-only classification and the phone redaction are in `scripts/test-remote-policy.mjs` and `test-remote-redaction.mjs` |
 | Palette commands: choose engine, install SDK | `src/extension.ts` | `test/engine-commands-e2e.mjs`, through the real UI |
@@ -308,12 +324,12 @@ degrade to the built-in agent, not take the app down:
   MCP tool definition in each request (more tokens than Claude Code direct for a large server set;
   `ENABLE_TOOL_SEARCH` is the knob to check); (3) that a plugin skill shows as `stormcoder:<name>` and
   opens through the `Skill` tool. Check with a real key and a small MCP server.
-- **No run against the real `claude` binary or real provider APIs.** The stand-in follows the SDK
-  types read from `@anthropic-ai/claude-agent-sdk@0.3.319`, but the real harness may differ in ways
-  those types do not show (message ordering, hook timing, how it reacts to a stream that opens late,
-  whether it accepts every key in the sandbox settings). This is the first thing to check with a real
-  key: one Agent turn on a Claude model and one on a non-Claude model. If the real harness refuses to
-  start, the fallback above keeps the app working while that is sorted out.
+- **The real `claude` binary, but not the SDK package or real provider APIs.** `scripts/check-engine-harness.mjs`
+  passes against `claude` 2.1.357: it starts the binary with the flags the SDK gives it and answers its
+  hook and permission questions, with a scripted model behind the gateway. Not covered: the SDK's own
+  JavaScript (how it reports the process's exit code, how it closes input), whether 2.1.357 is the engine
+  inside SDK `TESTED_SDK_VERSION` (taken from the shared patch number), and any real provider. First thing
+  to check with a real key: one Agent turn on a Claude model and one on a non-Claude model.
 - **Windows and macOS.** Developed and tested on Linux only. The installer selects the right platform
   build and handles `.exe` and musl, but has only run here.
 - **Own-login mode** is implemented (no gateway, Claude models only) but has never been run with a
@@ -328,11 +344,16 @@ degrade to the built-in agent, not take the app down:
 ### Known limits
 
 - With the engine on: no Auto (an explicit Auto selection runs on the chat's own model, and the chat
-  says so), no mid-run steering, no background commands (`run_in_background` is refused), no `/compact` (the harness compacts its own
+  says so), no background commands (`run_in_background` is refused, and the harness's background tasks are
+  switched off, so a command that reaches its timeout is ended), no `/compact` (the harness compacts its own
   context; the command says so and makes no model call), and no Stormcoder memory: `remember`, `recall`,
   the run journal and `/memory` notes do not reach the harness unless `engine.appendProjectMemory` is on,
   and then only the saved notes are added to its prompt. MCP servers and
   skills work (section 6a); not offered: MCP resources and prompts, and an MCP server with a `cwd`.
+- A correction typed while the engine works reaches the model with the next tool result of the main
+  conversation; typed after the last one, it is sent as a follow-up.
+- Changing `stormcoder.engine.appendProjectMemory` or the active skills has no effect on a chat that already
+  has an engine session: the harness records its system prompt once per session.
 - The translated path emits tool calls when a provider step completes, so a large file write is not
   shown arriving; text streams normally.
 - Claude models reached through a translating provider (OpenRouter, a custom gateway) lose

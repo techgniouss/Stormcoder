@@ -123,16 +123,16 @@ function makeDeps() {
 
 // The store is seeded from what was saved, at construction — never done before, so a restart
 // lost the open tabs and the first archive save afterwards wiped History — and History
-// deletes go to the store by id rather than as a whole list it could only merge.
+// deletes go to the store by id rather than as a whole list it could only merge. What a restart
+// brings back is checked for real in test-chat-core.mjs.
 {
 	const ctor = host.slice(host.indexOf('constructor('), host.indexOf('private environmentEnabled('));
 	assert.deepStrictEqual([
 		/this\.restoreSessionState\(\);/.test(ctor),
-		/restoredSessions\(loadState\(this\.sessionMemento\)\)|restoredSessions\(saved\)/.test(host),
-		/HISTORY_KEY\) \?\? \[\]\)/.test(host.slice(host.indexOf('private restoreSessionState('))),
+		/this\.chatFiles\.load\(\)/.test(host.slice(host.indexOf('private restoreSessionState('))),
 		/case 'deleteHistory':[\s\S]{0,400}this\.sessionStore\.deleteHistory\(/.test(host),
 		/case 'saveHistory'/.test(host),
-	], [true, true, true, true, false]);
+	], [true, true, true, false]);
 }
 
 console.log('test-send-history: all assertions passed');

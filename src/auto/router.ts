@@ -7,7 +7,7 @@ import * as vscode from 'vscode';
 import { ProviderRegistry } from '../providers/registry';
 import { compareVersionsDesc } from '../providers/modelCost';
 export { compareVersionsDesc };
-import { ModelEntry, ProviderInfo, entrySupportsTools, modelSupportsVision } from '../providers/types';
+import { ModelEntry, ProviderInfo, entrySupportsTools, entrySupportsVision } from '../providers/types';
 
 /**
  * The phases of an Auto run. Each phase can be served by a different model/provider,
@@ -85,7 +85,7 @@ export const NOT_AUTO_INFERRED = new Set(['custom', 'antigravity', 'copilot', 'g
  * a choice the user did not make — spending their credits on it is not ours to decide.
  * A user who wants one pins it per role, which bypasses inference entirely.
  */
-export const NOT_AUTO_SELECTED_MODELS: RegExp[] = [/fable/i, /opus/i, /\bo[13]-pro\b/i, /gpt-[0-9.]+-pro\b/i];
+export const NOT_AUTO_SELECTED_MODELS: RegExp[] = [/fable/i, /opus/i, /\bo[13]-pro\b/i, /gpt-[0-9.]+-pro\b/i, /mythos/i, /-astra\b/i, /argon/i];
 
 /**
  * Models never used for inline completion, however capable.
@@ -139,9 +139,9 @@ const MAX_PER_PROVIDER = 2;
  */
 const ROLE_AFFINITY: Record<RoutedRole, RegExp[]> = {
 	// Planning and review are reasoning passes: prefer larger/thinking checkpoints.
-	plan: [/sonnet|gpt-5|gpt-4|\bo[1-4]\b|large|max\b|reason|think|-r1|deepseek|nemotron|glm|235b|120b|70b/i],
-	code: [/coder|-code|sonnet|gpt-5|gpt-4|devstral|codestral|qwen3|llama-3\.3|llama-4|gpt-oss|kimi|glm|deepseek|nemotron|120b|70b/i],
-	review: [/sonnet|gpt-5|gpt-4|\bo[1-4]\b|large|max\b|reason|think|-r1|deepseek|nemotron|glm|120b|70b/i],
+	plan: [/sonnet|gpt-(?:[4-9]|\d\d)|\bo[1-4]\b|large|max\b|reason|think|-r1|deepseek|nemotron|glm|235b|120b|70b/i],
+	code: [/coder|-code|sonnet|gpt-(?:[4-9]|\d\d)|devstral|codestral|qwen3|llama-3\.3|llama-4|gpt-oss|kimi|glm|deepseek|nemotron|120b|70b/i],
+	review: [/sonnet|gpt-(?:[4-9]|\d\d)|\bo[1-4]\b|large|max\b|reason|think|-r1|deepseek|nemotron|glm|120b|70b/i],
 	// Deliberately NOT a copy of `code`, which matches deepseek/-r1/think and 70b/120b: every
 	// one of those is wrong for a model that must answer in under a second.
 	// Also deliberately excludes small/fast marketing terms (instant, flash, a bare
@@ -157,7 +157,7 @@ const ROLE_AFFINITY: Record<RoutedRole, RegExp[]> = {
 };
 
 /** Small/fast checkpoints — usable, but ranked under a larger sibling from the same key. */
-const LIGHTWEIGHT = /(?<![a-z])mini(?![a-z])|ministral|lite|small|tiny|instant|haiku|flash|\b[1-9]b\b|-[1-9]b\b|1[0-9]b\b/i;
+const LIGHTWEIGHT = /(?<![a-z])mini(?![a-z])|ministral|lite|small|tiny|instant|haiku|flash|-luna\b|\b[1-9]b\b|-[1-9]b\b|1[0-9]b\b/i;
 
 /**
  * Magnitude of the lightweight-checkpoint adjustment to a candidate's score. Auto roles
@@ -399,7 +399,7 @@ export class RoleRouter {
 		if (role === 'code' && !this.toolCapable(providerId, info, model)) {
 			return false;
 		}
-		return !(needs.vision && !modelSupportsVision(info, model));
+		return !(needs.vision && !entrySupportsVision(info, entries, model));
 	}
 
 	/** Resolves every role (for the settings UI and pre-flight checks). */
@@ -440,7 +440,7 @@ export class RoleRouter {
 		}
 		// Checked here as well as in `selectable` so a *pinned* model that can't take the
 		// run's images is reported as a routing problem rather than a provider 400 mid-run.
-		if (needs.vision && !modelSupportsVision(provider.info, model)) {
+		if (needs.vision && !entrySupportsVision(provider.info, this.catalog?.(providerId), model)) {
 			return {
 				role, roleLabel, providerId, providerLabel, model, source, ready: false,
 				problem: `"${model}" doesn't accept image input. Remove the attached image(s) or pin a vision-capable model for ${roleLabel.toLowerCase()}.`,
@@ -449,7 +449,7 @@ export class RoleRouter {
 		if (provider.info.requiresApiKey && !await this.credentials(providerId, memo)) {
 			return {
 				role, roleLabel, providerId, providerLabel, model, source, ready: false,
-				problem: `No API key for ${providerLabel}. Add a key or sign in (⚙ Providers) to use it for ${roleLabel.toLowerCase()}.`,
+				problem: `No API key for ${providerLabel}. Add a key or sign in under Settings, Providers to use it for ${roleLabel.toLowerCase()}.`,
 			};
 		}
 		return { role, roleLabel, providerId, providerLabel, model, source, ready: true };
@@ -469,7 +469,7 @@ export class RoleRouter {
 			model: '',
 			source: 'inferred',
 			ready: false,
-			problem: `No configured provider can serve ${ROLE_LABELS[role].toLowerCase()}${requirement}. Add an API key (⚙ Providers) or pin a model in settings.`,
+			problem: `No configured provider can serve ${ROLE_LABELS[role].toLowerCase()}${requirement}. Add an API key under Settings, Providers, or pin a model under Auto routing.`,
 		};
 	}
 }

@@ -6,12 +6,14 @@
 import * as vscode from 'vscode';
 import { HookSpec, loadHooks } from './hooks';
 import { SandboxMode, parseSandboxMode } from './sandbox';
+import { SimpleCommand, fromDir, gitSubcommandAt, simpleCommands, splitCommand, trimClosing } from './commandText';
 
 /**
  * When the agent stops for permission, laxest last:
  * - `always` — every write and every command is confirmed.
  * - `auto-edits` — file edits inside the workspace go through; commands are confirmed.
- * - `yolo` — nothing is confirmed; only the hard guardrails below still apply.
+ * - `yolo` — next to nothing is confirmed; the hard guardrails below still apply. They confine the
+ *   file tools to the workspace, not commands: those can reach the whole computer unless the sandbox is on.
  *
  * Read-only tools have never prompted under any policy, which is what retired the former
  * fourth rung `auto-readonly`: it was indistinguishable from `always` in behaviour while
@@ -70,6 +72,43 @@ export function applyApprovalFloor(configured: ApprovalPolicy, origin: RunOrigin
 }
 
 /**
+ * The approval policy of a run that is going on, read again for every call.
+ *
+ * Turning it stricter counts at once: someone who switches to Always Ask because a run does
+ * something alarming means this run. Turning it looser counts only when the user at the desktop
+ * does it in the picker, so nothing else that changes the setting can loosen a run in flight, and a
+ * run from a phone never gets past its floor.
+ */
+export class LiveApproval {
+	private policy: ApprovalPolicy;
+	private count = 0;
+
+	constructor(configured: ApprovalPolicy, private readonly origin: RunOrigin, private readonly floor: ApprovalPolicy) {
+		this.policy = applyApprovalFloor(configured, origin, floor);
+	}
+
+	get current(): ApprovalPolicy {
+		return this.policy;
+	}
+
+	/** How often it was tightened. What the user allowed "for this run" before that no longer counts. */
+	get tightened(): number {
+		return this.count;
+	}
+
+	change(configured: ApprovalPolicy, byDesktopUser: boolean): void {
+		const next = applyApprovalFloor(configured, this.origin, this.floor);
+		const stricter = APPROVAL_STRICTNESS.indexOf(next) < APPROVAL_STRICTNESS.indexOf(this.policy);
+		if (stricter) {
+			this.count++;
+		}
+		if (stricter || byDesktopUser) {
+			this.policy = next;
+		}
+	}
+}
+
+/**
  * Reads a stored policy. A value written by an older build (`auto-readonly`) resolves to
  * the rung that matches how it actually behaved, rather than falling through to the
  * default and quietly *loosening* a setting the user chose to tighten.
@@ -112,6 +151,11 @@ export interface Guardrails {
 	readonly parallelReads: boolean;
 	/** Shell `run_command` executes through; empty means the platform default. */
 	readonly shell: string;
+	/**
+	 * Under `auto-edits`, run commands that only look at the project without a card (see
+	 * `readOnlyCommands.ts`). Set for runs started at the desktop; a phone's runs ask about every command.
+	 */
+	readonly readOnlyCommands?: boolean;
 	/** `stormcoder.hooks`: commands run before and after tool calls. Absent means none. */
 	readonly hooks?: readonly HookSpec[];
 	/** `stormcoder.agent.sandbox`: run commands inside an OS sandbox. Absent means off. */
@@ -227,8 +271,11 @@ export interface GuardrailCheck {
 	readonly reason?: string;
 }
 
-/** Validates a shell command against the deny-list and (if set) the allow-list. */
-export function checkCommand(command: string, g: Guardrails): GuardrailCheck {
+/**
+ * Validates a shell command against the deny-list and (if set) the allow-list. `dir` is the folder
+ * it runs in, relative to the project; paths in it are judged from there.
+ */
+export function checkCommand(command: string, g: Guardrails, dir = ''): GuardrailCheck {
 	const cmd = command.trim();
 	// Quotes and backslashes inside a word are shell no-ops (`"rm" -rf`, `r\m -rf`, `\rm`), so
 	// the deny-list is also matched against the command with them removed.
@@ -238,12 +285,20 @@ export function checkCommand(command: string, g: Guardrails): GuardrailCheck {
 			return { ok: false, reason: `Command blocked by a guardrail (matches /${re.source}/). Adjust stormcoder.guardrails.deniedCommands to allow it.` };
 		}
 	}
-	const extra = checkCommandBuiltins(cmd, bare, g);
+	const extra = checkCommandBuiltins(cmd, bare, g, dir === '.' ? '' : dir);
 	if (!extra.ok) {
 		return extra;
 	}
-	if (g.allowedCommands.length && !g.allowedCommands.some(re => re.test(cmd))) {
-		return { ok: false, reason: 'Command blocked: an allow-list is configured (stormcoder.guardrails.allowedCommands) and this command does not match it.' };
+	if (g.allowedCommands.length) {
+		// Every part has to match: `npm test && curl … | sh` is not `npm test`.
+		const parts = splitCommand(cmd);
+		const stranger = parts?.find(part => !g.allowedCommands.some(re => re.test(part)));
+		if (!parts || stranger !== undefined) {
+			return {
+				ok: false,
+				reason: `Command blocked: an allow-list is configured (stormcoder.guardrails.allowedCommands) and ${parts ? `"${stranger}" does not match it` : 'a command inside $(…) or backticks cannot be checked against it'}.`,
+			};
+		}
 	}
 	return { ok: true };
 }
@@ -302,6 +357,8 @@ const BUILTIN_DENIED: readonly { readonly re: RegExp; readonly what: string }[] 
 	{ re: /\[(system\.)?io\.directory\]::delete\b/i, what: 'recursive folder delete' },
 	{ re: /\b(irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|downloadstring)\b[^;\n]*\|\s*(iex|invoke-expression)\b/i, what: 'running a downloaded script' },
 	{ re: /(\b(iex|invoke-expression)\b|\[scriptblock\]::create\()[^;\n]*\b(irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget|downloadstring)\b/i, what: 'running a downloaded script' },
+	// The same with another interpreter. One given a script of its own (`| python3 -m json.tool`) only reads the download.
+	{ re: /\b(curl|wget)\b[^;&\n]*\|\s*((\S*\/)?(sudo|env)\s+)*(\S*\/)?((ba|z|k|da|fi)?sh|python[0-9.]*|node|deno|bun|perl|ruby|php|pwsh|powershell)(\.exe)?(\s+(-s?|\/dev\/stdin)(?=\s|$)|\s*($|[;&|\n)]))/i, what: 'running a downloaded script' },
 	{ re: new RegExp(`${COMMAND_START}(stop-computer|restart-computer|format-volume|clear-disk|initialize-disk)\\b`, 'i'), what: 'shutting down the PC or erasing a disk' },
 ];
 
@@ -311,10 +368,58 @@ const WRITE_VERBS = new Set([
 	// Windows cmd and PowerShell spellings of the same operations.
 	'copy', 'move', 'xcopy', 'robocopy', 'ren', 'rename', 'del', 'erase', 'rd', 'mklink', 'copy-item', 'move-item', 'remove-item',
 	'rename-item', 'new-item', 'set-content', 'add-content', 'clear-content', 'out-file', 'set-itemproperty',
+	'tee-object', 'export-csv', 'sc', 'ac', 'ni', 'clc', 'cpi', 'mi', 'ri', 'rni', 'scp',
 ]);
 
-/** Words that only run the next command, so the verb is the word after them. */
-const COMMAND_WRAPPERS = new Set(['sudo', 'env', 'command', 'nohup', 'time', 'nice', 'exec', 'builtin', 'stdbuf', 'ionice', 'setsid']);
+/** Programs that write where an option says, and the options that say it. */
+const OUTPUT_OPTION = /^(?:-[a-z]*[oC]|-[A-Za-z]*O|-[dPDc]|--(?:output|output-dir|output-document|directory|directory-prefix|dump-header|cookie-jar)|-[Oo][Uu][Tt]\w*)$/;
+const OUTPUT_ATTACHED = /^(?:--(?:output|output-dir|output-document|directory|directory-prefix|dump-header|cookie-jar)=|-[oOCdPD])(.+)$/;
+const OUTPUT_VERBS = new Set(['curl', 'wget', 'tar', 'bsdtar', 'unzip', '7z', 'iwr', 'irm', 'invoke-webrequest', 'invoke-restmethod', 'sort', 'openssl', 'certutil', 'gcc', 'ssh-keygen']);
+
+/** Git settings whose value is a program git will run later. */
+const GIT_RUNS_PROGRAM = new RegExp('^(core\\.(hookspath|fsmonitor|sshcommand|pager|askpass|gitproxy)|alias\\..+|diff\\.(external|.+\\.(command|textconv))|(diff|merge)tool\\..+\\.cmd|merge\\..+\\.driver'
+	+ '|filter\\..+\\.(clean|smudge|process)|gpg\\.(.+\\.)?program|credential\\.(.+\\.)?helper|include(if\\..+)?\\.path|init\\.templatedir|interactive\\.difffilter|pager\\..+)$', 'i');
+/** Values of those settings that run nothing of the project's, or only a git part everyone has. */
+const GIT_HARMLESS_VALUE = /^(|cat|less|true|false|:|\/dev\/null|nul|store|cache|manager|manager-core|osxkeychain|wincred|libsecret)$/i;
+
+/** The git setting a command makes that would have git run a program, or undefined. */
+function gitProgramSetting(c: SimpleCommand): string | undefined {
+	const runs = (key: string, value: string): boolean => GIT_RUNS_PROGRAM.test(key) && !GIT_HARMLESS_VALUE.test(value)
+		&& (!/^alias\./i.test(key) || /^!|(^|\s)-c\s/.test(value)) // a plain alias only shortens a git command
+		&& !(/pager|difffilter/i.test(key) && /^[\w.-]+(\s--?[\w=-]+)*$/.test(value)); // `delta`, `less -FRX`: an installed program, not a file of the project
+	const sub = gitSubcommandAt(c.args);
+	for (const [i, arg] of c.args.slice(0, sub < 0 ? undefined : sub).entries()) {
+		const [, key, value] = /^([^=]+)=?(.*)$/.exec(arg === '-c' ? c.args[i + 1] ?? '' : '') ?? [];
+		if (key && runs(key, value)) {
+			return key;
+		}
+	}
+	if (c.args[sub] !== 'config') {
+		return undefined;
+	}
+	const rest = c.args.slice(sub + 1);
+	if (rest.some(a => /^(--(get|unset|list|remove-section)\S*|-l|get|list|unset)$/.test(a))) {
+		return undefined;
+	}
+	const at = rest.findIndex(a => GIT_RUNS_PROGRAM.test(a));
+	// A key alone reads the setting.
+	return at >= 0 && rest.length > at + 1 && runs(rest[at], trimClosing(rest.slice(at + 1).join(' '))) ? rest[at] : undefined;
+}
+
+/** What a git command throws away that nothing can bring back, or undefined. The deny-list has the older spellings. */
+function gitDiscard(c: SimpleCommand): string | undefined {
+	const at = gitSubcommandAt(c.args);
+	const rest = c.args.slice(at + 1).map(trimClosing);
+	const force = rest.some(a => /^(-[a-z]*f[a-z]*|--f(o(r(ce?)?)?)?)$/i.test(a));
+	switch (at < 0 ? '' : c.args[at]) {
+		case 'clean': return force ? 'git clean --force' : undefined;
+		case 'checkout': return force ? 'git checkout --force' : rest.some(a => /^:\/|^:\(top\)/.test(a)) ? 'git checkout of the whole project' : undefined;
+		case 'switch': return force || rest.includes('--discard-changes') ? 'git switch --discard-changes' : undefined;
+		case 'restore': return rest.some(a => /^:\/|^:\(top\)/.test(a)) && !(rest.includes('--staged') && !rest.includes('--worktree')) ? 'git restore of the whole project' : undefined;
+		case 'worktree': return rest[0] === 'remove' && force ? 'git worktree remove --force' : undefined;
+		default: return undefined;
+	}
+}
 
 /** Interpreters that run inline code and so can write anywhere without a visible path argument. */
 const INLINE_INTERPRETERS = /\b(node|nodejs|python[0-9.]*|perl|ruby|php|deno|bun)\b[^;&|\n]*\s(-e|-c|-r|-E|--eval|--print|-p)\b/i;
@@ -336,7 +441,7 @@ function foldPath(path: string): string {
 }
 
 /** Whether a path-like token matches a protected pattern or a memory file, as {@link checkPath} would on a write. */
-function protectedTokenMatch(token: string, g: Guardrails): string | undefined {
+export function protectedTokenMatch(token: string, g: Guardrails): string | undefined {
 	const clean = foldPath(normalizeWorkspacePath(token).replace(/\/+$/, ''));
 	if (!clean) {
 		return undefined;
@@ -368,7 +473,7 @@ function builtinDenial(what: string): GuardrailCheck {
  * and of inline interpreter code against the protected-path list, so a shell command cannot
  * write to a path the file tools refuse to touch.
  */
-function checkCommandBuiltins(cmd: string, bare: string, g: Guardrails): GuardrailCheck {
+function checkCommandBuiltins(cmd: string, bare: string, g: Guardrails, dir: string): GuardrailCheck {
 	for (const rule of BUILTIN_DENIED) {
 		if (rule.re.test(cmd) || rule.re.test(bare)) {
 			return builtinDenial(rule.what);
@@ -387,36 +492,56 @@ function checkCommandBuiltins(cmd: string, bare: string, g: Guardrails): Guardra
 	// `bare` has its backslashes removed (so `r\m` reads as `rm`), which also turns the Windows path
 	// `.git\config` into `.gitconfig`; the scan therefore also runs on the command with only its
 	// quotes removed, where path separators survive.
-	for (const segment of [bare, cmd.replace(/["']/g, '')].flatMap(text => text.split(/&&|\|\||[;&|\n]/))) {
-		const tokens = segment.trim().split(/\s+/).filter(Boolean);
-		if (!tokens.length) {
-			continue;
-		}
+	for (const c of [bare, cmd.replace(/["']/g, '')].flatMap(text => simpleCommands(text, dir))) {
+		/** The protected pattern a word names, as written or seen from the folder the command is in by then. */
+		const hits = (word: string): string | undefined => {
+			const token = trimClosing(word);
+			return token ? protectedTokenMatch(token, g) ?? (c.dir ? protectedTokenMatch(fromDir(c.dir, token), g) : undefined) : undefined;
+		};
+		const { words, verb, args } = c;
 		// Redirections: `> f`, `>> f`, `2> f`, `>f`, `&>f`.
-		for (let i = 0; i < tokens.length; i++) {
-			const m = /^\d*&?>>?(.*)$/.exec(tokens[i]);
+		for (let i = 0; i < words.length; i++) {
+			const m = /^\d*&?>>?\|?(.*)$/.exec(words[i]) ?? /[^-=]>>?([^>=].*)$/.exec(words[i]);
 			if (m) {
-				const target = m[1] || tokens[i + 1] || '';
-				const hit = target && !target.startsWith('&') ? protectedTokenMatch(target, g) : undefined;
+				const target = m[1] || words[i + 1] || '';
+				const hit = target && !target.startsWith('&') ? hits(target) : undefined;
 				if (hit) {
 					return blocked(target, hit);
 				}
 			}
 		}
-		const verbIndex = tokens.findIndex(t => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) && !COMMAND_WRAPPERS.has(t.toLowerCase()) && !(t.length > 1 && t.startsWith('-')) && !/^\d+$/.test(t));
-		const verb = (tokens[verbIndex] ?? '').replace(/^.*\//, '').toLowerCase();
-		const args = tokens.slice(verbIndex + 1);
-		const isSedInPlace = verb === 'sed' && args.some(a => /^-[a-z]*i/i.test(a) || a.startsWith('--in-place'));
-		if (WRITE_VERBS.has(verb) || isSedInPlace || verb === 'dd') {
+		const inPlace = (verb === 'sed' && args.some(a => /^-[a-z]*i/i.test(a) || a.startsWith('--in-place'))) || (/^(perl|ruby)$/.test(verb) && args.some(a => /^-[a-z0-9]*i/.test(a)));
+		if (WRITE_VERBS.has(verb) || inPlace || verb === 'dd') {
 			for (const arg of args) {
 				const value = verb === 'dd' ? (arg.startsWith('of=') ? arg.slice(3) : '') : arg;
 				if (!value || value.startsWith('-')) {
 					continue;
 				}
-				const hit = protectedTokenMatch(value, g);
+				const hit = hits(value);
 				if (hit) {
 					return blocked(value, hit);
 				}
+			}
+		}
+		if (OUTPUT_VERBS.has(verb) || verb === 'git') {
+			for (const [i, arg] of args.entries()) {
+				// Both readings: `-sofile` is one word to curl, `-OutFile` an option to PowerShell.
+				for (const target of [OUTPUT_ATTACHED.exec(arg)?.[1], OUTPUT_OPTION.test(arg) ? args[i + 1] : undefined]) {
+					const hit = target && (verb !== 'git' || arg.startsWith('--output')) ? hits(target) : undefined;
+					if (hit) {
+						return blocked(target!, hit);
+					}
+				}
+			}
+		}
+		if (verb === 'git') {
+			const setting = gitProgramSetting(c);
+			if (setting) {
+				return builtinDenial(`the git setting ${setting} runs a program`);
+			}
+			const discard = gitDiscard(c);
+			if (discard) {
+				return builtinDenial(discard);
 			}
 		}
 	}
@@ -536,10 +661,9 @@ function inFolder(folder: vscode.WorkspaceFolder, relative: string, multiRoot: b
  * when there is no workspace or the path is empty.
  *
  * Three forms are accepted, in order: an absolute path inside one of the folders (models do
- * emit these, and rebasing one onto the root used to produce a nonsense path that simply
- * failed to open); a `folderName/…` path, which is the form search and glob results take
- * when several folders are open; and finally a plain relative path, which belongs to the
- * first folder exactly as it always has.
+ * emit these; one outside every folder is undefined, never rebased onto the root); a
+ * `folderName/…` path, which is the form search and glob results take when several folders are
+ * open; and finally a plain relative path, which belongs to the first folder.
  *
  * The folder-name branch is skipped entirely for single-root workspaces, so the common case
  * behaves identically to before. With several folders open, a first segment that happens to
@@ -552,16 +676,18 @@ export function resolveWorkspacePath(rawPath: string): WorkspacePath | undefined
 		return undefined;
 	}
 	const multiRoot = folders.length > 1;
-	const raw = rawPath.trim().replace(/\\/g, '/');
+	let raw = rawPath.trim().replace(/\\/g, '/');
+	if (folders.some(f => isWindowsPath(f.uri.fsPath))) {
+		// How Git Bash, WSL and Cygwin print `C:\Users\me`: the shell's own `pwd` is where models get it.
+		raw = raw.replace(/^\/(?:mnt\/|cygdrive\/)?([a-zA-Z])(?=\/|$)/, '$1:');
+	}
 
-	// An absolute path is only honoured when it actually lands inside a folder; anything
-	// else falls through and is treated as relative, so `/etc/passwd` still normalizes to
-	// `etc/passwd` and is then reported as missing rather than read.
-	if (/^([a-zA-Z]:\/|\/)/.test(raw)) {
+	// An absolute path (or one in the home folder) is only honoured when it lands inside a
+	// folder. Treated as relative, `/tmp/x` became `<project>/tmp/x`: a write there made a junk
+	// copy, was approved as a workspace edit and was reported as done.
+	if (/^([a-zA-Z]:|~)?\/|^[a-zA-Z]:$/.test(raw)) {
 		const folder = folderContaining(raw, folders);
-		if (folder) {
-			return inFolder(folder, raw.slice(folder.uri.fsPath.replace(/[\\/]+$/, '').length), multiRoot);
-		}
+		return folder && inFolder(folder, raw.slice(folder.uri.fsPath.replace(/[\\/]+$/, '').length), multiRoot);
 	}
 
 	const clean = normalizeWorkspacePath(rawPath);

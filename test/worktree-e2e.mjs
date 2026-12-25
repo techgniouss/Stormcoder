@@ -4,6 +4,8 @@
 // chat, and closing a worktree chat never throws work away.
 import { launchChromium } from './browser.mjs';
 import { startHost, startMock } from './harness.mjs';
+// On Windows a folder that a program is just looking into (git, a virus scanner) goes a moment later.
+import { removeWorkspace as remove } from '../scripts/remove-workspace.mjs';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,7 +13,8 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 
 const mock = await startMock(req => {
-	const alreadyWrote = req.messages.some(m => m.role === 'tool');
+	// Of this message: the calls of earlier ones are in the request too.
+	const alreadyWrote = req.messages.slice(req.messages.findLastIndex(m => m.role === 'user')).some(m => m.role === 'tool');
 	if (req.tools?.some(t => t.function?.name === 'write_file') && !alreadyWrote) {
 		const goal = String(req.messages.filter(m => m.role === 'user').at(-1)?.content);
 		const name = /create (\S+)/.exec(goal)?.[1] ?? 'out.txt';
@@ -23,12 +26,23 @@ const host = await startHost({ mockPort: mock.port });
 const project = host.project;
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' });
 git(project, 'init', '-q', '-b', 'main');
+// Whatever the computer's own git setting says: the files are compared byte for byte.
+git(project, 'config', 'core.autocrlf', 'false');
 git(project, 'config', 'user.name', 'Test');
 git(project, 'config', 'user.email', 'test@example.com');
 fs.writeFileSync(path.join(project, 'README.md'), 'project\n');
 fs.writeFileSync(path.join(project, '.gitignore'), '.stormcoder/\n');
 git(project, 'add', '-A');
 git(project, 'commit', '-q', '-m', 'first');
+
+// A repository whose project is a subfolder, for the last part.
+const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-sub-'));
+fs.mkdirSync(path.join(repo, 'app'));
+fs.writeFileSync(path.join(repo, 'app', 'main.txt'), 'main\n');
+git(repo, 'init', '-q', '-b', 'main');
+git(repo, 'config', 'core.autocrlf', 'false');
+git(repo, 'add', '-A');
+git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'first');
 
 /** Every worktree folder the app has created for this project. */
 function worktreeDirs() {
@@ -101,6 +115,92 @@ try {
 	assert.equal(fs.readFileSync(path.join(project, 'outside.txt'), 'utf8'), 'written by the agent: outside.txt\n');
 	assert.equal(fs.existsSync(path.join(worktree, 'outside.txt')), false);
 
+	// 5b. The Changes view docked beside the chat: a Discard asked for one chat's folder is dropped
+	// when another chat comes to the front, and neither folder loses anything.
+	await page.click('[data-view=changes]');
+	await changes.getByRole('button', { name: 'Dock beside chat' }).click();
+	await chat.locator('.chat-tab:has(.tab-wt)').click();
+	const kept = changes.locator('.ch-row', { hasText: 'kept.txt' });
+	await kept.waitFor({ timeout: 10000 });
+	await kept.click();
+	await changes.locator('.ch-pane-head').getByRole('button', { name: 'Discard' }).click();
+	await changes.locator('.ch-confirm').waitFor();
+	await chat.locator('.chat-tab').first().click();
+	await changes.locator('.ch-confirm').waitFor({ state: 'detached', timeout: 10000 });
+	await changes.locator('.ch-row', { hasText: 'outside.txt' }).waitFor({ timeout: 10000 });
+	assert.equal(await kept.count(), 0, 'the list is the project\'s now');
+	assert.ok(fs.existsSync(path.join(worktree, 'kept.txt')) && fs.existsSync(path.join(project, 'outside.txt')));
+	// The same click a moment too early (the view still shows the old folder) is refused by the host.
+	const refused = await page.evaluate(folder => window.stormcoder.command('git.discard', { folder }, ['outside.txt', 'kept.txt']), worktree);
+	assert.deepEqual([refused.ok, refused.kind], [false, 'moved']);
+	assert.ok(fs.existsSync(path.join(worktree, 'kept.txt')) && fs.existsSync(path.join(project, 'outside.txt')));
+	// A comment on a line goes into the message box, with the file and line, and is not sent.
+	await changes.locator('.ch-row', { hasText: 'outside.txt' }).click();
+	await changes.locator('.ch-ln', { hasText: 'written by the agent' }).locator('i').last().click();
+	await changes.getByRole('textbox', { name: 'Comment on outside.txt line 1' }).fill('Say who wrote it');
+	await changes.getByRole('button', { name: 'Add comment' }).click();
+	await changes.locator('.ch-comment', { hasText: 'Say who wrote it' }).waitFor();
+	await changes.getByRole('button', { name: 'Add to message' }).click();
+	await page.waitForFunction(() => /outside\.txt:1: Say who wrote it/.test(document.querySelector('#view-chat').contentDocument.querySelector('#input').value), undefined, { timeout: 5000 });
+	assert.equal(await changes.locator('.ch-comment').count(), 0);
+	await chat.locator('#input').fill('');
+	// "This run" hides what the run did not touch.
+	fs.writeFileSync(path.join(project, 'by-hand.txt'), 'x\n');
+	await page.evaluate(() => window.StormChanges.refresh());
+	await changes.locator('.ch-row', { hasText: 'by-hand.txt' }).waitFor({ timeout: 10000 });
+	await changes.getByRole('button', { name: 'This run' }).click();
+	assert.equal(await changes.locator('.ch-row', { hasText: 'by-hand.txt' }).count(), 0);
+	assert.equal(await changes.locator('.ch-row', { hasText: 'outside.txt' }).count(), 1);
+	fs.rmSync(path.join(project, 'by-hand.txt'));
+
+	// 5c. A worktree chat's commits are merged into the project from the view, after a question.
+	await chat.locator('body').evaluate(() => { window.dispatchEvent(new CustomEvent('stormcoder-new-worktree-chat')); });
+	await chat.locator('.chat-tab:has(.tab-wt)').nth(1).waitFor({ timeout: 15000 });
+	const merging = worktreeDirs().find(d => d !== worktree);
+	fs.writeFileSync(path.join(merging, 'merged.txt'), 'from the chat\n');
+	await page.evaluate(() => window.StormChanges.refresh());
+	await changes.locator('.ch-row', { hasText: 'merged.txt' }).waitFor({ timeout: 10000 });
+	await changes.getByRole('button', { name: 'Merge into project' }).click();
+	await changes.getByText('Commit this chat\'s changes first').waitFor({ timeout: 10000 });
+	git(merging, 'add', '-A');
+	git(merging, 'commit', '-q', '-m', 'work to merge');
+	await page.evaluate(() => window.StormChanges.refresh());
+	await changes.getByText('Working tree clean').waitFor({ timeout: 10000 });
+	await changes.getByRole('button', { name: 'Merge into project' }).click();
+	await changes.locator('.ch-confirm', { hasText: 'work to merge' }).waitFor({ timeout: 10000 });
+	assert.equal(fs.existsSync(path.join(project, 'merged.txt')), false, 'nothing is merged before the answer');
+	await changes.locator('.ch-confirm').getByRole('button', { name: 'Merge', exact: true }).click();
+	await changes.getByText('Merged 1 commit into main').waitFor({ timeout: 15000 });
+	assert.equal(fs.readFileSync(path.join(project, 'merged.txt'), 'utf8'), 'from the chat\n');
+	await chat.locator('.chat-tab.active .tab-close').click();
+	for (let i = 0; i < 80 && fs.existsSync(merging); i++) { await new Promise(r => setTimeout(r, 100)); }
+	await chat.locator('.chat-tab').first().click();
+	// 5d. A conflict can be finished in the view: one side is taken after a question, then committed.
+	await changes.locator('.ch-row', { hasText: 'outside.txt' }).waitFor({ timeout: 10000 });
+	git(project, 'checkout', '-q', '-b', 'side');
+	fs.writeFileSync(path.join(project, 'README.md'), 'side\n');
+	git(project, 'commit', '-q', '-am', 'side');
+	git(project, 'checkout', '-q', 'main');
+	fs.writeFileSync(path.join(project, 'README.md'), 'main\n');
+	git(project, 'commit', '-q', '-am', 'main');
+	try { git(project, 'merge', 'side'); } catch { /* the conflict is the point */ }
+	await page.evaluate(() => window.StormChanges.refresh());
+	await changes.locator('.ch-row', { hasText: 'README.md' }).click();
+	await changes.locator('.ch-t', { hasText: 'side' }).waitFor({ timeout: 10000 });
+	await changes.getByRole('button', { name: 'Mark resolved' }).click();
+	await changes.getByText('Conflict markers are still in this file').waitFor({ timeout: 10000 });
+	await changes.getByRole('button', { name: 'Cancel' }).click();
+	await changes.getByRole('button', { name: 'Use incoming' }).click();
+	assert.match(fs.readFileSync(path.join(project, 'README.md'), 'utf8'), /<<<<<<</, 'nothing changes before the answer');
+	await changes.locator('.ch-confirm').getByRole('button', { name: 'Use incoming' }).click();
+	await changes.getByText('Commit to finish the merge.').waitFor({ timeout: 10000 });
+	assert.equal(fs.readFileSync(path.join(project, 'README.md'), 'utf8'), 'side\n');
+	await changes.getByRole('button', { name: /^Commit/ }).click();
+	await changes.getByText('Committed', { exact: false }).waitFor({ timeout: 15000 });
+	assert.equal(git(project, 'log', '-1', '--format=%s').trim(), "Merge branch 'side'", 'with the message git prepared');
+	await changes.getByRole('button', { name: 'Undock' }).click();
+	await page.click('[data-view=chat]');
+
 	// 6. Closing the worktree chat while it has uncommitted work asks first; cancelling keeps
 	// the chat, and confirming keeps the folder.
 	const wtTab = chat.locator('.chat-tab:has(.tab-wt)');
@@ -152,6 +252,58 @@ try {
 	assert.ok(models.includes('mock-model') && models.includes('glm-4.6'), 'each chat asked its own model');
 	// The asking chat itself ran nothing.
 	await chat.getByText('each in its own worktree chat').waitFor();
+
+	// 9. A project opened as a subfolder of its repository. A worktree chat closed with work in it and
+	// reopened from History goes on in the same subfolder of its worktree, also when git took the
+	// empty subfolder away; when the whole folder is gone it says so on opening and on sending.
+	const app = path.join(repo, 'app');
+	const sub = await startHost({ mockPort: mock.port, env: { MJ_FOLDER: app } });
+	try {
+		const p2 = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+		await p2.goto(sub.url);
+		const c2 = p2.frameLocator('#view-chat');
+		await c2.locator('.chat-tab').first().waitFor();
+		const run2 = async goal => {
+			await c2.locator('.seg-btn[data-value=agent]').click();
+			await c2.locator('#input').fill(goal);
+			await c2.locator('#input').press('Enter');
+		};
+		const file = name => path.join(checkout, 'app', name);
+		const appears = async name => { for (let i = 0; i < 150 && !fs.existsSync(file(name)); i++) { await new Promise(r => setTimeout(r, 100)); } assert.ok(fs.existsSync(file(name)), name + ' is in the worktree\'s subfolder'); await c2.locator('#sendButton:not(.hidden)').waitFor({ timeout: 15000 }); };
+		const reopen = async () => {
+			await c2.locator('.chat-tab:has(.tab-wt) .tab-close').click();
+			const keep = p2.getByRole('button', { name: 'Close and Keep the Folder' });
+			if (fs.existsSync(checkout)) { await keep.click({ timeout: 10000 }); }
+			await c2.locator('.chat-tab:has(.tab-wt)').waitFor({ state: 'detached', timeout: 10000 });
+			await p2.click('.rail-btn[data-view=history]');
+			await c2.locator('#historyPanel .history-info').first().click();
+			await c2.locator('.chat-tab.active .tab-wt').waitFor({ timeout: 10000 });
+		};
+		await c2.locator('body').evaluate(() => { window.dispatchEvent(new CustomEvent('stormcoder-new-worktree-chat')); });
+		await c2.locator('.chat-tab.active .tab-wt').waitFor({ timeout: 15000 });
+		const home = path.join(sub.data, 'worktrees');
+		const key = fs.readdirSync(home)[0];
+		const checkout = path.join(home, key, fs.readdirSync(path.join(home, key))[0]);
+		await run2('create one.txt');
+		await appears('one.txt');
+		await reopen();
+		await run2('create two.txt');
+		await appears('two.txt');
+		await remove(path.join(checkout, 'app'));
+		await run2('create three.txt');
+		await appears('three.txt');
+		assert.deepEqual(fs.readdirSync(app).filter(n => n.endsWith('.txt')), ['main.txt'], 'nothing was written in the project');
+		await remove(checkout);
+		await reopen();
+		await c2.getByText(/worktree folder is gone\. What was committed there is on branch stormcoder\//).first().waitFor({ timeout: 10000 });
+		await run2('create four.txt');
+		await c2.locator('.message.error', { hasText: 'worktree folder is gone' }).waitFor({ timeout: 10000 });
+		assert.equal(await c2.locator('#input').inputValue(), 'create four.txt', 'what was typed is given back');
+		assert.equal(fs.existsSync(path.join(app, 'four.txt')), false);
+	} finally {
+		await sub.stop();
+		await remove(repo);
+	}
 
 	assert.deepEqual(errors, [], 'no uncaught page errors');
 	console.log('worktree-e2e: ok');

@@ -67,6 +67,8 @@ export interface CommandChanges {
 	/** Files that changed but cannot be put back, with the reason in {@link note}. */
 	readonly untracked: number;
 	readonly note?: string;
+	/** What changed may not be this command's doing, or is git's to take back: nothing may be put down to it. */
+	readonly unsure?: boolean;
 	/** The folder holds git repositories of its own, which are never looked into. */
 	readonly nested?: boolean;
 }
@@ -74,6 +76,11 @@ export interface CommandChanges {
 /** Fingerprint used to tell whether a file is still what a command left. */
 export function fingerprint(bytes: Uint8Array): string {
 	return createHash('sha256').update(bytes).digest('hex');
+}
+
+/** The same for a link, which is told by where it leads. */
+export function linkFingerprint(target: string): string {
+	return createHash('sha256').update('link\0').update(target).digest('hex');
 }
 
 /** Whether `rel` names something that must never be copied into the store (keys, `.env`). */
@@ -118,6 +125,8 @@ class Shadow {
 	private readonly hidden = new Set<string>();
 	/** Permission bits at the last look, which a private index does not keep in full. */
 	private readonly modes = new Map<string, number>();
+	/** Which file on disk each name stood for at the last look, so that one moved and changed at once is still known. */
+	private readonly ids = new Map<string, string>();
 	private nested = false;
 	private failures = 0;
 	private stored = 0;
@@ -229,30 +238,35 @@ class Shadow {
 		const list = paths ?? await this.candidates(timeout);
 		const keep: string[] = [];
 		const drop: string[] = [];
-		const skip = (rel: string, info: fs.Stats) => {
+		const skip = (rel: string, info: Look) => {
 			// A file that grew past the limit leaves the index, so an old version is never put back over it.
 			if (!this.skipped.has(rel)) {
 				drop.push(rel);
 			}
-			this.skipped.set(rel, stampOf(info));
+			this.skipped.set(rel, info.stamp);
 			this.modes.delete(rel);
+			this.ids.delete(rel);
 		};
 		for (const rel of list) {
-			const info = await fs.promises.lstat(path.join(this.root, rel)).catch(() => undefined);
+			const info = await look(path.join(this.root, rel));
 			if (!info) {
 				this.hidden.delete(rel);
 			}
-			if (info && (this.hidden.has(rel) || !info.isFile() || info.size > MAX_FILE_BYTES)) {
+			if (info && (this.hidden.has(rel) || !info.isFile || info.size > MAX_FILE_BYTES)) {
 				skip(rel, info);
 				continue;
 			}
 			keep.push(rel);
 			this.skipped.delete(rel);
 			if (info) {
-				this.modes.set(rel, info.mode & 0o777);
+				this.modes.set(rel, info.mode);
+				if (info.id) {
+					this.ids.set(rel, info.id);
+				}
 				this.stored += info.size;
 			} else {
 				this.modes.delete(rel);
+				this.ids.delete(rel);
 			}
 		}
 		if (this.stored > MAX_STORE_BYTES) {
@@ -270,7 +284,7 @@ class Shadow {
 			const readable: string[] = [];
 			for (const rel of keep) {
 				const file = path.join(this.root, rel);
-				const info = await fs.promises.lstat(file).catch(() => undefined);
+				const info = await look(file);
 				if (info && !await canRead(file)) {
 					skip(rel, info);
 				} else {
@@ -299,15 +313,15 @@ class Shadow {
 	/** Everything that differs from the last {@link sync}, with the bytes from before. */
 	async changes(since: number): Promise<CommandChanges> {
 		const list: string[] = [];
-		let untracked = 0;
-		let hidden = 0;
+		const untracked: string[] = [];
+		const hidden: string[] = [];
 		for (const rel of await this.candidates(SYNC_MS)) {
 			const known = this.skipped.get(rel);
-			const info = known === undefined ? undefined : await fs.promises.lstat(path.join(this.root, rel)).catch(() => undefined);
+			const info = known === undefined ? undefined : await look(path.join(this.root, rel));
 			if (known === undefined || !info) {
 				list.push(rel);
-			} else if (stampOf(info) !== known) {
-				untracked++;
+			} else if (info.stamp !== known) {
+				untracked.push(rel);
 				list.push(rel);
 			}
 		}
@@ -315,7 +329,7 @@ class Shadow {
 		for (const rel of [...this.skipped.keys()]) {
 			if (!await fs.promises.lstat(path.join(this.root, rel)).catch(() => undefined)) {
 				this.skipped.delete(rel);
-				untracked++;
+				untracked.push(rel);
 			}
 		}
 		const { nested } = this;
@@ -325,28 +339,30 @@ class Shadow {
 		}
 		const before = await this.indexed(list);
 		const changes: CommandChange[] = [];
-		const older: CommandChange[] = [];
+		const older: { change: CommandChange; id: string | undefined }[] = [];
 		for (const rel of list) {
 			if (this.skipped.has(rel)) {
 				continue;
 			}
 			const old = before.get(rel);
 			const file = path.join(this.root, rel);
-			const info = await fs.promises.lstat(file).catch(() => undefined);
-			const now = info?.isFile() && info.size <= MAX_FILE_BYTES ? await fs.promises.readFile(file).catch(() => undefined) : undefined;
-			if (old === 'too much' || (info && !now)) {
-				untracked++;
+			const info = await look(file);
+			const now = info?.isFile && info.size <= MAX_FILE_BYTES ? await fs.promises.readFile(file).catch(() => undefined) : undefined;
+			// A file whose name a folder or a link has now is gone, and its text is known.
+			const link = old && info?.isLink ? await fs.promises.readlink(file).catch(() => undefined) : undefined;
+			if (old === 'too much' || (info && !now && link === undefined && !(old && info.isFolder))) {
+				untracked.push(rel);
 				continue;
 			}
-			const after = now && fingerprint(now);
+			const after = now ? fingerprint(now) : link === undefined ? undefined : linkFingerprint(link);
 			const mode = process.platform === 'win32' ? undefined : this.modes.get(rel);
 			// Only touched, or there and gone again before anyone looked.
-			if ((old && fingerprint(old)) === after && (!info || mode === undefined || mode === (info.mode & 0o777))) {
+			if ((old && fingerprint(old)) === after && (!info || mode === undefined || mode === info.mode)) {
 				continue;
 			}
 			const change = { path: rel, before: old, after, mode };
 			if (!old && info && info.birthtimeMs > 0 && info.birthtimeMs < since - TIME_SLACK_MS) {
-				older.push(change);
+				older.push({ change, id: info.id });
 			} else {
 				changes.push(change);
 			}
@@ -354,21 +370,23 @@ class Shadow {
 		// "New", yet older than the command. Moved here from a path that is gone now, it is still the
 		// command's doing. Otherwise it was there all along and the command only made it visible (it
 		// changed `.gitignore`, or renamed an ignored folder), and undoing that must not throw it away.
-		const moved = new Set(changes.filter(c => c.after === undefined && c.before).map(c => fingerprint(c.before!)));
-		for (const change of older) {
-			if (change.after !== undefined && moved.has(change.after)) {
+		const gone = changes.filter(c => c.after === undefined && c.before);
+		const moved = new Set(gone.map(c => fingerprint(c.before!)));
+		const movedIds = new Set(gone.map(c => this.ids.get(c.path)));
+		for (const { change, id } of older) {
+			if (change.after !== undefined && (moved.has(change.after) || (id && movedIds.has(id)))) {
 				changes.push(change);
 			} else {
 				this.hidden.add(change.path);
-				hidden++;
+				hidden.push(change.path);
 			}
 		}
 		await this.sync(SYNC_MS, list);
 		const notes = [
-			...(untracked ? ['some files were too large to keep, or not ordinary files'] : []),
-			...(hidden ? ['some files were ignored or private before'] : []),
+			...(untracked.length ? [`some files were too large to keep, or not ordinary files (${some(untracked)})`] : []),
+			...(hidden.length ? [`some files were ignored or private before (${some(hidden)})`] : []),
 		];
-		return { changes, untracked: untracked + hidden, nested, note: notes.join('; ') || undefined };
+		return { changes, untracked: untracked.length + hidden.length, nested, note: notes.join('; ') || undefined };
 	}
 
 	/**
@@ -480,7 +498,7 @@ export class CommandTracker {
 				const found = await shadow.changes(watch.startedAt);
 				if (watch.shared) {
 					// Said even when nothing is left to see: the other command's look may have taken it in.
-					return none('another chat was running a command in this folder at the same time');
+					return { ...none('another chat was running a command in this folder at the same time'), unsure: true };
 				}
 				if (!found.changes.length && !found.untracked) {
 					return found;
@@ -488,7 +506,7 @@ export class CommandTracker {
 				// A checkout, commit, merge or reset moved the project to another commit. Putting the files
 				// back would leave them out of step with it; git itself is the way to undo that.
 				if (await shadow.head() !== watch.head) {
-					return { changes: [], untracked: found.changes.length + found.untracked, note: 'it moved the repository to another commit, so use git to go back' };
+					return { changes: [], untracked: found.changes.length + found.untracked, unsure: true, note: 'it moved the repository to another commit, so use git to go back' };
 				}
 				return found;
 			});
@@ -561,8 +579,35 @@ async function canRead(file: string): Promise<boolean> {
 	}
 }
 
-function stampOf(info: fs.Stats): string {
-	return `${info.size}:${info.mtimeMs}`;
+/** What one look at a path on disk says. */
+interface Look {
+	readonly isFile: boolean;
+	readonly isFolder: boolean;
+	readonly isLink: boolean;
+	readonly size: number;
+	/** Permission bits. */
+	readonly mode: number;
+	readonly birthtimeMs: number;
+	/** Changes when the file does. */
+	readonly stamp: string;
+	/** The same file keeps it when it is moved. Absent where the disk has none, or when it has several names. */
+	readonly id: string | undefined;
+}
+
+/** Looks at `file` itself, not through a link. Undefined when nothing is there. */
+async function look(file: string): Promise<Look | undefined> {
+	// Whole numbers: Windows' file ids do not fit in the others.
+	const info = await fs.promises.lstat(file, { bigint: true }).catch(() => undefined);
+	return info && {
+		isFile: info.isFile(), isFolder: info.isDirectory(), isLink: info.isSymbolicLink(),
+		size: Number(info.size), mode: Number(info.mode) & 0o777, birthtimeMs: Number(info.birthtimeNs) / 1e6, stamp: `${info.size}:${info.mtimeNs}`,
+		id: info.ino > 0n && info.nlink === 1n ? `${info.dev}:${info.ino}` : undefined,
+	};
+}
+
+/** The first few of `files`, for a note. */
+function some(files: readonly string[]): string {
+	return `${files.slice(0, 3).join(', ')}${files.length > 3 ? `, and ${files.length - 3} more` : ''}`;
 }
 
 function isAlive(pid: number): boolean {

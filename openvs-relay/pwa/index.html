@@ -11,8 +11,7 @@
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192">
 <!-- iOS Safari ignores the manifest's "display": "standalone" entirely — without this meta tag
-     an "Add to Home Screen" install still opens inside Safari chrome (URL bar, tab switcher),
-     which also silently breaks Web Push (iOS only allows it from an actually-standalone launch). -->
+     an "Add to Home Screen" install still opens inside Safari chrome (URL bar, tab switcher). -->
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <!-- "default" (not black-translucent): translucent forces white status-bar text, which is
@@ -37,7 +36,7 @@
 	</form>
 	<button id="scanBtn" class="pair-scan" type="button" hidden>Scan QR code</button>
 	<p id="pairError" class="pair-error" role="alert"></p>
-	<p class="pair-note">iOS: add this page to your Home Screen first — Web Push notifications only work from the installed app, not a Safari tab.</p>
+	<p class="pair-note">Add this page to your Home Screen to open it like an app. On an iPhone, do that first and pair from there: the two do not share a pairing.</p>
 </div>
 
 <div id="app" hidden>
@@ -48,6 +47,7 @@
 			<button id="newSessionBtn" class="icon-btn" type="button" aria-label="New chat"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="icon-label">New</span></button>
 		</div>
 	</header>
+	<div id="linkNote" class="link-note" role="status" hidden><span id="linkNoteText"></span><button id="linkNoteBtn" class="link-note-btn" type="button" hidden>Scan new code</button></div>
 	<nav id="tabs" class="tabs" aria-label="Chats"></nav>
 	<!-- Not a live region: the reply is rebuilt on every streamed token, which a screen reader
 	     would read out again and again. The status line and prompt cards announce what matters. -->
@@ -62,7 +62,6 @@
 			<div class="composer-actions">
 				<input id="attachImageInput" type="file" accept="image/*" hidden>
 				<button id="attachImageBtn" class="tool-btn" type="button" aria-label="Attach image"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15.5 8.5h.01"/></svg><span class="tool-label">Image</span></button>
-				<button id="attachActiveBtn" class="tool-btn" type="button" aria-label="Attach the open file"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6v18h12V7l-4-4zM14 3v4h4M10 12l-2 2 2 2M14 12l2 2-2 2"/></svg><span class="tool-label">File</span></button>
 				<button id="enhanceBtn" class="tool-btn" type="button" aria-label="Enhance prompt"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8zM18.5 15l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8z"/></svg><span class="tool-label">Improve</span></button>
 				<button id="micBtn" class="tool-btn" type="button" aria-label="Dictate" aria-pressed="false" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v3"/></svg><span class="tool-label">Dictate</span></button>
 				<span class="spacer"></span>
@@ -85,6 +84,12 @@
 			<div id="skillsList" class="skills-list"></div>
 		</details>
 	</footer>
+</div>
+
+<div id="standby" class="standby" role="dialog" aria-modal="true" aria-labelledby="standbyTitle" hidden>
+	<h2 id="standbyTitle">Open in another tab</h2>
+	<p>Stormcoder Remote is open somewhere else on this phone, and only one copy can be connected at a time.</p>
+	<button id="standbyBtn" type="button">Use it here</button>
 </div>
 
 <div id="infoPanel" class="history-panel" role="dialog" aria-modal="true" aria-labelledby="infoTitle" hidden>
