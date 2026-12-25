@@ -1,0 +1,34 @@
+name: Update check
+on:
+  push:
+    branches: [claude/update-check]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npx electron-builder --win --publish never
+      - name: Install 1.4.6
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.4.6 --pattern '*.exe' --dir old
+          Start-Process -Wait old/Stormcoder-Setup-1.4.6.exe -ArgumentList '/S'
+          Get-ChildItem release | Select-Object Name, Length
+          Get-Content release/latest.yml
+          Get-ChildItem -Path "$env:LOCALAPPDATA/Programs" -Recurse -Filter Stormcoder.exe | Select-Object FullName
+      - name: Let it update itself, and look at what it kept
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem -Path "$env:LOCALAPPDATA/Programs" -Recurse -Filter Stormcoder.exe | Select-Object -First 1).FullName
+          node test/update-from.mjs $exe $exe release
