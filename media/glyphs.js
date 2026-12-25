@@ -13,6 +13,8 @@
  *    masked face, each for its own lines.
  *  - `doom`: a skull, a falling meteor, a black hole, an hourglass and a cracking planet, for the
  *    doomsday lines ("Counting down to doomsday", "Feeding the black hole").
+ *  - `quest`: everyday adventure props (a rocket, a compass, a potion, a key, a volcano and more),
+ *    each with its own lines in media/main.js.
  *
  * They are drawn as lit objects rather than icons: every one sits on a 64 grid, is shaded with
  * shared gradients (brushed steel with a hard horizon reflection, gold, grained wood, bone, rock,
@@ -25,7 +27,8 @@
 (function () {
 	'use strict';
 
-	const PX = 26;
+	/** The size without a stylesheet; `.working-glyph` and `.tool-glyph` in main.css fit it to the text beside it. */
+	const PX = 16;
 	const OUT = '#141a29';
 
 	/** One <stop>. @param {number} o @param {string} c @param {number} [a] */
@@ -75,11 +78,18 @@
 		+ rad('sc-suit', '.4,.3,.9', stop(0, '#ff5a52') + stop(0.55, '#d3141f') + stop(1, '#6e0610'))
 		+ rad('sc-ink', '.4,.3,.9', stop(0, '#4a4f60') + stop(0.5, '#1b1e29') + stop(1, '#06070b'))
 		+ lin('sc-web', '0,0,1,1', stop(0, '#ffffff') + stop(1, '#aebbd0'))
+		// Quest
+		+ lin('sc-potion', '0,0,0,1', stop(0, '#8ff5d2') + stop(0.45, '#1fb98d') + stop(1, '#0a5f55'))
+		+ rad('sc-orb', '.38,.3,.8', stop(0, '#e6fbff') + stop(0.35, '#7cc7ee') + stop(0.75, '#2f63b8') + stop(1, '#142a63'))
+		+ lin('sc-page', '0,0,1,0', stop(0, '#fffaf0') + stop(0.7, '#f1e3c4') + stop(1, '#c4a877'))
+		+ lin('sc-fire', '0,0,0,1', stop(0, '#e23c0c') + stop(0.55, '#ff8a1c') + stop(1, '#ffc93a'))
+		+ lin('sc-ice', '0,0,1,1', stop(0, '#f2fcff') + stop(0.5, '#9fdcf7') + stop(1, '#4aa3da'))
+		+ rad('sc-sea', '.4,.25,.9', stop(0, '#ffb09a') + stop(0.5, '#e0603f') + stop(1, '#7a2114'))
 		+ '</defs></svg>';
 
 	/**
 	 * Opens a glyph.
-	 * @param {'thor' | 'storm' | 'doom' | 'hero'} kind
+	 * @param {'thor' | 'storm' | 'doom' | 'hero' | 'quest'} kind
 	 * @param {string} cls
 	 */
 	const open = (kind, cls) => `<svg class="${kind}-glyph ${cls}" viewBox="0 0 64 64" width="${PX}" height="${PX}" aria-hidden="true">`;
@@ -297,12 +307,12 @@
 		+ '</svg>';
 
 	const leg = ''
-		+ `<path d="M27 22C19 12 11 9 5 14M26 26C16 22 8 24 3 33M26 31C16 33 9 40 7 51M27 35C21 44 17 52 16 60" fill="none" stroke="#8a93a8" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>`
-		+ '<path d="M27 22C19 12 11 9 5 14M26 26C16 22 8 24 3 33M26 31C16 33 9 40 7 51M27 35C21 44 17 52 16 60" fill="none" stroke="url(#sc-ink)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>';
+		+ `<path d="M27 22C19 12 11 9 5 14M26 26C16 22 8 24 3 33M26 31C16 33 9 40 7 51M27 35C21 44 17 52 16 60" fill="none" stroke="#a3adc2" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round"/>`
+		+ '<path d="M27 22C19 12 11 9 5 14M26 26C16 22 8 24 3 33M26 31C16 33 9 40 7 51M27 35C21 44 17 52 16 60" fill="none" stroke="url(#sc-ink)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>';
 	const spider = open('hero', 'spider')
 		+ '<g class="legs">' + leg + mirror(leg) + '</g>'
-		+ `<ellipse cx="32" cy="42" rx="10" ry="13" fill="url(#sc-ink)" stroke="#8a93a8" stroke-width="1.4"/>`
-		+ `<ellipse cx="32" cy="22" rx="6.4" ry="6" fill="url(#sc-ink)" stroke="#8a93a8" stroke-width="1.4"/>`
+		+ `<ellipse cx="32" cy="42" rx="10" ry="13" fill="url(#sc-ink)" stroke="#a3adc2" stroke-width="1.8"/>`
+		+ `<ellipse cx="32" cy="22" rx="6.4" ry="6" fill="url(#sc-ink)" stroke="#a3adc2" stroke-width="1.8"/>`
 		+ '<path class="mark" d="M32 36 27.4 42 32 48 36.6 42Z" fill="url(#sc-suit)"/>'
 		+ '<g fill="#ff5a52"><circle cx="29.6" cy="20.4" r="1.3"/><circle cx="34.4" cy="20.4" r="1.3"/></g>'
 		+ spec('M25 36C24 41 25 46 28 50', 0.45)
@@ -329,12 +339,158 @@
 		+ '<path d="M50.5 29Q42 20 34 33Q43 38 50.5 29Z" fill="#fff" stroke="#141018" stroke-width="2.2" stroke-linejoin="round"/></g>'
 		+ '</svg>';
 
+	// ---- Quest --------------------------------------------------------------------------------
+	// Shown at 16px, so each is one bold silhouette with one bright part.
+
+	const fin = `<path d="M21 28 9 42v11l13-9Z" fill="url(#sc-suit)" ${line}/>`;
+	const rocket = open('quest', 'rocket')
+		+ '<g transform="rotate(40 32 32)">'
+		+ '<path class="jet" d="M24 44h16c0 8-4 13-8 19-4-6-8-11-8-19Z" fill="url(#sc-bolt)" stroke="#8a4a00" stroke-width="1" stroke-linejoin="round"/>'
+		+ fin + mirror(fin)
+		+ `<path d="M32 1C43 10 46 24 43.5 45h-23C18 24 21 10 32 1Z" fill="url(#sc-steel-h)" ${line}/>`
+		+ `<path d="M32 1C37.5 5.5 41 11 42.8 18H21.2C23 11 26.5 5.5 32 1Z" fill="url(#sc-suit)" ${line}/>`
+		+ '<circle cx="32" cy="28" r="6" fill="url(#sc-rune)" stroke="#141a29" stroke-width="1.8"/>'
+		+ '</g></svg>';
+
+	const compass = open('quest', 'compass')
+		+ `<circle cx="32" cy="32" r="29" fill="url(#sc-gold-v)" ${line}/>`
+		+ '<circle cx="32" cy="32" r="21.5" fill="#fbf4e2" stroke="#7a4a0c" stroke-width="1.6"/>'
+		+ '<path d="M32 13v4M32 47v4M13 32h4M47 32h4" stroke="#7a4a0c" stroke-width="2.4" stroke-linecap="round"/>'
+		+ '<g class="needle"><g transform="rotate(38 32 32)">'
+		+ `<path d="M32 13 38.5 32h-13Z" fill="url(#sc-suit)" ${line}/><path d="M32 51 38.5 32h-13Z" fill="url(#sc-steel-h)" ${line}/>`
+		+ '</g></g><circle cx="32" cy="32" r="2.6" fill="#fff0b8" stroke="#141a29" stroke-width="1"/>'
+		+ '</svg>';
+
+	const potion = open('quest', 'potion')
+		+ `<path d="M25 9h14v13c11 4 18 12 18 21 0 11-10 18-25 18S7 54 7 43c0-9 7-17 18-21Z" fill="#eaf6fb" fill-opacity=".75" ${line}/>`
+		+ '<path d="M10 40c8-4 14 3 22 0s14-4 22 0c2 11-8 18-22 18S8 51 10 40Z" fill="url(#sc-potion)"/>'
+		+ '<g class="bubbles" fill="#e9fff7"><circle cx="24" cy="48" r="3.2"/><circle cx="37" cy="51" r="2.4"/><circle cx="40" cy="43" r="2.8"/><circle cx="31" cy="33" r="2.2" fill="#1fb98d"/></g>'
+		+ spec('M14 38c1-6 5-10 11-13', 0.95)
+		+ `<rect x="22.5" y="2" width="19" height="9" rx="2.6" fill="url(#sc-wood-h)" ${line}/>`
+		+ '</svg>';
+
+	const crystal = open('quest', 'crystal')
+		+ `<path d="M15 47h34l7 14H8Z" fill="url(#sc-gold-v)" ${line}/>`
+		+ `<circle cx="32" cy="27" r="25" fill="url(#sc-orb)" ${line}/>`
+		+ '<path d="M13 33c7-6 12 4 20-1s9-8 17-3" fill="none" stroke="#dff6ff" stroke-opacity=".6" stroke-width="3.4" stroke-linecap="round"/>'
+		+ '<path class="wish" d="M36 11l2.6 8.4L47 22l-8.4 2.6L36 33l-2.6-8.4L25 22l8.4-2.6Z" fill="#fff"/>'
+		+ spec('M13 21c2-7 7-12 13-13.5', 0.95)
+		+ '</svg>';
+
+	const key = open('quest', 'key')
+		+ '<g transform="rotate(42 32 32)">'
+		+ `<path d="M28 27h8v33.5l-4 3-4-3Z" fill="url(#sc-gold-h)" ${line}/>`
+		+ `<path d="M36 42h10v6H36ZM36 52h8v6h-8Z" fill="url(#sc-gold-v)" ${line}/>`
+		+ `<path fill-rule="evenodd" d="M32 0a15 15 0 1 1 0 30 15 15 0 0 1 0-30Zm0 8.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Z" fill="url(#sc-gold-v)" ${line}/>`
+		+ spec('M21.5 11c1.5-4 4-6.5 8-7.5', 0.95)
+		+ '</g></svg>';
+
+	const campfire = open('quest', 'campfire')
+		+ `<g transform="rotate(13 32 53)"><rect x="5" y="49" width="54" height="8.5" rx="4.2" fill="url(#sc-wood-h)" ${line}/></g>`
+		+ `<g transform="rotate(-13 32 53)"><rect x="5" y="49" width="54" height="8.5" rx="4.2" fill="url(#sc-wood-h)" ${line}/></g>`
+		+ '<g class="flame"><path d="M33 1c3 12 18 18 18 34 0 12-8 18-19 18s-19-6-19-18c0-9 6-13 8-22 5 3 7 6 7 11 4-6 6-14 5-23Z" fill="url(#sc-fire)" stroke="#8f2407" stroke-width="1.6" stroke-linejoin="round"/>'
+		+ '<path d="M33 25c3 7 9 10 9 17 0 6-4 9-10 9s-10-3-10-9c0-7 8-9 11-17Z" fill="#fff0a3"/></g>'
+		+ '</svg>';
+
+	const chest = open('quest', 'chest')
+		+ `<path d="M5 29C5 14 11 7 21 7h22c10 0 16 7 16 22Z" fill="url(#sc-wood-h)" ${line}/>`
+		+ `<rect x="5" y="34" width="54" height="25" rx="3" fill="url(#sc-wood-h)" ${line}/>`
+		+ '<path class="loot" d="M8 27h48v8H8Z" fill="#ffdf70"/>'
+		+ `<path d="M13 9.5C11 13 10.5 20 10.5 29H18c0-9 .5-16 2.5-22ZM51 9.5c2 3.5 2.5 10.5 2.5 19.5H46c0-9-.5-16-2.5-22ZM10.5 34H18v25h-7.5ZM46 34h7.5v25H46Z" fill="url(#sc-gold-v)" ${line}/>`
+		+ `<rect x="25" y="26" width="14" height="17" rx="3" fill="url(#sc-gold-v)" ${line}/>`
+		+ '<path d="M32 32v5" stroke="#141a29" stroke-width="3.4" stroke-linecap="round"/>'
+		+ '</svg>';
+
+	const shield = open('quest', 'shield')
+		+ `<path d="M32 2c8 6 17 8 26 8 1 25-7 43-26 52C13 53 5 35 6 10c9 0 18-2 26-8Z" fill="url(#sc-gold-v)" ${line}/>`
+		+ `<path d="M32 10c6 4 13 6 20 6.5 0 19-6 31-20 38.5-14-7.5-20-19.5-20-38.5 7-.5 14-2.5 20-6.5Z" fill="url(#sc-tube)" ${line}/>`
+		+ '<path d="M32 10c6 4 13 6 20 6.5 0 19-6 31-20 38.5Z" fill="#0f1626" opacity=".28"/>'
+		+ '<path class="crest" d="M15 26l17 11 17-11v9L32 46 16.5 35.5Z" fill="#fff6d6" stroke="#141a29" stroke-width="1.2" stroke-linejoin="round"/>'
+		+ '</svg>';
+
+	const sword = open('quest', 'sword')
+		+ '<g transform="rotate(45 32 32)">'
+		+ `<path d="M32-9 39 1v39H25V1Z" fill="url(#sc-steel-h)" ${line}/>`
+		+ '<path class="gleam" d="M32-3v40" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/>'
+		+ `<rect x="28" y="46" width="8" height="14" rx="1.5" fill="url(#sc-suit)" ${line}/>`
+		+ `<path d="M15 39h34l3 4-3 5H15l-3-5Z" fill="url(#sc-gold-v)" ${line}/>`
+		+ `<circle cx="32" cy="64" r="6" fill="url(#sc-gold-v)" ${line}/>`
+		+ '</g></svg>';
+
+	const leaf = `<path d="M32 23C24 15 13 14 4 17v36c9-3 20-2 28 5Z" fill="url(#sc-page)" ${line}/>`;
+	const spellbook = open('quest', 'spellbook')
+		+ `<path d="M1 21h5v32c9-3 18-2 26 4 8-6 17-7 26-4V21h5v38c-11-3-21-2-31 4-10-6-20-7-31-4Z" fill="url(#sc-suit)" ${line}/>`
+		+ leaf + mirror(leaf)
+		+ '<path d="M10 26c6-1 11 0 16 3M10 34c6-1 11 0 16 3M10 42c6-1 11 0 16 3M54 26c-6-1-11 0-16 3M54 34c-6-1-11 0-16 3M54 42c-6-1-11 0-16 3" fill="none" stroke="#2f63b8" stroke-width="2.6" stroke-linecap="round"/>'
+		+ '<path class="wish" d="M32 0l2.6 7.4L42 10l-7.4 2.6L32 20l-2.6-7.4L22 10l7.4-2.6Z" fill="url(#sc-star)" stroke="#b86d00" stroke-width="1" stroke-linejoin="round"/>'
+		+ '</svg>';
+
+	const magnifier = open('quest', 'magnifier')
+		+ `<g transform="rotate(-45 32 32)"><rect x="27" y="45" width="10" height="28" rx="4.5" fill="url(#sc-wood-h)" ${line}/><rect x="28" y="40" width="8" height="8" fill="url(#sc-gold-h)" ${line}/></g>`
+		+ '<circle cx="25" cy="25" r="19" fill="#d8efff" fill-opacity=".8"/>'
+		+ '<circle cx="25" cy="25" r="19.5" fill="none" stroke="#141a29" stroke-width="8.5"/><circle cx="25" cy="25" r="19.5" fill="none" stroke="url(#sc-gold-v)" stroke-width="5.5"/>'
+		+ '<path class="glint" d="M15 25c0-6 4-10 10-10" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round"/>'
+		+ '</svg>';
+
+	/**
+	 * A toothed wheel with a hole in the middle.
+	 * @param {number} cx @param {number} cy @param {number} r outer radius @param {number} teeth @param {number} hole
+	 */
+	const cog = (cx, cy, r, teeth, hole) => {
+		const at = (/** @type {number} */ turn, /** @type {number} */ radius) => `${(cx + radius * Math.cos(turn)).toFixed(1)} ${(cy + radius * Math.sin(turn)).toFixed(1)}`;
+		const step = Math.PI * 2 / teeth;
+		const points = [];
+		for (let i = 0; i < teeth; i++) {
+			points.push(at((i - 0.34) * step, r * 0.76), at((i - 0.2) * step, r), at((i + 0.2) * step, r), at((i + 0.34) * step, r * 0.76));
+		}
+		return `M${points.join('L')}ZM${cx - hole} ${cy}a${hole} ${hole} 0 1 0 ${hole * 2} 0a${hole} ${hole} 0 1 0 ${-hole * 2} 0Z`;
+	};
+	const gears = open('quest', 'gears')
+		+ `<g class="big"><path fill-rule="evenodd" d="${cog(24, 39, 23, 8, 7.5)}" fill="url(#sc-steel-v)" ${line}/></g>`
+		+ `<g class="small"><path fill-rule="evenodd" d="${cog(48, 15, 14.5, 7, 4.5)}" fill="url(#sc-gold-v)" ${line}/></g>`
+		+ '</svg>';
+
+	const twister = open('quest', 'twister')
+		+ '<g class="funnel">'
+		+ [[33, 59, 5, 3], [28, 50, 9, 4.2], [33, 40, 14, 5.4], [30, 28, 20, 6.6], [32, 13, 26, 8.5]]
+			.map(([x, y, rx, ry]) => `<ellipse cx="${x}" cy="${y}" rx="${rx}" ry="${ry}" fill="url(#sc-cloud)" ${line}/>`).join('')
+		+ '<ellipse cx="32" cy="11.5" rx="17" ry="4" fill="#2b3650" opacity=".65"/>'
+		+ '</g></svg>';
+
+	/** The six arms of the snowflake in one path, each a spoke with a pair of branches. */
+	const arms = Array.from({ length: 6 }, (_, i) => {
+		const turn = i * Math.PI / 3;
+		const at = (/** @type {number} */ x, /** @type {number} */ y) => `${(32 + x * Math.cos(turn) - y * Math.sin(turn)).toFixed(1)} ${(32 + x * Math.sin(turn) + y * Math.cos(turn)).toFixed(1)}`;
+		return `M32 32L${at(0, -28)}M${at(-8, -25)}L${at(0, -16)}L${at(8, -25)}`;
+	}).join('');
+	const snowflake = open('quest', 'snowflake')
+		+ `<g class="arms"><path d="${arms}" fill="none" stroke="#1f4f7c" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>`
+		+ `<path d="${arms}" fill="none" stroke="url(#sc-ice)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/></g>`
+		+ '</svg>';
+
+	const volcano = open('quest', 'volcano')
+		+ '<g class="lava"><path d="M25 25C24 14 17 13 14 6c8 1 12 4 14 9 0-6 1-10 4-14 3 4 4 8 4 14 2-5 6-8 14-9-3 7-10 8-11 19Z" fill="url(#sc-fire)" stroke="#8f2407" stroke-width="1.6" stroke-linejoin="round"/></g>'
+		+ `<path d="M2 61 21 24h22l19 37Z" fill="url(#sc-rock)" ${line}/>`
+		+ '<path d="M21 24h22l4 8-5 2-2 12-5-6-3 13-5-15-6 5-1-10-3-1Z" fill="url(#sc-bolt)" stroke="#b5400a" stroke-width="1.2" stroke-linejoin="round"/>'
+		+ '</svg>';
+
+	const arm = '<path d="M20 38C12 42 6 46 7 53c1 6 8 6 9 1M26 42c-3 6-7 10-5 15 2 5 8 3 7-2" fill="none"';
+	const tentacles = `${arm} stroke="#141a29" stroke-width="9.5" stroke-linecap="round"/>${arm} stroke="#d4553a" stroke-width="6.2" stroke-linecap="round"/>`;
+	const kraken = open('quest', 'kraken')
+		+ '<g class="arms">' + tentacles + mirror(tentacles) + '</g>'
+		+ `<path d="M32 2C18 2 9 11 9 23c0 9 5 13 8 18 3 5 27 5 30 0 3-5 8-9 8-18C55 11 46 2 32 2Z" fill="url(#sc-sea)" ${line}/>`
+		+ '<circle cx="23" cy="28" r="6.5" fill="#fff" stroke="#141a29" stroke-width="1.6"/><circle cx="41" cy="28" r="6.5" fill="#fff" stroke="#141a29" stroke-width="1.6"/>'
+		+ '<circle cx="24.5" cy="29" r="3.2" fill="#141a29"/><circle cx="39.5" cy="29" r="3.2" fill="#141a29"/>'
+		+ spec('M15 19C17 12 22 8 29 6.5', 0.8)
+		+ '</svg>';
+
 	const villain = [doommask, gauntlet];
 	const spiderman = [spider, web, mask];
 
 	const asgard = [hammer, axe, helm, goldbolt];
 	const storm = [cloud, star, planet, brackets, plasma];
 	const doom = [skull, meteor, blackhole, hourglass, cracked];
+	const quest = [rocket, compass, potion, crystal, key, campfire, chest, shield, sword, spellbook, magnifier, gears, twister, snowflake, volcano, kraken];
 
 	/** Adds the shared gradient definitions once. */
 	function ensureDefs() {
@@ -349,5 +505,5 @@
 	}
 
 	// @ts-ignore: shared global, like the other media modules
-	globalThis.StormGlyphs = { asgard, storm, doom, villain, spiderman, all: [...asgard, ...storm, ...doom, ...villain, ...spiderman], ensureDefs };
+	globalThis.StormGlyphs = { asgard, storm, doom, villain, spiderman, quest, all: [...asgard, ...storm, ...doom, ...villain, ...spiderman, ...quest], ensureDefs };
 }());

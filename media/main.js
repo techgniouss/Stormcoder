@@ -4250,9 +4250,9 @@
 	// shows a whimsical cycling verb + elapsed time, so a queued or slow model never
 	// looks like the chat went idle. The first real token replaces it.
 
-	// Six lists on purpose. The plain verbs read as "a mind is working" and carry the message;
-	// the Asgard-and-Avengers, storm-and-code and doomsday lines are the character. A pick rolls the
-	// list first (24% plain, 20% Asgard, 16% storm, 16% doomsday, 12% Doom and gauntlet, 12% Spider-Man) so no list drowns the others.
+	// Seven lists on purpose. The plain verbs read as "a mind is working" and carry the message; the
+	// others are the character. A pick rolls the list first (20% plain, 16% Asgard, 13% storm, 13%
+	// doomsday, 8% Doom and gauntlet, 10% Spider-Man, 20% quest) so no list drowns the others.
 	const PLAIN_WORDS = [
 		'Thinking',
 		'Pondering',
@@ -4309,18 +4309,84 @@
 		'Outrunning the singularity', 'Crossing the event horizon', 'Sifting the ashes', 'Bracing for impact',
 		'Watching the sky fall', 'Racing the extinction event',
 	];
+	const QUEST_WORDS = [
+		'Igniting the boosters', 'Plotting a course for orbit', 'Waiting for liftoff',
+		'Finding true north', 'Charting unknown code', 'Checking the compass',
+		'Mixing the potion', 'Adding a pinch of logic', 'Waiting for the right bubbles',
+		'Gazing into the crystal ball', 'Asking the mist for answers',
+		'Trying every key', 'Unlocking the next step',
+		'Stoking the campfire', 'Adding another log',
+		'Digging for treasure', 'Prying the chest open',
+		'Raising the shields', 'Holding the line', 'Guarding the tests',
+		'Drawing the blade', 'Slaying the last bug', 'Cutting through the noise',
+		'Leafing through the spellbook', 'Deciphering the margins', 'Reading the fine print',
+		'Following the clues', 'Searching for fingerprints', 'Looking closer',
+		'Turning the gears', 'Oiling the machinery', 'Fitting the last cog',
+		'Riding out the twister', 'Spinning up a whirlwind',
+		'Keeping a cool head', 'Letting it crystallize', 'Freezing the bugs',
+		'Waking the volcano', 'Letting the pressure build',
+		'Releasing the kraken', 'Untangling the tentacles', 'Juggling eight things at once',
+	];
+
+	/**
+	 * Lines that name what they show, by drawing: "Trying every key" always comes with the key. A line
+	 * that is not here takes any drawing of its list. scripts/test-glyphs.mjs checks both sides.
+	 * @type {Record<string, string[]>}
+	 */
+	const GLYPH_LINES = {
+		hammer: ['Swinging Stormcoder', 'Proving worthy'],
+		axe: ['Charging Stormbreaker', 'Sharpening the axe'],
+		helm: ['Consulting Heimdall', 'Rousing Asgard', 'Waking the Warriors Three'],
+		goldbolt: ['Summoning lightning'],
+		cloud: ['Gathering clouds', 'Tracing the thunder', 'Reading the wind'],
+		star: ['Sparking ideas'],
+		brackets: ['Tempering the diff', 'Forging a patch', 'Rewiring the stack'],
+		plasma: ['Charging the coil', 'Chasing lightning', 'Arcing between files', 'Bottling lightning', 'Measuring the surge', 'Following the static'],
+		skull: ['Awaiting the apocalypse', 'Descending into Hel'],
+		meteor: ['Dodging asteroids', 'Bracing for impact', 'Watching the sky fall'],
+		blackhole: ['Staring into the abyss', 'Feeding the black hole', 'Outrunning the singularity', 'Crossing the event horizon'],
+		hourglass: ['Counting down to doomsday', 'Reading the Doomsday Clock'],
+		cracked: ['Cracking the planet'],
+		doommask: ['Consulting Doctor Doom', 'Doom has foreseen this', 'Reciting Latverian decrees', 'Forging Doombots', 'Gazing from behind the iron mask', 'Bowing before Doom', 'Doom is never wrong'],
+		gauntlet: ['Snapping the gauntlet', 'Gathering the Infinity Stones'],
+		spider: ['Crawling the walls'],
+		web: ['Spinning a web', 'Catching bugs in the web', 'Slinging web fluid'],
+		rocket: ['Igniting the boosters', 'Plotting a course for orbit', 'Waiting for liftoff'],
+		compass: ['Finding true north', 'Charting unknown code', 'Checking the compass'],
+		potion: ['Mixing the potion', 'Adding a pinch of logic', 'Waiting for the right bubbles', 'Brewing', 'Percolating'],
+		crystal: ['Gazing into the crystal ball', 'Asking the mist for answers', 'Imagining'],
+		key: ['Trying every key', 'Unlocking the next step'],
+		campfire: ['Stoking the campfire', 'Adding another log', 'Simmering', 'Warming neurons'],
+		chest: ['Digging for treasure', 'Prying the chest open'],
+		shield: ['Raising the shields', 'Holding the line', 'Guarding the tests'],
+		sword: ['Drawing the blade', 'Slaying the last bug', 'Cutting through the noise'],
+		spellbook: ['Leafing through the spellbook', 'Deciphering the margins', 'Reading the fine print', 'Conjuring'],
+		magnifier: ['Following the clues', 'Searching for fingerprints', 'Looking closer', 'Focusing'],
+		gears: ['Turning the gears', 'Oiling the machinery', 'Fitting the last cog', 'Whirring', 'Crunching'],
+		twister: ['Riding out the twister', 'Spinning up a whirlwind'],
+		snowflake: ['Keeping a cool head', 'Letting it crystallize', 'Freezing the bugs'],
+		volcano: ['Waking the volcano', 'Letting the pressure build'],
+		kraken: ['Releasing the kraken', 'Untangling the tentacles', 'Juggling eight things at once', 'Untangling'],
+	};
 
 	// The drawings beside the verb live in media/glyphs.js (StormGlyphs). The Asgard lines get the
 	// hammer, axe, helm and golden bolt; the storm-and-code lines get Stormcoder's own line glyphs;
-	// a plain verb draws from the Asgard and storm sets (never doom, which would make "Marinating" look ominous). Pairing them is what makes "Charging Stormbreaker" arrive with
-	// an axe rather than a cloud.
+	// a plain verb draws from the Asgard and storm sets (never doom, which would make "Marinating" look
+	// ominous). A line in GLYPH_LINES gets its own drawing, which is what makes "Charging Stormbreaker"
+	// arrive with an axe rather than a cloud.
 	// A missing glyphs.js (a stripped build, a blocked script) must cost the drawings, not the whole chat.
 	const GLYPHS = typeof StormGlyphs === 'undefined'
-		? { asgard: [], storm: [], doom: [], villain: [], spiderman: [] }
+		? { asgard: [], storm: [], doom: [], villain: [], spiderman: [], quest: [], all: [] }
 		: StormGlyphs;
 	const NEUTRAL_GLYPHS = [...GLYPHS.asgard, ...GLYPHS.storm];
-	const GLYPH_SETS = { asgard: GLYPHS.asgard, storm: GLYPHS.storm, doom: GLYPHS.doom, villain: GLYPHS.villain, spider: GLYPHS.spiderman, plain: NEUTRAL_GLYPHS };
-	const WORD_POOLS = { plain: PLAIN_WORDS, asgard: ASGARD_WORDS, storm: STORM_WORDS, doom: DOOM_WORDS, villain: VILLAIN_WORDS, spider: SPIDER_WORDS };
+	const GLYPH_SETS = { asgard: GLYPHS.asgard, storm: GLYPHS.storm, doom: GLYPHS.doom, villain: GLYPHS.villain, spider: GLYPHS.spiderman, quest: GLYPHS.quest, plain: NEUTRAL_GLYPHS };
+	const WORD_POOLS = { plain: PLAIN_WORDS, asgard: ASGARD_WORDS, storm: STORM_WORDS, doom: DOOM_WORDS, villain: VILLAIN_WORDS, spider: SPIDER_WORDS, quest: QUEST_WORDS };
+	/** The drawing a line always comes with. @type {Map<string, string>} */
+	const LINE_GLYPH = new Map();
+	for (const svg of GLYPHS.all) {
+		const name = /-glyph (\w+)"/.exec(svg)?.[1] ?? '';
+		for (const words of GLYPH_LINES[name] ?? []) { LINE_GLYPH.set(words, svg); }
+	}
 	let workingTimer = 0;
 	let lastWorkingWord = '';
 	let lastWordKind = 'plain';
@@ -4328,12 +4394,12 @@
 	/** The live status strip, or null when the visible tab has nothing running. */
 	let workingEl = null;
 
-	/** Picks a verb, never the one already on screen, and remembers which list it came from. */
+	/** Picks a verb, never the one already on screen nor one with the same drawing, and remembers which list it came from. */
 	function pickWorkingWord() {
 		let word = lastWorkingWord;
-		while (word === lastWorkingWord) {
+		while (word === lastWorkingWord || (lastGlyph && LINE_GLYPH.get(word) === lastGlyph)) {
 			const roll = Math.random();
-			const kind = roll < 0.24 ? 'plain' : roll < 0.44 ? 'asgard' : roll < 0.6 ? 'storm' : roll < 0.76 ? 'doom' : roll < 0.88 ? 'villain' : 'spider';
+			const kind = roll < 0.2 ? 'plain' : roll < 0.36 ? 'asgard' : roll < 0.49 ? 'storm' : roll < 0.62 ? 'doom' : roll < 0.7 ? 'villain' : roll < 0.8 ? 'spider' : 'quest';
 			const pool = WORD_POOLS[kind];
 			word = pool[Math.floor(Math.random() * pool.length)];
 			lastWordKind = kind;
@@ -4342,8 +4408,13 @@
 		return word;
 	}
 
-	/** Picks a glyph from the set matching the last verb, never the one already on screen. */
+	/** The drawing of the last verb, or any of its set's but the one already on screen. */
 	function pickGlyph() {
+		const own = LINE_GLYPH.get(lastWorkingWord);
+		if (own) {
+			lastGlyph = own;
+			return own;
+		}
 		const set = GLYPH_SETS[lastWordKind];
 		if (!set.length) { return ''; }
 		let glyph = lastGlyph;

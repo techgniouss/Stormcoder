@@ -18,6 +18,7 @@ A review of every part of the app, about 250 findings, and the fixes for them.
 - **Claude Code engine.** "Allow for this run" covers only the exact command, links can no longer lead a write to a protected file, Stop keeps what was learned, and reasoning, questions and the checklist are shown.
 - **Phone.** Messages, approvals and Stop are confirmed by the computer, and one that does not arrive is kept. Unlocking the phone reconnects at once. Settings says whether the phone can reach the computer.
 - **App.** Stormcoder asks before quitting, updating or switching project would stop a running chat, keeps the computer awake during a run, and notifies you when a long run ends. It works behind a company proxy, finds your build tools on macOS and Linux, and opens a folder dropped on the window. The window keeps its size on displays scaled to 125 or 150 percent.
+- **Thinking line.** The symbols are smaller, so they fit the text beside them. There are 16 new ones, such as a rocket, a compass, a potion, a key, a campfire, a volcano and a kraken, with 42 new lines. A line that names what it shows now always comes with that symbol.
 - **Tests.** The browser tests can run on Electron, and CI runs the whole unit set on Windows.
 
 Ideas from [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (MIT), rebuilt for Stormcoder's own engine, guardrails and Undo. No code was copied.

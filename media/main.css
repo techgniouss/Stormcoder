@@ -1058,7 +1058,7 @@ body.settings-window #settingsPanel {
 /* A tool call is the longest wait in an agent run: it gets an animated mark so it never reads as
    stalled. Height only, width auto: the axe is tall and narrow and keeps its own aspect. */
 .tool-glyph { display: inline-flex; align-items: center; margin-right: 5px; vertical-align: -3px; }
-.tool-glyph .thor-glyph, .tool-glyph .storm-glyph, .tool-glyph .doom-glyph, .tool-glyph .hero-glyph { width: auto; height: 15px; }
+.tool-glyph .thor-glyph, .tool-glyph .storm-glyph, .tool-glyph .doom-glyph, .tool-glyph .hero-glyph, .tool-glyph .quest-glyph { width: auto; height: 14px; }
 /* Only a running call animates: a transcript of finished rows must not keep dozens of loops alive. */
 .tool:not(.running) .tool-glyph svg, .tool:not(.running) .tool-glyph svg * { animation: none; }
 .tool-out {
@@ -1657,18 +1657,21 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 }
 /* Fixed slot. The glyphs are not all the same shape — Stormbreaker is tall and narrow,
    the rest are square — so without a pinned box the verb after it would jump sideways
-   every time the glyph rotates. */
+   every time the glyph rotates. The drawing is no taller than its 13px line of text:
+   larger, it reads as a picture with a caption. */
 .working-glyph {
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
 	flex: none;
-	width: 30px;
-	height: 30px;
+	width: 20px;
+	height: 20px;
+	margin-right: 2px;
 	line-height: 0;
 }
+.working-glyph svg { width: 16px; height: 16px; }
 /* The lit-object glyphs (media/glyphs.js). Each animates the glowing part of its drawing. */
-.thor-glyph, .doom-glyph, .hero-glyph { display: block; filter: drop-shadow(0 1px 1.5px var(--chip-scrim)); }
+.thor-glyph, .doom-glyph, .hero-glyph, .quest-glyph { display: block; filter: drop-shadow(0 .5px 1px var(--chip-scrim)); }
 .thor-glyph.hammer { transform-origin: 50% 92%; animation: stormcoder-swing 1.8s ease-in-out infinite; }
 .thor-glyph.axe { transform-origin: 50% 92%; animation: stormcoder-swing 2.1s ease-in-out infinite; }
 .thor-glyph.axe .edge { animation: glow-breathe 1.2s ease-in-out infinite; }
@@ -1682,8 +1685,8 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 	52% { transform: rotate(9deg) translateY(1px); }
 }
 @keyframes helm-hover {
-	0%, 100% { transform: translateY(1px); }
-	50% { transform: translateY(-2px); }
+	0%, 100% { transform: translateY(.5px); }
+	50% { transform: translateY(-1px); }
 }
 @keyframes glow-breathe { 0%, 100% { opacity: .55; } 50% { opacity: 1; } }
 .doom-glyph.skull .eyes { animation: glow-breathe 1.6s ease-in-out infinite; }
@@ -1700,13 +1703,40 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 .hero-glyph.spider .legs { transform-origin: 50% 50%; animation: leg-twitch .7s ease-in-out infinite; }
 .hero-glyph.web .strands { transform-origin: 50% 50%; animation: web-sway 2.6s ease-in-out infinite; }
 .hero-glyph.mask { animation: helm-hover 2.8s ease-in-out infinite; }
+.quest-glyph.rocket { animation: meteor-fall 1.6s ease-in-out infinite; }
+.quest-glyph.rocket .jet { animation: glow-breathe .4s ease-in-out infinite; }
+.quest-glyph.compass .needle { transform-origin: 50% 50%; animation: needle-seek 3.2s ease-in-out infinite; }
+.quest-glyph.potion .bubbles { animation: bubble-rise 1.8s ease-in infinite; }
+.quest-glyph.crystal .wish, .quest-glyph.spellbook .wish { animation: glow-breathe 1.5s ease-in-out infinite; }
+.quest-glyph.key { transform-origin: 50% 50%; animation: key-turn 2.4s ease-in-out infinite; }
+.quest-glyph.campfire .flame { transform-origin: 50% 85%; animation: flame-lick .7s ease-in-out infinite; }
+.quest-glyph.chest .loot { animation: glow-breathe 1.6s ease-in-out infinite; }
+.quest-glyph.shield .crest { animation: glow-breathe 2s ease-in-out infinite; }
+.quest-glyph.sword { transform-origin: 20% 80%; animation: sword-swing 1.9s ease-in-out infinite; }
+.quest-glyph.sword .gleam { animation: glow-breathe 1.2s ease-in-out infinite; }
+.quest-glyph.magnifier { animation: glass-search 2.8s ease-in-out infinite; }
+.quest-glyph.gears .big { transform-origin: 24px 39px; animation: gear-turn 6s linear infinite; }
+.quest-glyph.gears .small { transform-origin: 48px 15px; animation: gear-turn 5.25s linear infinite reverse; }
+.quest-glyph.twister .funnel { transform-origin: 50% 95%; animation: twister-lean 1.1s ease-in-out infinite; }
+.quest-glyph.snowflake .arms { transform-origin: 50% 50%; animation: gear-turn 12s linear infinite; }
+.quest-glyph.volcano .lava { transform-origin: 50% 40%; animation: flame-lick .8s ease-in-out infinite; }
+.quest-glyph.kraken { animation: helm-hover 2.6s ease-in-out infinite; }
+.quest-glyph.kraken .arms { transform-origin: 50% 60%; animation: leg-twitch 1.1s ease-in-out infinite; }
+@keyframes needle-seek { 0%, 100% { transform: rotate(-24deg); } 40% { transform: rotate(18deg); } 60% { transform: rotate(8deg); } }
+@keyframes bubble-rise { 0% { transform: translateY(5px); opacity: .3; } 40% { opacity: 1; } 100% { transform: translateY(-6px); opacity: 0; } }
+@keyframes key-turn { 0%, 30%, 100% { transform: rotate(0); } 50%, 80% { transform: rotate(-28deg); } }
+@keyframes flame-lick { 0%, 100% { transform: scale(1); } 50% { transform: scale(.93, 1.05); } }
+@keyframes sword-swing { 0%, 100% { transform: rotate(-10deg); } 45% { transform: rotate(12deg); } }
+@keyframes glass-search { 0%, 100% { transform: translate(-1px, 0); } 35% { transform: translate(1px, -1px); } 70% { transform: translate(.5px, 1px); } }
+@keyframes gear-turn { to { transform: rotate(360deg); } }
+@keyframes twister-lean { 0%, 100% { transform: skewX(-5deg); } 50% { transform: skewX(5deg); } }
 @keyframes leg-twitch { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.06, .96); } }
 @keyframes web-sway { 0%, 100% { transform: rotate(-3deg); } 50% { transform: rotate(3deg); } }
-@keyframes meteor-fall { 0%, 100% { transform: translate(-1px, 1px); } 50% { transform: translate(1.5px, -1.5px); } }
+@keyframes meteor-fall { 0%, 100% { transform: translate(-.75px, .75px); } 50% { transform: translate(1px, -1px); } }
 @keyframes sand-fall { to { stroke-dashoffset: -4; } }
 @keyframes hourglass-turn { 0%, 80% { transform: rotate(0); } 95%, 100% { transform: rotate(180deg); } }
 /* One animation per glyph: the bolt strikes, the brackets breathe, the charge orbits, the cloud flashes. */
-.storm-glyph { display: block; color: var(--vscode-charts-blue, #4ea1ff); filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / .4)); }
+.storm-glyph { display: block; color: var(--vscode-charts-blue, #4ea1ff); filter: drop-shadow(0 .5px 1px rgb(0 0 0 / .4)); }
 .storm-glyph.bolt {
 	filter: drop-shadow(0 0 4px color-mix(in srgb, currentColor 55%, transparent));
 	animation: bolt-strike 1.5s steps(1, end) infinite;
@@ -1753,7 +1783,7 @@ details.thinking > summary:hover { color: var(--vscode-foreground); }
 	opacity: 0.85;
 }
 @media (prefers-reduced-motion: reduce) {
-	.thor-glyph, .storm-glyph, .doom-glyph, .hero-glyph, .thor-glyph *, .storm-glyph *, .doom-glyph *, .hero-glyph * { animation: none !important; }
+	.thor-glyph, .storm-glyph, .doom-glyph, .hero-glyph, .quest-glyph, .thor-glyph *, .storm-glyph *, .doom-glyph *, .hero-glyph *, .quest-glyph * { animation: none !important; }
 }
 
 /* ---- Agent task checklist ---- */

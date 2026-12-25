@@ -167,6 +167,7 @@ declare const StormGlyphs: {
 	doom: string[];
 	villain: string[];
 	spiderman: string[];
+	quest: string[];
 	all: string[];
 	ensureDefs(): void;
 };
